@@ -654,11 +654,6 @@ public:
     void OnKernelImageLoad(uint32_t processId, std::wstring_view imagePath,
                            uint64_t imageBase, size_t imageSize);
 
-    /**
-     * @brief Request kernel-level process block via IPC
-     */
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId, const std::wstring& reason);
-
     // ========================================================================
     // CROSS-MODULE WIRING
     // ========================================================================

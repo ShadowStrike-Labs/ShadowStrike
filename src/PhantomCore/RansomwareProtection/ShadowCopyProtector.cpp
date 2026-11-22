@@ -1805,13 +1805,13 @@ void ShadowCopyProtector::Shutdown() {
         // read "KERNEL BLOCKED: Process creation denied by PhantomSensor
         // callback", which was false in operator-visible text and in the JSON.
         //
-        // RequestKernelProcessBlock() exists and is the seam this should use,
-        // but it is NOT usable as-is (zero callers, a locally declared wire
-        // struct, a hardcoded messageType of 0x30 that is outside the real
-        // FilterMessageType range, and no SHADOWSTRIKE_MESSAGE_HEADER), so
-        // calling it here would swap a false claim for a silent no-op. Tracked
-        // as its own finding; the verdict below is deliberately unchanged so
-        // the decision is preserved for whoever wires the transport.
+        // No usable process-block transport exists: the kernel has no on-demand
+        // block handler, and the former RequestKernelProcessBlock helper sent a
+        // headerless 0x30 frame the driver refused, so it has been removed (tasks
+        // 158/361). A user-mode terminate of a shadow-copy-deleting process would
+        // need confidence gating to be false-positive safe - vssadmin and wmic are
+        // also legitimate admin tools - so the verdict below is deliberately
+        // unchanged, preserving the decision for that work.
         //
         // processesBlockedKernel counts BLOCK VERDICTS RETURNED, not kernel
         // denials. Kept and incremented because the decision is real; the
@@ -2435,9 +2435,9 @@ void ShadowCopyProtector::OnKernelProcessNotify(uint32_t processId, uint32_t par
         // charges the gap to blockRequestedNotPerformed, so nothing here
         // claims an outcome it did not produce.
         //
-        // Closing the enforcement half needs a real kernel transport;
-        // RequestKernelProcessBlock below is NOT it (bare struct, invented
-        // messageType 0x30, no message header).
+        // Closing the enforcement half needs a false-positive-safe, confidence-gated
+        // user-mode terminate; the former RequestKernelProcessBlock send (headerless
+        // 0x30, refused by the driver) was not it and has been removed (tasks 158/361).
         (void)OnProcessCreation(processId, parentProcessId, imagePath, commandLine);
     } catch (const std::exception& e) {
         Utils::Logger::Error("ShadowCopyProtector: OnKernelProcessNotify error: {}", e.what());
@@ -2447,35 +2447,6 @@ void ShadowCopyProtector::OnKernelProcessNotify(uint32_t processId, uint32_t par
 void ShadowCopyProtector::OnKernelImageLoad(uint32_t /*processId*/, std::wstring_view /*imagePath*/,
                                               uint64_t /*imageBase*/, size_t /*imageSize*/) {
     // ShadowCopyProtector operates on process creation, not image loads.
-}
-
-bool ShadowCopyProtector::RequestKernelProcessBlock(uint32_t processId, const std::wstring& reason) {
-    try {
-        using namespace Communication;
-        if (!IPCManager::HasInstance() || !IPCManager::Instance().IsFilterPortConnected()) {
-            return false;
-        }
-#pragma pack(push, 1)
-        struct KernelBlockRequest {
-            uint32_t messageType;
-            uint32_t processId;
-            wchar_t  reason[256];
-        };
-#pragma pack(pop)
-        KernelBlockRequest req{};
-        req.messageType = 0x30;
-        req.processId = processId;
-        wcsncpy_s(req.reason, _countof(req.reason), reason.c_str(), _TRUNCATE);
-        req.reason[_countof(req.reason) - 1] = L'\0';
-
-        bool result = IPCManager::Instance().SendToKernel(&req, sizeof(req));
-        if (result)
-            Utils::Logger::Info("ShadowCopyProtector: Kernel block requested for PID={}", processId);
-        return result;
-    } catch (const std::exception& e) {
-        Utils::Logger::Error("ShadowCopyProtector: RequestKernelProcessBlock error: {}", e.what());
-        return false;
-    }
 }
 
 // ============================================================================
