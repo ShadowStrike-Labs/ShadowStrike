@@ -22098,32 +22098,35 @@ class KernelTrustHookContractTests(unittest.TestCase):
                 ),
             )
 
-    def test_an_undetermined_verdict_cannot_reach_a_refusal(self) -> None:
+    def test_an_undetermined_verdict_cannot_reach_the_action(self) -> None:
         """Ordering, not presence.
 
         nullopt means nobody established anything about this image. If that case
-        reached the refusal it would be refusing on absent evidence, which is the
+        reached the revocation action it would be acting on absent evidence, the
         inverse of the CRYPT_E_FILE_ERROR defect fixed earlier: there a file we could
-        not read became evidence against itself.
+        not read became evidence against itself. The hooks no longer send a kernel
+        block (that headerless send was removed, tasks 158/361); the action gated by
+        the verdict is now RecordKernelRevocationBlock and the alert, which must stay
+        behind the has_value() guard.
         """
         source = strip_c_comments(read_source(CERTIFICATE_VALIDATOR_CPP_PATH))
         for hook in self._HOOKS:
             body = self._hook_body(source, hook)
             guard = body.find("has_value()")
-            refusal = body.find("RequestKernelProcessBlock")
+            action = body.find("RecordKernelRevocationBlock")
             self.assertGreater(
                 guard, -1, msg=f"{hook} does not test whether a verdict was determined"
             )
             self.assertGreater(
-                refusal, -1, msg=f"{hook} issues no refusal"
+                action, -1, msg=f"{hook} records no revocation detection"
             )
             self.assertLess(
                 guard,
-                refusal,
+                action,
                 msg=(
                     f"in {hook} the undetermined-verdict check does not precede the "
-                    "refusal, so an image nobody has examined could be refused on "
-                    "absent evidence"
+                    "revocation record, so an image nobody has examined could be "
+                    "acted on as a revocation on absent evidence"
                 ),
             )
 
