@@ -90,6 +90,16 @@ class WireContractDeadSendsContract(unittest.TestCase):
         "src/PhantomCore/RansomwareProtection/VolumeSnapshotService.cpp",
     )
 
+    # The self-protection cluster (tasks 158/361). AntiDebug now terminates a
+    # debugger/tamperer attached to the service in user mode (ProcessKiller);
+    # CertificateValidator and ProcessProtection dropped their dead block sends.
+    # None of the three sends a headerless process-block to the kernel any more.
+    SELF_PROTECTION_NO_BLOCK = (
+        "src/PhantomCore/SelfProtection/AntiDebug.cpp",
+        "src/PhantomCore/SelfProtection/CertificateValidator.cpp",
+        "src/PhantomCore/SelfProtection/ProcessProtection.cpp",
+    )
+
     def test_cleaned_modules_have_no_invented_dead_send(self) -> None:
         for rel in self.CLEANED:
             src = _read(rel)
@@ -156,6 +166,48 @@ class WireContractDeadSendsContract(unittest.TestCase):
             "Utils::ProcessUtils::TerminateProcess", src,
             "WannaCryDetector must keep its real user-mode termination "
             "(detection integrity)")
+
+    def test_selfprotection_has_no_dead_block_send(self) -> None:
+        # AntiDebug, CertificateValidator and ProcessProtection each dropped the dead
+        # RequestKernelProcessBlock. The "(" keeps this off the explanatory comments
+        # that name the former helper. Module-specific invented message types are
+        # pinned gone too. ProcessProtection keeps its legitimate RegisterProtected
+        # send, so SendToKernel is not banned wholesale here.
+        for rel in self.SELF_PROTECTION_NO_BLOCK:
+            self.assertNotIn(
+                "RequestKernelProcessBlock(", _read(rel),
+                "%s still defines or calls RequestKernelProcessBlock (task 158/361)" % rel)
+        self.assertNotIn(
+            "kMsgTypeAntiDebugBlock",
+            _read("src/PhantomCore/SelfProtection/AntiDebug.cpp"),
+            "AntiDebug still builds its invented 0x00AD0001 block frame")
+        self.assertNotIn(
+            "CERT_BLOCK_REQUEST",
+            _read("src/PhantomCore/SelfProtection/CertificateValidator.cpp"),
+            "CertificateValidator still builds its invented 0x0010 block frame")
+        self.assertNotIn(
+            "0x00BB0002",
+            _read("src/PhantomCore/SelfProtection/ProcessProtection.cpp"),
+            "ProcessProtection still builds its invented 0x00BB0002 block frame")
+
+    def test_antidebug_terminates_the_attacker(self) -> None:
+        # A debugger attached to the service is terminated in user mode now, not sent
+        # to a kernel block the driver refused.
+        src = _read("src/PhantomCore/SelfProtection/AntiDebug.cpp")
+        self.assertIn(
+            "Core::Process::ProcessKiller::TerminateTree", src,
+            "AntiDebug must enforce via user-mode termination (detection integrity)")
+
+    def test_certvalidator_makes_no_false_refusal_claim(self) -> None:
+        # The dead send is gone, so the logs/alerts must not claim a refusal that
+        # never happened; they describe a detection.
+        src = _read("src/PhantomCore/SelfProtection/CertificateValidator.cpp")
+        for banned in ("Refusing image load", "Refusing process creation",
+                       "ImageLoad REFUSED", "ProcessCreate REFUSED"):
+            self.assertNotIn(
+                banned, src,
+                "CertificateValidator still claims a refusal it does not perform: %r "
+                "(task 158/361)" % banned)
 
     def test_ransomwaredetector_block_method_is_gone(self) -> None:
         # RansomwareDetector::RequestKernelProcessBlock was uncalled dead code
