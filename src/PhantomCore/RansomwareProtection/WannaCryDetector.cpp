@@ -828,9 +828,6 @@ WannaCryDetectionResult WannaCryDetector::DetectEx(uint32_t pid) {
                 hasPidSpecificEvidence) {
                 // Re-validate PID still points to same process (mitigate PID reuse TOCTOU)
                 if (IsPidStillThisProcess(pid, result.processName)) {
-                    (void)RequestKernelProcessBlock(pid, L"WannaCry detection: " +
-                        Utils::StringUtils::ToWide(GetWannaCryVariantName(result.variant)));
-
                     Utils::ProcessUtils::Error termErr;
                     if (Utils::ProcessUtils::TerminateProcess(pid, 1, &termErr)) {
                         ++m_impl->m_stats.processesTerminated;
@@ -1059,7 +1056,6 @@ void WannaCryDetector::OnNetworkConnection(const SMBConnectionEvent& event) {
                         L"SMB-propagation PID %u no longer exists - skipping kill", event.pid);
                 } else {
                     result.processName = fs::path(*preKillPath).filename().wstring();
-                    (void)RequestKernelProcessBlock(event.pid, L"WannaCry SMB propagation detected");
                     if (!IsPidStillThisProcess(event.pid, result.processName)) {
                         SS_LOG_WARN(L"WannaCryDetector",
                             L"PID %u image changed before terminate - PID-reuse guard tripped", event.pid);
@@ -1117,7 +1113,6 @@ void WannaCryDetector::OnDnsQuery(const DnsQueryEvent& event) {
                     L"Kill-switch PID %u no longer exists - skipping kill", event.pid);
             } else {
                 result.processName = fs::path(*preKillPath).filename().wstring();
-                (void)RequestKernelProcessBlock(event.pid, L"WannaCry kill-switch DNS query");
                 if (!IsPidStillThisProcess(event.pid, result.processName)) {
                     SS_LOG_WARN(L"WannaCryDetector",
                         L"PID %u image changed before terminate - PID-reuse guard tripped", event.pid);
@@ -1172,7 +1167,6 @@ void WannaCryDetector::OnServiceCreated(const ServiceEvent& event) {
                     L"Service-creator PID %u no longer exists - skipping kill", event.pid);
             } else {
                 result.processName = fs::path(*preKillPath).filename().wstring();
-                (void)RequestKernelProcessBlock(event.pid, L"WannaCry service creation detected");
                 if (!IsPidStillThisProcess(event.pid, result.processName)) {
                     SS_LOG_WARN(L"WannaCryDetector",
                         L"PID %u image changed before terminate - PID-reuse guard tripped", event.pid);
@@ -1796,10 +1790,11 @@ void WannaCryDetector::OnKernelProcessNotify(uint32_t processId, std::wstring_vi
                 SS_LOG_WARN(L"WannaCryDetector", L"Kernel process notify: WannaCry suspect PID=%u name=%ls",
                             processId, exePath.filename().c_str());
                 auto result = DetectEx(processId);
-                if (result.detected && result.confidence >= DetectionConfidence::High) {
-                    (void)RequestKernelProcessBlock(processId,
-                        L"WannaCry detected at kernel process creation");
-                }
+                // DetectEx applies its own gated auto-termination (confidence,
+                // pid-specific evidence and PID-reuse re-validation), so a WannaCry
+                // process at kernel creation time is stopped there - not by a kernel
+                // block the driver refuses (tasks 158/361).
+                (void)result;
                 return;
             }
         }
@@ -1827,53 +1822,6 @@ void WannaCryDetector::OnKernelImageLoad(uint32_t processId, std::wstring_view i
     } catch (const std::exception& ex) {
         SS_LOG_ERROR(L"WannaCryDetector", L"OnKernelImageLoad error: %hs", ex.what());
     } catch (...) {}
-}
-
-bool WannaCryDetector::RequestKernelProcessBlock(uint32_t processId, const std::wstring& reason) {
-    try {
-        using namespace Communication;
-        if (!IPCManager::HasInstance() || !IPCManager::Instance().IsFilterPortConnected()) {
-            SS_LOG_DEBUG(L"WannaCryDetector", L"Kernel IPC not available for process block PID=%u", processId);
-            return false;
-        }
-
-#pragma pack(push, 1)
-        struct KernelBlockRequest {
-            uint32_t messageType;
-            uint32_t processId;
-            wchar_t  reason[256];
-        };
-#pragma pack(pop)
-
-        KernelBlockRequest req{};
-        req.messageType = WannaCryConstants::KERNEL_MSG_BLOCK_PROCESS;
-        req.processId = processId;
-        wcsncpy_s(req.reason, _countof(req.reason), reason.c_str(), _TRUNCATE);
-        req.reason[_countof(req.reason) - 1] = L'\0';  // belt-and-suspenders for kernel safety
-
-        // MEASURED LIMITATION, stated here because the log used to overclaim it.
-        // SendToKernel reports whether bytes were TRANSMITTED, not whether the driver
-        // accepted or acted on them, and this request cannot currently be honoured:
-        // KERNEL_MSG_BLOCK_PROCESS is 0x30 (48), which sits outside the real
-        // FilterMessageType range, and the payload above carries no
-        // SHADOWSTRIKE_MESSAGE_HEADER while SendToKernel does not frame one - so the
-        // driver reads its header out of the first bytes of this struct. The request is
-        // therefore best-effort only. It is KEPT rather than removed because it is the
-        // seam a real kernel block plugs into; correcting the wire contract is tracked
-        // separately. Enforcement that actually happens is the TerminateProcess call at
-        // the caller, which is why this return value is not what any block is claimed on.
-        bool result = IPCManager::Instance().SendToKernel(&req, sizeof(req));
-        if (result)
-            SS_LOG_INFO(L"WannaCryDetector",
-                        L"Kernel block request transmitted for PID=%u (delivery unconfirmed; "
-                        L"the kernel cannot parse this frame yet)", processId);
-        else
-            SS_LOG_WARN(L"WannaCryDetector", L"Kernel block request could not be sent for PID=%u", processId);
-        return result;
-    } catch (const std::exception& ex) {
-        SS_LOG_ERROR(L"WannaCryDetector", L"RequestKernelProcessBlock error: %hs", ex.what());
-        return false;
-    }
 }
 
 // ============================================================================

@@ -110,8 +110,6 @@ namespace WannaCryConstants {
     inline constexpr const wchar_t* WANNACRY_SERVICE_NAME = L"mssecsvc2.0";
     inline constexpr size_t MAX_TRACKED_PIDS = 10000;
     inline constexpr size_t MAX_EVENTS_PER_PID = 1000;
-    inline constexpr uint32_t KERNEL_MSG_BLOCK_PROCESS = 0x30;
-    inline constexpr uint32_t KERNEL_MSG_NETWORK_ISOLATION = 0x31;
     inline constexpr size_t MAX_CALLBACKS = 16;
 }
 
@@ -376,9 +374,6 @@ public:
     /// @brief Called from kernel image load callback to detect WannaCry DLLs/payloads.
     void OnKernelImageLoad(uint32_t processId, std::wstring_view imagePath,
                            uint64_t imageBase, size_t imageSize);
-    /// @brief Request kernel to block a process via IPC.
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId,
-                                                 const std::wstring& reason);
 
     // ── Cross-Module Wiring ───────────────────────────────────────────────
     /// @brief Report WannaCry detection to AlertSystem for SOC visibility.
