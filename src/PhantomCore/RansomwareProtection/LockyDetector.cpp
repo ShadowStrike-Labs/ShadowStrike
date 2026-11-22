@@ -759,22 +759,9 @@ public:
                 });
         }
 
-        if (Communication::IPCManager::HasInstance() &&
-            Communication::IPCManager::Instance().IsFilterPortConnected())
-        {
-            #pragma pack(push, 1)
-            struct KernelLockyMsg {
-                uint32_t msgType  = 0x31;   // Locky-specific
-                uint32_t pid      = 0;
-                double   score    = 0.0;
-                uint8_t  variant  = 0;
-            } msg;
-            #pragma pack(pop)
-            msg.pid     = pb.pid;
-            msg.score   = pb.score;
-            msg.variant = static_cast<uint8_t>(pb.variant);
-            (void)Communication::IPCManager::Instance().SendToKernel(&msg, sizeof(msg));
-        }
+        // The central detection pipeline carries this Locky verdict; the kernel
+        // exposes no Locky-notify handler, so there is no direct kernel send here
+        // (tasks 158/361).
     }
 
     // ====================================================================
@@ -1879,31 +1866,6 @@ void LockyDetector::OnKernelImageLoad(
             pid,
             static_cast<int>(imagePath.size()), imagePath.data());
     }
-}
-
-[[nodiscard]] bool LockyDetector::RequestKernelProcessBlock(
-    uint32_t pid, std::wstring_view reason)
-{
-    if (!Communication::IPCManager::HasInstance() ||
-        !Communication::IPCManager::Instance().IsFilterPortConnected())
-    {
-        return false;
-    }
-    #pragma pack(push, 1)
-    struct KernelBlockMsg {
-        uint32_t msgType = 0x30;  // standard process block
-        uint32_t pid     = 0;
-    } msg;
-    #pragma pack(pop)
-    msg.pid = pid;
-    const bool sent = Communication::IPCManager::Instance().SendToKernel(&msg, sizeof(msg));
-    if (sent) {
-        SS_LOG_INFO(LOG_CAT,
-            L"Kernel process block requested for PID %u: %.*s",
-            pid,
-            static_cast<int>(reason.size()), reason.data());
-    }
-    return sent;
 }
 
 // ============================================================================
