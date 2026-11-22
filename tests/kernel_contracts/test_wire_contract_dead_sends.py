@@ -73,6 +73,23 @@ class WireContractDeadSendsContract(unittest.TestCase):
         "src/PhantomCore/Scripts/AMSIIntegration.cpp",
     )
 
+    # The ransomware cluster (tasks 158/361). RansomwareDetector was first (CLEANED
+    # above). WannaCry kept its real Utils::ProcessUtils::TerminateProcess enforcement
+    # and dropped five redundant/dead kernel-block sends. The seven recovery/detection
+    # satellites carried an uncalled dead block method (plus a couple of inline dead
+    # sends); none send to the kernel directly - they feed the central detector,
+    # terminate locally, or are purely protective.
+    RANSOMWARE_NO_KERNEL_SEND = (
+        "src/PhantomCore/RansomwareProtection/WannaCryDetector.cpp",
+        "src/PhantomCore/RansomwareProtection/BackupProtector.cpp",
+        "src/PhantomCore/RansomwareProtection/FileBackupManager.cpp",
+        "src/PhantomCore/RansomwareProtection/HoneyPotManager.cpp",
+        "src/PhantomCore/RansomwareProtection/LockyDetector.cpp",
+        "src/PhantomCore/RansomwareProtection/RansomwareDecryptor.cpp",
+        "src/PhantomCore/RansomwareProtection/ShadowCopyProtector.cpp",
+        "src/PhantomCore/RansomwareProtection/VolumeSnapshotService.cpp",
+    )
+
     def test_cleaned_modules_have_no_invented_dead_send(self) -> None:
         for rel in self.CLEANED:
             src = _read(rel)
@@ -115,6 +132,30 @@ class WireContractDeadSendsContract(unittest.TestCase):
                 "RespondToScriptThreat", src,
                 "%s no longer routes its conviction through the response policy "
                 "(detection integrity: detected must mean enforced)" % rel)
+
+    def test_ransomware_modules_have_no_kernel_block_send(self) -> None:
+        # None of the ransomware detectors/satellites send a process-block to the
+        # kernel any more. The "(" on RequestKernelProcessBlock keeps this check off
+        # the explanatory comments that mention the former helper by name.
+        for rel in self.RANSOMWARE_NO_KERNEL_SEND:
+            src = _read(rel)
+            self.assertNotIn(
+                "SendToKernel", src,
+                "%s still calls SendToKernel - the dead kernel-block wire send must "
+                "be gone (task 158/361)" % rel)
+            self.assertNotIn(
+                "RequestKernelProcessBlock(", src,
+                "%s still defines or calls RequestKernelProcessBlock - the dead block "
+                "method must be gone (task 158/361)" % rel)
+
+    def test_wannacry_keeps_real_termination(self) -> None:
+        # WannaCry's enforcement is the user-mode TerminateProcess at each detection
+        # site; removing the redundant dead sends must not remove it.
+        src = _read("src/PhantomCore/RansomwareProtection/WannaCryDetector.cpp")
+        self.assertIn(
+            "Utils::ProcessUtils::TerminateProcess", src,
+            "WannaCryDetector must keep its real user-mode termination "
+            "(detection integrity)")
 
     def test_ransomwaredetector_block_method_is_gone(self) -> None:
         # RansomwareDetector::RequestKernelProcessBlock was uncalled dead code
