@@ -1250,15 +1250,6 @@ public:
      */
     [[nodiscard]] bool RequestKernelPPLElevation();
 
-    /**
-     * @brief Request the kernel driver to block a process via handle stripping.
-     * @param processId    PID of the process to block
-     * @param reason       Human-readable reason for audit trail
-     * @return true if kernel acknowledged the request
-     */
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId,
-                                                  std::string_view reason);
-
     // ========================================================================
     // COMMUNICATION WIRING — AlertSystem + TelemetryCollector
     // ========================================================================

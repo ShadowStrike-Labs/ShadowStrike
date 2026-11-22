@@ -622,7 +622,6 @@ public:
                              uint32_t requestedAccess, uint32_t grantedAccess,
                              uint32_t suspicionScore, uint32_t suspiciousFlags);
     [[nodiscard]] bool RequestKernelPPLElevation();
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId, std::string_view reason);
     void ReportBlockedAccessAlert(const BlockedAccessEvent& event);
     void ReportAccessTelemetry(const AccessRequest& request, const AccessDecisionResult& decision);
 
@@ -2851,10 +2850,6 @@ bool ProcessProtection::RequestKernelPPLElevation() {
     return m_impl->RequestKernelPPLElevation();
 }
 
-bool ProcessProtection::RequestKernelProcessBlock(uint32_t processId, std::string_view reason) {
-    return m_impl->RequestKernelProcessBlock(processId, reason);
-}
-
 void ProcessProtection::ReportBlockedAccessAlert(const BlockedAccessEvent& event) {
     m_impl->ReportBlockedAccessAlert(event);
 }
@@ -3157,41 +3152,6 @@ bool ProcessProtectionImpl::RequestKernelPPLElevation() {
     Utils::Logger::Warn("[ProcessProtection] Kernel denied PPL elevation, NTSTATUS=0x{:X}",
                          replyStatus);
     return false;
-}
-
-bool ProcessProtectionImpl::RequestKernelProcessBlock(uint32_t processId, std::string_view reason) {
-    if (!Communication::IPCManager::HasInstance()) {
-        return false;
-    }
-
-    auto& ipc = Communication::IPCManager::Instance();
-    if (!ipc.IsFilterPortConnected()) {
-        return false;
-    }
-
-    // Message type 0x00BB0002 — process block request (ProcessProtection ↔ PhantomSensor)
-#pragma pack(push, 1)
-    struct KernelBlockRequest {
-        uint32_t messageType = 0x00BB0002u;
-        uint32_t processId;
-        uint32_t reasonLen;
-        char reason[256];
-    };
-#pragma pack(pop)
-
-    KernelBlockRequest req{};
-    req.processId = processId;
-    const size_t copyLen = std::min(reason.size(), size_t{255});
-    std::memcpy(req.reason, reason.data(), copyLen);
-    req.reason[copyLen] = '\0';
-    req.reasonLen = static_cast<uint32_t>(copyLen);
-
-    bool sent = ipc.SendToKernel(&req, sizeof(req));
-    if (sent) {
-        Utils::Logger::Info("[ProcessProtection] Requested kernel block for PID {}: {}",
-                            processId, std::string(reason.substr(0, 128)));
-    }
-    return sent;
 }
 
 // ============================================================================
