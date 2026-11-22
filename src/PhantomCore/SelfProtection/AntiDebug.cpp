@@ -59,6 +59,7 @@
 #include "../Communication/TelemetryCollector.hpp"
 #include "../Communication/IPCManager.hpp"
 #include "../Utils/StringUtils.hpp"
+#include "../Core/Process/ProcessKiller.hpp"
 
 // ============================================================================
 // STANDARD LIBRARY INCLUDES
@@ -620,7 +621,6 @@ public:
                                std::wstring_view imagePath, bool isCreate);
     void OnKernelImageLoad(uint32_t processId, std::wstring_view imagePath,
                            uintptr_t imageBase, size_t imageSize);
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId, std::string_view reason);
     void ReportDetectionToAlertSystem(const DetectionResult& result);
     void ReportScanTelemetry(const DetectionResult& result);
 
@@ -3703,11 +3703,22 @@ bool AntiDebugImpl::ExecuteResponse(ResponseAction action, const DetectionResult
         if (attachedToUs && attackerPid != 0 &&
             attackerPid != GetCurrentProcessIdSafe()) {
             SS_LOG_WARN(L"AntiDebug",
-                L"Debugger attached to this service - requesting kernel block of PID %u",
+                L"Debugger attached to this service - terminating attacker PID %u",
                 attackerPid);
-            (void)RequestKernelProcessBlock(attackerPid,
-                "Debugger attached to ShadowStrike service (tamper attempt)");
-            executed = true;
+            // Self-defense: terminate the process tree that attached a debugger to
+            // the service. ProcessKiller refuses System/self/critical/PPL targets and
+            // reports the outcome; the former RequestKernelProcessBlock was a headerless
+            // 0x00AD0001 send the driver refused, so nothing was stopped (tasks 158/361).
+            const auto kr = Core::Process::ProcessKiller::TerminateTree(attackerPid);
+            using KR = Core::Process::KillResult;
+            if (kr == KR::Success || kr == KR::AlreadyDead || kr == KR::PartialSuccess) {
+                SS_LOG_INFO(L"AntiDebug", L"Terminated tampering debugger PID %u", attackerPid);
+                executed = true;
+            } else {
+                SS_LOG_WARN(L"AntiDebug",
+                    L"Could not terminate tampering debugger PID %u (result=%d); reported only",
+                    attackerPid, static_cast<int>(kr));
+            }
         } else if (!attachedToUs) {
             SS_LOG_DEBUG(L"AntiDebug",
                 L"BlockAttacker skipped: no debugger is attached to this process");
@@ -4777,10 +4788,6 @@ void AntiDebug::OnKernelImageLoad(uint32_t processId, std::wstring_view imagePat
     m_impl->OnKernelImageLoad(processId, imagePath, imageBase, imageSize);
 }
 
-bool AntiDebug::RequestKernelProcessBlock(uint32_t processId, std::string_view reason) {
-    return m_impl->RequestKernelProcessBlock(processId, reason);
-}
-
 void AntiDebug::ReportDetectionToAlertSystem(const DetectionResult& result) {
     m_impl->ReportDetectionToAlertSystem(result);
 }
@@ -4942,45 +4949,6 @@ void AntiDebugImpl::OnKernelImageLoad(uint32_t processId, std::wstring_view imag
     event.processId = processId;
 
     NotifyDetection(event);
-}
-
-bool AntiDebugImpl::RequestKernelProcessBlock(uint32_t processId, std::string_view reason) {
-    using namespace Communication;
-
-    if (!IPCManager::HasInstance()) {
-        SS_LOG_DEBUG(L"AntiDebug", L"RequestKernelProcessBlock: IPCManager not available");
-        return false;
-    }
-
-    auto& ipc = IPCManager::Instance();
-    if (!ipc.IsFilterPortConnected()) {
-        SS_LOG_WARN(L"AntiDebug", L"RequestKernelProcessBlock: kernel port not connected");
-        return false;
-    }
-
-    // Build IPC message: msgType(4) + PID(4) + reasonLen(4) + reason(N)
-    constexpr uint32_t kMsgTypeAntiDebugBlock = 0x00AD0001;
-    const uint32_t reasonLen = static_cast<uint32_t>(std::min(reason.size(), static_cast<size_t>(256)));
-    const size_t totalSize = sizeof(uint32_t) * 3 + reasonLen;
-
-    std::vector<uint8_t> buffer(totalSize);
-    uint8_t* ptr = buffer.data();
-
-    std::memcpy(ptr, &kMsgTypeAntiDebugBlock, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
-    std::memcpy(ptr, &processId, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
-    std::memcpy(ptr, &reasonLen, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
-    std::memcpy(ptr, reason.data(), reasonLen);
-
-    bool sent = ipc.SendToKernel(buffer.data(), buffer.size());
-    if (sent) {
-        SS_LOG_INFO(L"AntiDebug", L"Kernel process block requested for PID %u", processId);
-    } else {
-        SS_LOG_ERROR(L"AntiDebug", L"Failed to send kernel block request for PID %u", processId);
-    }
-    return sent;
 }
 
 void AntiDebugImpl::ReportDetectionToAlertSystem(const DetectionResult& result) {

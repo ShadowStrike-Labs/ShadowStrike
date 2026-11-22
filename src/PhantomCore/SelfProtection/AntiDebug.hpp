@@ -2083,15 +2083,6 @@ public:
      */
     void OnKernelImageLoad(uint32_t processId, std::wstring_view imagePath,
                            uintptr_t imageBase, size_t imageSize);
-    
-    /**
-     * @brief Request kernel sensor to block a debugger process.
-     * Sends IPC command to the kernel driver to terminate or deny access.
-     * @param processId PID of the debugger process to block
-     * @param reason Human-readable reason for the block
-     * @return true if kernel acknowledged the request
-     */
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId, std::string_view reason);
 
     // ========================================================================
     // COMMUNICATION WIRING — ALERTSYSTEM / TELEMETRY / IPC
