@@ -1691,34 +1691,6 @@ void BackupProtector::OnKernelImageLoad(uint32_t /*processId*/, std::wstring_vie
     // BackupProtector operates on process creation and file access, not image loads.
 }
 
-bool BackupProtector::RequestKernelProcessBlock(uint32_t processId, const std::wstring& reason) {
-    try {
-        using namespace Communication;
-        if (!IPCManager::HasInstance() || !IPCManager::Instance().IsFilterPortConnected())
-            return false;
-#pragma pack(push, 1)
-        struct KernelBlockRequest {
-            uint32_t messageType;
-            uint32_t processId;
-            wchar_t  reason[256];
-        };
-#pragma pack(pop)
-        KernelBlockRequest req{};
-        req.messageType = 0x30;
-        req.processId = processId;
-        wcsncpy_s(req.reason, _countof(req.reason), reason.c_str(), _TRUNCATE);
-        req.reason[_countof(req.reason) - 1] = L'\0';
-
-        bool result = IPCManager::Instance().SendToKernel(&req, sizeof(req));
-        if (result)
-            SS_LOG_INFO(L"BackupProtector", L"Kernel block requested for PID=%u", processId);
-        return result;
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"BackupProtector", L"RequestKernelProcessBlock error: %hs", e.what());
-        return false;
-    }
-}
-
 // ============================================================================
 // CROSS-MODULE WIRING
 // ============================================================================

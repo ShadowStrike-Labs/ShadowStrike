@@ -2973,31 +2973,6 @@ void RansomwareDecryptor::OnKernelImageLoad(
     // Decryptor is passive — no image-load analysis needed
 }
 
-[[nodiscard]] bool RansomwareDecryptor::RequestKernelProcessBlock(
-    uint32_t pid, std::wstring_view reason)
-{
-    if (!Communication::IPCManager::HasInstance() ||
-        !Communication::IPCManager::Instance().IsFilterPortConnected())
-    {
-        return false;
-    }
-    #pragma pack(push, 1)
-    struct KernelBlockMsg {
-        uint32_t msgType = 0x30;
-        uint32_t pid     = 0;
-    } msg;
-    #pragma pack(pop)
-    msg.pid = pid;
-    const bool sent = Communication::IPCManager::Instance().SendToKernel(&msg, sizeof(msg));
-    if (sent) {
-        SS_LOG_INFO(LOG_CAT,
-            L"Kernel process block requested for PID %u: %.*s",
-            pid,
-            static_cast<int>(reason.size()), reason.data());
-    }
-    return sent;
-}
-
 // ============================================================================
 // CROSS-MODULE WIRING — AlertSystem & TelemetryCollector
 // ============================================================================

@@ -794,9 +794,6 @@ public:
     /// @brief Handle kernel image-load notification (DLL injection into backed-up processes)
     void OnKernelImageLoad(uint32_t pid, std::wstring_view imagePath, uintptr_t imageBase);
 
-    /// @brief Request kernel-level process block via IPC filter port
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t pid, std::wstring_view reason);
-
     // ========================================================================
     // CROSS-MODULE WIRING — AlertSystem & TelemetryCollector
     // ========================================================================

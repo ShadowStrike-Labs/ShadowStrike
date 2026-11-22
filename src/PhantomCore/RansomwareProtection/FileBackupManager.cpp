@@ -1505,39 +1505,6 @@ void FileBackupManager::OnKernelImageLoad(
     }
 }
 
-[[nodiscard]] bool FileBackupManager::RequestKernelProcessBlock(
-    uint32_t pid, std::wstring_view reason)
-{
-    using Communication::IPCManager;
-    if (!IPCManager::HasInstance() || !IPCManager::Instance().IsFilterPortConnected()) {
-        SS_LOG_WARN(kLogCategory,
-            L"[KernelBridge] Cannot block PID %u — kernel IPC not connected", pid);
-        return false;
-    }
-
-#pragma pack(push, 1)
-    struct KernelBlockRequest {
-        uint32_t msgType = 0x30;   // BLOCK_PROCESS
-        uint32_t targetPid = 0;
-        wchar_t  reason[256]{};
-    };
-#pragma pack(pop)
-
-    KernelBlockRequest req;
-    req.targetPid = pid;
-    if (!reason.empty()) {
-        wcsncpy_s(req.reason, 256, reason.data(),
-                  std::min<size_t>(reason.size(), 255));
-    }
-
-    bool sent = IPCManager::Instance().SendToKernel(&req, sizeof(req));
-    if (!sent) {
-        SS_LOG_ERROR(kLogCategory,
-            L"[KernelBridge] Failed to send block request for PID %u", pid);
-    }
-    return sent;
-}
-
 // ============================================================================
 // CROSS-MODULE WIRING IMPLEMENTATIONS
 // ============================================================================
