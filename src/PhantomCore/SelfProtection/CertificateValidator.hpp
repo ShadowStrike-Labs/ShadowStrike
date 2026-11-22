@@ -1394,15 +1394,6 @@ public:
                                uint32_t parentProcessId,
                                std::wstring_view imagePath);
 
-    /**
-     * @brief Request the kernel driver to block a process whose certificate is invalid
-     * @param processId PID to block
-     * @param reason Human-readable reason (e.g. "Revoked code-signing certificate")
-     * @return true if the kernel accepted the request
-     */
-    [[nodiscard]] bool RequestKernelProcessBlock(uint32_t processId,
-                                                  std::string_view reason);
-
     // ========================================================================
     // COMMUNICATION WIRING — AlertSystem / TelemetryCollector
     // ========================================================================

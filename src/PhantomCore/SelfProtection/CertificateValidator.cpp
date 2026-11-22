@@ -3566,22 +3566,23 @@ void CertificateValidator::OnKernelImageLoad(
 
         m_impl->RecordKernelRevocationBlock();
         SS_LOG_WARN(LOG_CATEGORY,
-            L"Refusing image load into PID %u: Authenticode verdict is %hs: %ls",
+            L"Revoked/untrusted certificate on image load into PID %u: verdict %hs: %ls "
+            L"(detected and reported; user mode does not block the kernel load)",
             processId,
             std::string(GetSignatureResultName(*cachedVerdict)).c_str(),
             path.c_str());
-        (void)RequestKernelProcessBlock(processId,
-            "Image certificate " +
-            std::string(GetSignatureResultName(*cachedVerdict)) + ": " +
-            Utils::StringUtils::ToNarrow(path));
+        // The former RequestKernelProcessBlock here sent a headerless 0x0010 frame the
+        // driver refuses (tasks 158/361); it never blocked and is removed. Enforcing a
+        // bad-certificate image load belongs in the kernel image-load callback, a
+        // deliberate driver design not invented here - user mode detects and reports.
 
-        // Telemetry and the alert now describe a REFUSAL, not a parse failure.
+        // Telemetry and the alert describe a DETECTION, not a parse failure.
         //
         // What stood here emitted both for every input whose ValidationDetails came
         // back Error - which was every input, since none could be parsed - so the
         // alert stream reported a caller mistake as a cryptographic finding on every
-        // module load. Reaching this point now means the product actually refused
-        // something, which is worth an alert every time and is far rarer.
+        // module load. Reaching this point means a revoked/untrusted-root verdict was
+        // detected, which is worth an alert every time and is far rarer.
         // Mapped rather than reconstructed. Only the verdict crosses over; subject,
         // issuer, serial and chain stay empty because no X.509 parse produced them,
         // and filling them in to satisfy a telemetry shape would be fabrication.
@@ -3601,7 +3602,7 @@ void CertificateValidator::OnKernelImageLoad(
             EmitCertTelemetryStatic(*detailsCopy, *narrowPath, ver,
                 statsSnap.totalValidations, statsSnap.avgValidationTimeUs);
             EmitCertAlertStatic(*detailsCopy,
-                "ImageLoad REFUSED PID=" + std::to_string(pid) + " " + *narrowPath,
+                "ImageLoad FLAGGED PID=" + std::to_string(pid) + " " + *narrowPath,
                 ver);
         });
 
@@ -3684,14 +3685,16 @@ void CertificateValidator::OnKernelProcessCreate(
 
         m_impl->RecordKernelRevocationBlock();
         SS_LOG_WARN(LOG_CATEGORY,
-            L"Refusing process creation PID %u (PPID %u): certificate revoked: %ls",
+            L"Revoked certificate on process creation PID %u (PPID %u): %ls (detected "
+            L"and reported; user mode does not block the kernel process creation)",
             processId, parentProcessId, path.c_str());
-        (void)RequestKernelProcessBlock(processId,
-            "Process certificate revoked: " +
-            Utils::StringUtils::ToNarrow(imagePath));
+        // The former RequestKernelProcessBlock here sent a headerless 0x0010 frame the
+        // driver refuses (tasks 158/361); it never blocked and is removed. Enforcing a
+        // revoked-certificate process creation belongs in the kernel process-create
+        // callback, a deliberate driver design not invented here.
 
-        // As in OnKernelImageLoad: reaching this point means the product refused a
-        // process creation, so the alert is unconditional and describes a refusal.
+        // As in OnKernelImageLoad: reaching this point means a revoked verdict was
+        // detected, so the alert is unconditional and describes a detection.
         // Mapped rather than reconstructed. Only the verdict crosses over; subject,
         // issuer, serial and chain stay empty because no X.509 parse produced them,
         // and filling them in to satisfy a telemetry shape would be fabrication.
@@ -3707,7 +3710,7 @@ void CertificateValidator::OnKernelProcessCreate(
         auto statsSnap = GetStatistics();
 
         (void)m_impl->SubmitAsync([detailsCopy, pid, ppid, narrowPath, ver, statsSnap]() {
-            std::string ctx = "ProcessCreate REFUSED PID=" + std::to_string(pid) +
+            std::string ctx = "ProcessCreate FLAGGED PID=" + std::to_string(pid) +
                 " PPID=" + std::to_string(ppid);
             EmitCertTelemetryStatic(*detailsCopy, ctx, ver,
                 statsSnap.totalValidations, statsSnap.avgValidationTimeUs);
@@ -3717,61 +3720,6 @@ void CertificateValidator::OnKernelProcessCreate(
     } catch (const std::exception& e) {
         SS_LOG_ERROR(L"CertificateValidator",
             L"OnKernelProcessCreate exception: %hs", e.what());
-    }
-}
-
-[[nodiscard]] bool CertificateValidator::RequestKernelProcessBlock(
-    uint32_t processId,
-    std::string_view reason) {
-
-    try {
-        using namespace Communication;
-
-        if (!IPCManager::HasInstance()) {
-            SS_LOG_DEBUG(L"CertificateValidator",
-                L"IPCManager not available — cannot request kernel block for PID %u",
-                processId);
-            return false;
-        }
-
-        auto& ipc = IPCManager::Instance();
-        if (!ipc.IsFilterPortConnected()) {
-            SS_LOG_DEBUG(L"CertificateValidator",
-                L"Kernel filter port not connected — cannot block PID %u",
-                processId);
-            return false;
-        }
-
-        // Build a kernel block request message
-        // Using a simple packed struct for the IPC message
-        struct KernelBlockRequest {
-            uint32_t messageType = 0x0010;  // CERT_BLOCK_REQUEST
-            uint32_t processId;
-            char reason[256];
-        };
-
-        KernelBlockRequest req{};
-        req.processId = processId;
-        auto reasonStr = std::string(reason);
-        auto copyLen = (std::min)(reasonStr.size(), sizeof(req.reason) - 1);
-        std::memcpy(req.reason, reasonStr.c_str(), copyLen);
-        req.reason[copyLen] = '\0';
-
-        bool sent = ipc.SendToKernel(&req, sizeof(req));
-        if (sent) {
-            SS_LOG_INFO(L"CertificateValidator",
-                L"Kernel block request sent for PID %u: %hs",
-                processId, req.reason);
-        } else {
-            SS_LOG_WARN(L"CertificateValidator",
-                L"Failed to send kernel block request for PID %u", processId);
-        }
-
-        return sent;
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"CertificateValidator",
-            L"RequestKernelProcessBlock exception: %hs", e.what());
-        return false;
     }
 }
 
