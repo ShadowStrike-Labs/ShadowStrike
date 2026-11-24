@@ -3073,17 +3073,30 @@ void SelfDefenseImpl::UnregisterKernelHandler() {
 bool SelfDefenseImpl::SyncProtectedProcessesToKernel() {
     if (!Communication::IPCManager::HasInstance()) return false;
 
-    // Gather PIDs under shared lock
-    std::vector<uint32_t> pids;
+    // The kernel registers ONE process per message: MhpHandleProtectedProcessRegister
+    // reads a single fixed SHADOWSTRIKE_PROTECTED_PROCESS and forwards it to
+    // ObAddProtectedProcess for handle-access stripping. So we send one framed
+    // message per protected PID.
+    //
+    // This replaces a [count][pid...] blob that was stamped
+    // FilterMessageType_RegisterProtectedProcess: for any realistic set that blob
+    // is smaller than one SHADOWSTRIKE_PROTECTED_PROCESS (528 bytes), so the driver
+    // rejected it with STATUS_INVALID_PARAMETER and registered nothing - while this
+    // method logged success and marked every entry kernelProtected. The per-item
+    // frame is what the handler actually accepts, so the registration now matches
+    // the claim.
+    struct SyncItem { uint32_t pid; std::wstring name; };
+    std::vector<SyncItem> items;
     {
         std::shared_lock lock(m_mutex);
-        pids.reserve(m_protectedProcesses.size());
+        items.reserve(m_protectedProcesses.size());
         for (const auto& [pid, entry] : m_protectedProcesses) {
-            pids.push_back(pid);
+            if (pid == 0) continue;   // the handler rejects PID 0; never claim it
+            items.push_back(SyncItem{ pid, entry ? entry->processName : std::wstring{} });
         }
     }
 
-    if (pids.empty()) {
+    if (items.empty()) {
         // The kernel's (empty) state matches ours, so this is not a delivery
         // failure. It IS worth a line: an empty protected-process set means our
         // own service is not registered for kernel self-protection, and that
@@ -3092,50 +3105,68 @@ bool SelfDefenseImpl::SyncProtectedProcessesToKernel() {
         return true;
     }
 
-    // Build payload: [uint32_t count][uint32_t pid1][uint32_t pid2]...
-    uint32_t count = static_cast<uint32_t>(std::min<size_t>(pids.size(), 4096));
-    size_t payloadSize = sizeof(uint32_t) + count * sizeof(uint32_t);
-    std::vector<uint8_t> payload(payloadSize, 0);
-    std::memcpy(payload.data(), &count, sizeof(count));
-    for (uint32_t i = 0; i < count; ++i) {
-        std::memcpy(payload.data() + sizeof(uint32_t) + i * sizeof(uint32_t),
-                    &pids[i], sizeof(uint32_t));
-    }
-
-    // Build SHADOWSTRIKE_MESSAGE_HEADER + payload
-    size_t totalSize = sizeof(SHADOWSTRIKE_MESSAGE_HEADER) + payload.size();
-    if (totalSize > 64 * 1024) {
-        SS_LOG_WARN(LOG_CATEGORY, L"Kernel sync payload too large: %zu bytes", totalSize);
-        return false;
-    }
-
-    std::vector<uint8_t> message(totalSize, 0);
-    auto* header = reinterpret_cast<SHADOWSTRIKE_MESSAGE_HEADER*>(message.data());
-    header->Magic = SHADOWSTRIKE_MESSAGE_MAGIC;
-    header->Version = SHADOWSTRIKE_PROTOCOL_VERSION;
-    header->MessageType = static_cast<UINT16>(FilterMessageType_RegisterProtectedProcess);
-    header->MessageId = m_nextEventId.fetch_add(1, std::memory_order_relaxed);
-    header->TotalSize = static_cast<UINT32>(totalSize);
-    header->DataSize = static_cast<UINT32>(payload.size());
-    LARGE_INTEGER ts;
-    ::QueryPerformanceCounter(&ts);
-    header->Timestamp = static_cast<UINT64>(ts.QuadPart);
-    header->Flags = 0;
-
-    std::memcpy(message.data() + sizeof(SHADOWSTRIKE_MESSAGE_HEADER),
-               payload.data(), payload.size());
-
     auto& ipc = Communication::IPCManager::Instance();
-    bool sent = ipc.SendToKernel(message.data(), message.size());
-    if (sent) {
-        SS_LOG_INFO(LOG_CATEGORY, L"Synced %u protected processes to kernel", count);
-        std::unique_lock lock(m_mutex);
-        for (auto& [pid, entry] : m_protectedProcesses) {
-            entry->kernelProtected = true;
+
+    // Record which PIDs the driver actually received a well-formed registration
+    // for, so kernelProtected reflects delivery rather than intent.
+    std::vector<uint32_t> delivered;
+    delivered.reserve(items.size());
+
+    const size_t totalSize =
+        sizeof(SHADOWSTRIKE_MESSAGE_HEADER) + sizeof(SHADOWSTRIKE_PROTECTED_PROCESS);
+    for (const auto& item : items) {
+        std::vector<uint8_t> message(totalSize, 0);
+        auto* header = reinterpret_cast<SHADOWSTRIKE_MESSAGE_HEADER*>(message.data());
+        header->Magic = SHADOWSTRIKE_MESSAGE_MAGIC;
+        header->Version = SHADOWSTRIKE_PROTOCOL_VERSION;
+        header->MessageType = static_cast<UINT16>(FilterMessageType_RegisterProtectedProcess);
+        header->MessageId = m_nextEventId.fetch_add(1, std::memory_order_relaxed);
+        header->TotalSize = static_cast<UINT32>(totalSize);
+        header->DataSize = static_cast<UINT32>(sizeof(SHADOWSTRIKE_PROTECTED_PROCESS));
+        LARGE_INTEGER ts;
+        ::QueryPerformanceCounter(&ts);
+        header->Timestamp = static_cast<UINT64>(ts.QuadPart);
+        header->Flags = 0;
+
+        auto* body = reinterpret_cast<SHADOWSTRIKE_PROTECTED_PROCESS*>(
+            message.data() + sizeof(SHADOWSTRIKE_MESSAGE_HEADER));
+        body->ProcessId = item.pid;
+        body->ProtectionFlags = 0;   // no named flags; the handler maps to safe Ob defaults
+
+        // Copy the image name with a guaranteed terminator. The handler clamps
+        // defensively too; this keeps the wire payload well-formed for diagnostics.
+        const size_t maxChars = (sizeof(body->ProcessName) / sizeof(WCHAR)) - 1;
+        const size_t nameChars = std::min(item.name.size(), maxChars);
+        if (nameChars > 0) {
+            std::memcpy(body->ProcessName, item.name.c_str(), nameChars * sizeof(WCHAR));
         }
+        body->ProcessName[nameChars] = L'\0';
+
+        if (ipc.SendToKernel(message.data(), message.size())) {
+            delivered.push_back(item.pid);
+        }
+    }
+
+    // Reflect delivery honestly: mark exactly the PIDs whose registration frame
+    // reached the driver, not the whole set on one blanket success.
+    {
+        std::unique_lock lock(m_mutex);
+        for (uint32_t pid : delivered) {
+            auto it = m_protectedProcesses.find(pid);
+            if (it != m_protectedProcesses.end() && it->second) {
+                it->second->kernelProtected = true;
+            }
+        }
+    }
+
+    if (delivered.size() == items.size()) {
+        SS_LOG_INFO(LOG_CATEGORY, L"Registered %zu protected processes with the kernel",
+                    delivered.size());
         return true;
     }
-    SS_LOG_WARN(LOG_CATEGORY, L"Failed to sync protected processes to kernel");
+    SS_LOG_WARN(LOG_CATEGORY,
+                L"Registered %zu of %zu protected processes with the kernel (driver may not be loaded)",
+                delivered.size(), items.size());
     return false;
 }
 
