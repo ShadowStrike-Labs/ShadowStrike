@@ -13463,6 +13463,18 @@ class KernelConfigPublisherContractTests(unittest.TestCase):
     (protected processes), all three stamped on the boot-init thread with
     everConnected=no, and the channel establishing 1.96 s later.
 
+    FOLLOW-UP (task 158/361). Two of those three pushes could never have worked
+    regardless of channel timing: the protected key list and the protected path
+    set were stamped FilterMessageType_UpdatePolicy, which MhpHandlePolicyUpdate
+    refuses because the payload is not a SHADOWSTRIKE_POLICY_UPDATE - and no kernel
+    handler admits an arbitrary path/key list at all. They were removed, because
+    the product's OWN files and keys are already protected by the driver's built-in
+    self-protection (SelfProtect.c seeds the install tree and
+    \\REGISTRY\\MACHINE\\SOFTWARE\\ShadowStrike and enforces them with a
+    Windows-signed servicing exemption). So the real publishers are now the process
+    registration and the install-tree registration - the two the driver has a
+    handler for.
+
     These tests are source contracts because reaching the defect at runtime needs
     a loaded driver and a live filter port, which no unit test has.
     """
@@ -13624,17 +13636,21 @@ class KernelConfigPublisherContractTests(unittest.TestCase):
                 "configuration" % query)
 
     # -- every publisher is wired, and none can be silently dropped ----------
-    def test_all_three_configuration_owners_register_a_publisher(self):
+    def test_the_real_configuration_owners_register_a_publisher(self):
+        # Only the two registrations the driver has a handler for remain:
+        # SelfDefense's per-process registration (MhpHandleProtectedProcessRegister)
+        # and the product install-tree (MhpHandleRegisterProtectedPath). The former
+        # FileProtection/RegistryProtection publishers pushed a path/key list the
+        # driver has no handler for, so they were removed (task 158/361); see this
+        # class's docstring.
         calls = self._call_args(self.svc_cpp, "ipc.RegisterKernelConfigPublisher")
         self.assertEqual(
-            len(calls), 4,
-            "expected exactly 4 kernel configuration publishers in "
+            len(calls), 2,
+            "expected exactly 2 kernel configuration publishers in "
             "AntivirusService.cpp, found %d - a module was added or dropped"
             % len(calls))
 
         expected = {
-            "RegistryProtection": "SyncProtectedKeysToKernel",
-            "FileProtection": "SyncProtectedPathsToKernel",
             "SelfDefense": "SyncProtectedProcessesToKernel",
             "SelfDefenseInstallTree": "SyncProductInstallTreeToKernel",
         }
@@ -13649,6 +13665,15 @@ class KernelConfigPublisherContractTests(unittest.TestCase):
             missing, [],
             "these configuration owners have no publisher, so their kernel-side "
             "protection stays unconfigured: %s" % missing)
+
+        # Neither removed module may quietly return as a publisher: its push has no
+        # kernel handler, so it would only re-push a frame the driver refuses.
+        joined = "".join(calls)
+        for gone in ("FileProtection", "RegistryProtection"):
+            self.assertNotIn(
+                '"%s"' % gone, joined,
+                "%s registered a kernel-config publisher again; the driver has no "
+                "handler for its path/key list (task 158/361)" % gone)
 
         for name, call in seen.items():
             self.assertTrue(
@@ -14748,10 +14773,10 @@ class KernelConfigDeliveryReportingContractTests(unittest.TestCase):
 
         registrations = source.count("RegisterKernelConfigPublisher(")
         self.assertGreaterEqual(
-            registrations, 3,
-            "expected at least the 3 measured kernel-config registrations, found "
-            "%d; the discard assertion below would otherwise be vacuous"
-            % registrations)
+            registrations, 2,
+            "expected at least the 2 real kernel-config registrations (process "
+            "registration + install-tree), found %d; the discard assertion below "
+            "would otherwise be vacuous" % registrations)
 
         offenders = [
             line.strip() for line in source.split("\n")
@@ -14762,19 +14787,24 @@ class KernelConfigDeliveryReportingContractTests(unittest.TestCase):
             "no registration may discard its sync result: the answer is what the "
             "summary reports. Found %d discard(s): %s" % (len(offenders), offenders))
 
-    def test_both_kernel_syncs_are_nodiscard(self):
+    def test_the_real_kernel_syncs_are_nodiscard(self):
+        # The surviving kernel syncs both live in SelfDefense: the per-process
+        # registration and the product install-tree. Each returns a delivery result
+        # that the publisher aggregator reports, so each must be [[nodiscard]] so a
+        # future caller cannot silently drop it. FileProtection/RegistryProtection
+        # no longer have a kernel sync - their path/key list had no handler and was
+        # removed (task 158/361).
         for label, path, decl in (
-            ("FileProtection", FILE_PROTECTION_HPP_PATH,
-             "[[nodiscard]] bool SyncProtectedPathsToKernel();"),
-            ("SelfDefense", SELF_DEFENSE_HPP_PATH,
+            ("SelfDefense.SyncProtectedProcessesToKernel", SELF_DEFENSE_HPP_PATH,
              "[[nodiscard]] bool SyncProtectedProcessesToKernel();"),
+            ("SelfDefense.SyncProductInstallTreeToKernel", SELF_DEFENSE_HPP_PATH,
+             "[[nodiscard]] bool SyncProductInstallTreeToKernel();"),
         ):
             source = strip_c_comments(read_source(path))
             self.assertTrue(
                 decl in source,
-                "%s's kernel sync must be declared [[nodiscard]] bool so a future "
-                "caller cannot silently drop the delivery result, matching "
-                "RegistryProtection which has always reported its outcome" % label)
+                "%s must be declared [[nodiscard]] bool so a future caller cannot "
+                "silently drop the delivery result" % label)
 
 class HoneypotConcealmentContractTests(unittest.TestCase):
     """Decoy concealment must be verified, and recorded as achieved not requested.

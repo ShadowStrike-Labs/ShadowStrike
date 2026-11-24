@@ -227,5 +227,111 @@ class WireContractDeadSendsContract(unittest.TestCase):
                       "process tree - that is the real block")
 
 
+class SelfProtectionKernelRegistrationContract(unittest.TestCase):
+    """The self-protection modules register with the driver through frames the
+    driver actually accepts, or not at all (tasks 158 / 361, config-sync).
+
+    Three user-mode self-protection syncs were mis-framed:
+
+      * SelfDefense pushed [uint32 count][pid...] stamped RegisterProtectedProcess,
+        but MhpHandleProtectedProcessRegister reads ONE fixed
+        SHADOWSTRIKE_PROTECTED_PROCESS (528 bytes). For any realistic set the blob
+        is smaller than that struct, so the driver rejected it with
+        STATUS_INVALID_PARAMETER and registered nothing - while the method logged
+        success and marked every process kernelProtected. It now sends one framed
+        SHADOWSTRIKE_PROTECTED_PROCESS per PID, which the handler (and
+        ObAddProtectedProcess behind it, for handle-access stripping) accepts.
+
+      * FileProtection and RegistryProtection pushed a [count][wide strings] list
+        stamped FilterMessageType_UpdatePolicy. MhpHandlePolicyUpdate wants a fixed
+        SHADOWSTRIKE_POLICY_UPDATE and refuses the list; no kernel handler admits an
+        arbitrary path/key list at all. Those pushes protected nothing while logging
+        "Synced N". They are removed: the product's OWN files and keys are protected
+        by the driver's built-in self-protection (SelfProtect.c seeds the install
+        tree and \\REGISTRY\\MACHINE\\SOFTWARE\\ShadowStrike and enforces them with a
+        Windows-signed servicing exemption), so the removal weakens no protection -
+        it deletes a false claim.
+
+    This pins the per-item process frame, the absence of the dead list pushes and
+    their false logs and dead publishers, and - as the detection-integrity premise
+    for the removal - that the driver's own asset protection is still present.
+    """
+
+    def test_selfdefense_registers_one_process_per_message(self) -> None:
+        src = _read("src/PhantomCore/SelfProtection/SelfDefense.cpp")
+        for token in ("FilterMessageType_RegisterProtectedProcess",
+                      "sizeof(SHADOWSTRIKE_PROTECTED_PROCESS)",
+                      "body->ProcessId = item.pid"):
+            self.assertIn(
+                token, src,
+                "SelfDefense must register one SHADOWSTRIKE_PROTECTED_PROCESS per PID "
+                "(missing %r) - the driver registers exactly one process per message "
+                "(task 158/361)" % token)
+
+    def test_selfdefense_no_longer_sends_the_pid_blob(self) -> None:
+        src = _read("src/PhantomCore/SelfProtection/SelfDefense.cpp")
+        self.assertNotIn(
+            "count * sizeof(uint32_t)", src,
+            "SelfDefense still builds the [count][pid...] blob the driver rejects as "
+            "too small for SHADOWSTRIKE_PROTECTED_PROCESS (task 158/361)")
+        self.assertNotIn(
+            "Synced %u protected processes to kernel", src,
+            "SelfDefense still logs the old blanket success for the rejected blob "
+            "(task 158/361)")
+
+    def test_file_and_registry_dead_list_push_removed(self) -> None:
+        fp = _read("src/PhantomCore/SelfProtection/FileProtection.cpp")
+        rp = _read("src/PhantomCore/SelfProtection/RegistryProtection.cpp")
+        self.assertNotIn(
+            "SyncProtectedPathsToKernel", fp,
+            "FileProtection still defines the dead path-list push (task 158/361)")
+        self.assertNotIn(
+            "SyncProtectedKeysToKernel", rp,
+            "RegistryProtection still defines the dead key-list push (task 158/361)")
+        for src, label in ((fp, "FileProtection"), (rp, "RegistryProtection")):
+            self.assertNotIn(
+                "FilterMessageType_UpdatePolicy", src,
+                "%s still stamps UpdatePolicy on a path/key list the driver refuses "
+                "(task 158/361)" % label)
+        self.assertNotIn(
+            "Synced %u protected paths", fp,
+            "FileProtection still logs the false path-sync success (task 158/361)")
+        self.assertNotIn(
+            "Synced %u protected registry keys", rp,
+            "RegistryProtection still logs the false key-sync success (task 158/361)")
+
+    def test_dead_publishers_removed_real_ones_kept(self) -> None:
+        svc = _read("src/PhantomCore/Service/AntivirusService.cpp")
+        for dead in ('RegisterKernelConfigPublisher("FileProtection"',
+                     'RegisterKernelConfigPublisher("RegistryProtection"'):
+            self.assertNotIn(
+                dead, svc,
+                "AntivirusService still registers a dead kernel-config publisher (%s) "
+                "for a list the driver refuses (task 158/361)" % dead)
+        for live in ('RegisterKernelConfigPublisher("SelfDefense"',
+                     'RegisterKernelConfigPublisher("SelfDefenseInstallTree"'):
+            self.assertIn(
+                live, svc,
+                "AntivirusService dropped a REAL kernel-config publisher (%s); the "
+                "process and install-tree registrations must still re-push on "
+                "channel-up (task 158/361)" % live)
+
+    def test_driver_still_protects_the_products_own_assets(self) -> None:
+        # The detection-integrity premise for removing the user-mode list pushes:
+        # the driver protects the product's OWN files and keys itself. If this
+        # breaks, the removal above is no longer safe and must be revisited.
+        selfprot = _read("PhantomSensor/PhantomSensor/SelfProtection/SelfProtect.c")
+        self.assertIn(
+            "ShadowStrikeAddProtectedRegistryKey(", selfprot,
+            "the driver no longer seeds a built-in protected registry key")
+        self.assertIn(
+            "SHADOWSTRIKE_REG_OUR_SOFTWARE", selfprot,
+            "the driver no longer seeds the product's own SOFTWARE key for protection")
+        precreate = _read("PhantomSensor/PhantomSensor/Callbacks/FileSystem/PreCreate.c")
+        self.assertIn(
+            "ShadowStrikeShouldBlockFileAccess", precreate,
+            "the driver's create path no longer consults built-in file self-protection")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
