@@ -1243,16 +1243,6 @@ public:
     // ========================================================================
 
     /**
-     * @brief Synchronize protected key list to kernel driver.
-     *
-     * Sends the current protected-key set via IPCManager so the kernel
-     * RegistryCallback module can block writes in real time (pre-operation).
-     *
-     * @return true if the message was sent successfully.
-     */
-    [[nodiscard]] bool SyncProtectedKeysToKernel();
-
-    /**
      * @brief Handle a registry event that arrived from the kernel driver.
      *
      * Called by the IPCManager RegistryHandler dispatch when

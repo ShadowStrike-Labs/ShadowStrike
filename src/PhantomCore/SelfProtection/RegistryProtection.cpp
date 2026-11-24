@@ -336,7 +336,15 @@ public:
         // Running after confirming no racing Shutdown occurred.
         lock.unlock();
 
-        const bool kernelSync = SyncProtectedKeysToKernel();
+        // This module protects the configured key set in USER MODE and handles
+        // the driver's registry self-protect alerts (RegisterKernelHandler). It
+        // does NOT push a key list to the driver: kernel-side protection of the
+        // product's OWN keys is enforced by the driver's built-in self-protection
+        // (SelfProtect.c seeds \REGISTRY\MACHINE\SOFTWARE\ShadowStrike and denies
+        // non-signed writers via ShadowStrikeShouldBlockRegistryAccess, with a
+        // Windows-signed servicing exemption for the product's own uninstall).
+        // No kernel message admits an arbitrary user-mode key list; the former
+        // UpdatePolicy-framed push was refused and protected nothing.
         RegisterKernelHandler();
 
         lock.lock();
@@ -352,8 +360,7 @@ public:
         }
 
         m_status = ModuleStatus::Running;
-        SS_LOG_INFO(LOG_CATEGORY, L"Registry protection initialized successfully (kernel sync %s)",
-            kernelSync ? L"ok" : L"unavailable");
+        SS_LOG_INFO(LOG_CATEGORY, L"Registry protection initialized successfully");
         SS_LOG_INFO(LOG_CATEGORY, L"Protected keys: %llu, Mode: %hs",
             m_stats.totalProtectedKeys.load(std::memory_order_relaxed),
             std::string(GetProtectionModeName(m_mode)).c_str());
@@ -2530,81 +2537,6 @@ private:
     // ========================================================================
 public:
 
-    [[nodiscard]] bool SyncProtectedKeysToKernel() {
-        try {
-            // Gather keys under shared lock
-            std::vector<std::wstring> keys;
-            {
-                std::shared_lock lock(m_mutex);
-                keys.reserve(m_protectedKeys.size());
-                for (const auto& [path, _] : m_protectedKeys) {
-                    keys.push_back(path);
-                }
-            }
-
-            if (keys.empty()) {
-                SS_LOG_DEBUG(LOG_CATEGORY, L"No registry keys to sync to kernel");
-                return true;
-            }
-
-            // Build payload: uint32_t count, then count null-terminated wide strings
-            uint32_t count = static_cast<uint32_t>(std::min<size_t>(keys.size(), 4096));
-            std::vector<uint8_t> payload;
-            payload.resize(sizeof(uint32_t));
-            std::memcpy(payload.data(), &count, sizeof(count));
-
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto& k = keys[i];
-                // Sanity cap: skip key paths > 32KB to prevent overflow
-                constexpr size_t MAX_KEY_PATH_BYTES = 32768;
-                size_t byteLen = (k.size() + 1) * sizeof(wchar_t);
-                if (k.size() > MAX_KEY_PATH_BYTES / sizeof(wchar_t) || byteLen > MAX_KEY_PATH_BYTES) {
-                    SS_LOG_WARN(LOG_CATEGORY, L"Skipping oversized key path (%zu chars)", k.size());
-                    continue;
-                }
-                size_t offset = payload.size();
-                payload.resize(offset + byteLen);
-                std::memcpy(payload.data() + offset, k.c_str(), byteLen);
-            }
-
-            size_t totalSize = sizeof(SHADOWSTRIKE_MESSAGE_HEADER) + payload.size();
-            if (totalSize > static_cast<size_t>(UINT32_MAX)) {
-                SS_LOG_ERROR(LOG_CATEGORY, L"Kernel registry sync payload too large (%zu bytes)", totalSize);
-                return false;
-            }
-
-            std::vector<uint8_t> message(totalSize, 0);
-            auto* header = reinterpret_cast<SHADOWSTRIKE_MESSAGE_HEADER*>(message.data());
-            header->Magic       = SHADOWSTRIKE_MESSAGE_MAGIC;
-            header->Version     = SHADOWSTRIKE_PROTOCOL_VERSION;
-            header->MessageType = static_cast<UINT16>(FilterMessageType_UpdatePolicy);
-            header->MessageId   = m_nextEventId.fetch_add(1);
-            header->TotalSize   = static_cast<UINT32>(totalSize);
-            header->DataSize    = static_cast<UINT32>(payload.size());
-
-            LARGE_INTEGER ts;
-            QueryPerformanceCounter(&ts);
-            header->Timestamp = ts.QuadPart;
-            header->Flags     = 0;
-
-            std::memcpy(message.data() + sizeof(SHADOWSTRIKE_MESSAGE_HEADER),
-                         payload.data(), payload.size());
-
-            auto& ipc = Communication::IPCManager::Instance();
-            bool sent = ipc.SendToKernel(message.data(), message.size());
-
-            if (sent) {
-                SS_LOG_INFO(LOG_CATEGORY, L"Synced %u protected registry keys to kernel driver", count);
-            } else {
-                SS_LOG_WARN(LOG_CATEGORY, L"Failed to sync registry keys to kernel (driver may not be loaded)");
-            }
-            return sent;
-        } catch (const std::exception& e) {
-            SS_LOG_WARN(LOG_CATEGORY, L"Kernel registry sync exception: %hs", e.what());
-            return false;
-        }
-    }
-
     void OnKernelRegistryEventInternal(const void* data, size_t size) {
         // Parse RegistryOpRequest from kernel notification
         if (!data || size < sizeof(Communication::RegistryOpRequest)) {
@@ -2669,11 +2601,13 @@ public:
         // the target is a protected key and the operation writes
         // (RegistryCallback.c:2007). That is the predicate reproduced here.
         //
-        // STATED PRECISELY: this is our own view of the protected set, kept in
-        // step with the kernel's by SyncProtectedKeysToKernel. It is a faithful
-        // reading of the same rule, not an echo of the kernel's decision - the
-        // notification carries no "was denied" bit to read. Where they could
-        // disagree, this under-claims rather than over-claims.
+        // STATED PRECISELY: this is our OWN user-mode view of the protected set.
+        // It is a faithful reading of the same rule the driver applies (protected
+        // key + write operation), not an echo of the kernel's decision - the
+        // notification carries no "was denied" bit to read. The driver maintains
+        // its own protected-key set (SelfProtect.c seeds the product's keys); this
+        // view is not synchronised to it, so where they could disagree, this
+        // under-claims rather than over-claims.
         bool denied = false;
         if (!event.keyPath.empty() && IsKeyProtected(event.keyPath)) {
             constexpr auto writeOps = static_cast<uint32_t>(RegistryOperation::AllWrite);
@@ -3264,10 +3198,6 @@ std::vector<std::wstring> RegistryProtection::FindImageHijackValues(HKEY key) {
 
 std::string RegistryProtection::GetVersionString() noexcept {
     return RegistryProtectionImpl::GetVersionString();
-}
-
-bool RegistryProtection::SyncProtectedKeysToKernel() {
-    return m_impl->SyncProtectedKeysToKernel();
 }
 
 void RegistryProtection::OnKernelRegistryEvent(const void* data, size_t size) {

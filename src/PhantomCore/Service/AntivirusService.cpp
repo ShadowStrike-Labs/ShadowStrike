@@ -639,32 +639,25 @@ public:
                 auto& ipc = Communication::IPCManager::Instance();
 
                 // Each publisher RETURNS whether the kernel took its configuration,
-                // and the aggregator counts confirmations rather than calls. The
-                // RegistryProtection sync already returned bool and this site used
-                // to discard it with an explicit (void) - the answer was available
-                // and thrown away, which is why the 1.0.100 summary could claim
-                // success while all three pushes were being refused.
-                //
-                // An uninitialized module returns false: it genuinely has no
+                // and the aggregator counts confirmations rather than calls. An
+                // uninitialized module returns false: it genuinely has no
                 // configuration in the kernel. The aggregator reports that as
                 // "not confirmed" rather than as a failed send, because it does
                 // not know which of the two it was and must not guess.
-                ipc.RegisterKernelConfigPublisher("RegistryProtection", [] {
-                    if (Security::RegistryProtection::HasInstance() &&
-                        Security::RegistryProtection::Instance().IsInitialized()) {
-                        return Security::RegistryProtection::Instance().SyncProtectedKeysToKernel();
-                    }
-                    return false;
-                });
-
-                ipc.RegisterKernelConfigPublisher("FileProtection", [] {
-                    if (Security::FileProtection::HasInstance() &&
-                        Security::FileProtection::Instance().IsInitialized()) {
-                        return Security::FileProtection::Instance().SyncProtectedPathsToKernel();
-                    }
-                    return false;
-                });
-
+                //
+                // There is deliberately NO FileProtection/RegistryProtection
+                // publisher. Those modules protect the product's configured file
+                // and key sets in USER MODE; the driver protects the product's OWN
+                // assets itself (SelfProtect.c seeds the install tree into
+                // g_ProtectedPaths and \REGISTRY\MACHINE\SOFTWARE\ShadowStrike, and
+                // enforces them on the create/write/set-info/section and registry
+                // paths with a Windows-signed servicing exemption). There is no
+                // kernel handler that admits an arbitrary user-mode path/key list,
+                // so pushing one is impossible, not merely unimplemented: the former
+                // UpdatePolicy-framed pushes were refused by the driver and protected
+                // nothing while reporting success. Admitting user-configured EXTRA
+                // targets is a separate feature (per-item handler + native-path
+                // conversion), not a publisher over a message the driver rejects.
                 ipc.RegisterKernelConfigPublisher("SelfDefense", [] {
                     if (Security::SelfDefense::HasInstance() &&
                         Security::SelfDefense::Instance().IsInitialized()) {

@@ -446,7 +446,6 @@ public:
 
     // Kernel bridge + auth (called by public FileProtection facade)
     [[nodiscard]] std::string GenerateAuthorizationToken() const;
-    [[nodiscard]] bool SyncProtectedPathsToKernel();
     void OnKernelBlockEventInternal(const void* data, uint32_t size);
 
 private:
@@ -726,18 +725,23 @@ FileProtectionImpl::~FileProtectionImpl() {
                 FileProtectionConstants::VERSION_PATCH,
                 std::string(GetProtectionModeName(config.mode)).c_str());
 
-    // WIRE-02: Sync protected paths to kernel driver after initialization
-    // Release lock first — kernel bridge may block on filter port I/O
+    // Release the lock before any IPC: the kernel event-handler registration
+    // below can block on filter-port I/O.
     lock.unlock();
-    if (!SyncProtectedPathsToKernel()) {
-        // Expected at this point on a cold start: the filter port is usually not
-        // up yet. Said plainly so the line is not mistaken for a defect, and so
-        // its ABSENCE of a follow-up confirmation would be.
-        SS_LOG_WARN(L"FileProtection",
-                    L"Initial protected-path sync to the kernel did not confirm; the kernel "
-                    L"enforces no path protection until the IPC channel is established and "
-                    L"the registered publisher re-pushes this list");
-    }
+
+    // This module protects the configured file set in USER MODE. It does NOT
+    // push that set to the driver. Kernel-side file self-protection of the
+    // product's OWN assets is enforced by the driver's built-in self-protection
+    // module: PhantomSensor SelfProtection/SelfProtect.c seeds the product
+    // install tree into g_ProtectedPaths and denies non-signed writers/deleters
+    // on the create/write/set-info/section paths (ShadowStrikeShouldBlockFileAccess),
+    // with a Windows-signed servicing exemption so the product's own signed
+    // uninstall still works. There is no kernel message that admits an arbitrary
+    // user-mode path list - the former UpdatePolicy-framed push was refused by
+    // the driver and protected nothing while reporting success - so it has been
+    // removed rather than left to lie. Admitting user-configured EXTRA paths is a
+    // separate feature (a per-item kernel handler feeding ShadowStrikeAddProtectedPath
+    // plus Win32->device native-path conversion).
 
     // WIRE-03: Register handler for kernel-side file protection block events
     try {
@@ -2845,90 +2849,8 @@ void FileProtectionImpl::TrackFileModification(std::wstring_view path, uint32_t 
 }
 
 // ============================================================================
-// KERNEL BRIDGE IMPLEMENTATION (WIRE-01, WIRE-03)
+// KERNEL BRIDGE IMPLEMENTATION (WIRE-03)
 // ============================================================================
-
-bool FileProtectionImpl::SyncProtectedPathsToKernel() {
-    // WIRE-01: Serialize all user-mode protected paths and push to kernel driver
-    // via IPCManager so FpCheckAccess() in PreCreate.c can enforce them.
-    try {
-        // Gather paths under shared lock
-        std::vector<std::wstring> paths;
-        {
-            std::shared_lock lock(m_mutex);
-            paths.reserve(m_protectedFiles.size() + m_protectedDirectories.size());
-            for (const auto& [p, _] : m_protectedFiles) {
-                paths.push_back(p);
-            }
-            for (const auto& [p, _] : m_protectedDirectories) {
-                paths.push_back(p);
-            }
-        }
-
-        if (paths.empty()) {
-            // Nothing to deliver, so the kernel's (empty) state already matches
-            // ours. Reporting this as a failure would send the next reader
-            // hunting a transport problem that does not exist.
-            SS_LOG_DEBUG(L"FileProtection", L"No paths to sync to kernel");
-            return true;
-        }
-
-        // Build the payload: uint32_t count, then count null-terminated wide strings
-        uint32_t count = static_cast<uint32_t>(std::min<size_t>(paths.size(), 4096));
-        std::vector<uint8_t> payload;
-        payload.resize(sizeof(uint32_t));
-        std::memcpy(payload.data(), &count, sizeof(count));
-
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto& p = paths[i];
-            size_t byteLen = (p.size() + 1) * sizeof(wchar_t);
-            size_t offset = payload.size();
-            payload.resize(offset + byteLen);
-            std::memcpy(payload.data() + offset, p.c_str(), byteLen);
-        }
-
-        // Build SHADOWSTRIKE_MESSAGE_HEADER + payload
-        size_t totalSize = sizeof(SHADOWSTRIKE_MESSAGE_HEADER) + payload.size();
-
-        // Guard against payload exceeding UINT32_MAX (message header fields are 32-bit)
-        if (totalSize > static_cast<size_t>(UINT32_MAX)) {
-            SS_LOG_ERROR(L"FileProtection", L"Kernel sync payload too large (%zu bytes)", totalSize);
-            return false;
-        }
-
-        std::vector<uint8_t> message(totalSize, 0);
-
-        auto* header = reinterpret_cast<SHADOWSTRIKE_MESSAGE_HEADER*>(message.data());
-        header->Magic       = SHADOWSTRIKE_MESSAGE_MAGIC;
-        header->Version     = SHADOWSTRIKE_PROTOCOL_VERSION;
-        header->MessageType = static_cast<UINT16>(FilterMessageType_UpdatePolicy);
-        header->MessageId   = m_nextEventId.fetch_add(1);
-        header->TotalSize   = static_cast<UINT32>(totalSize);
-        header->DataSize    = static_cast<UINT32>(payload.size());
-
-        LARGE_INTEGER ts;
-        QueryPerformanceCounter(&ts);
-        header->Timestamp = ts.QuadPart;
-        header->Flags     = 0;
-
-        std::memcpy(message.data() + sizeof(SHADOWSTRIKE_MESSAGE_HEADER),
-                     payload.data(), payload.size());
-
-        // Send via IPCManager
-        auto& ipc = Communication::IPCManager::Instance();
-        bool sent = ipc.SendToKernel(message.data(), message.size());
-
-        if (sent) {
-            SS_LOG_INFO(L"FileProtection", L"Synced %u protected paths to kernel driver", count);
-            return true;
-        }
-        SS_LOG_WARN(L"FileProtection", L"Failed to sync paths to kernel (driver may not be loaded)");
-        return false;
-    } catch (const std::exception& e) {
-        SS_LOG_WARN(L"FileProtection", L"Kernel path sync exception: %hs", e.what());
-    }
-    return false;
-}
 
 void FileProtectionImpl::OnKernelBlockEventInternal(const void* data, uint32_t size) {
     // WIRE-03: Handle block events received from the kernel driver.
@@ -3300,10 +3222,6 @@ void FileProtection::ClearEventHistory(std::string_view authorizationToken) {
 
 [[nodiscard]] std::string FileProtection::GenerateAuthorizationToken() const {
     return m_impl->GenerateAuthorizationToken();
-}
-
-bool FileProtection::SyncProtectedPathsToKernel() {
-    return m_impl->SyncProtectedPathsToKernel();
 }
 
 void FileProtection::OnKernelBlockEvent(const void* data, uint32_t size) {
