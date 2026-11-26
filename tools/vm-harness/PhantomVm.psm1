@@ -268,26 +268,76 @@ function Restart-PhantomGuest {
     $before = Get-PhantomGuestBootTime
     Write-VmLog "Power-cycling guest (booted $($before.ToString('HH:mm:ss')) UTC)"
 
-    # 1. Graceful stop, bounded. Hard stop only if the guest will not power off.
-    try { Stop-PhantomVm } catch { Write-VmLog "graceful stop: $($_.Exception.Message)" }
-    $stopDeadline = [DateTime]::UtcNow.AddSeconds(240)
+    # 1. CLEAN in-guest shutdown first, THEN fall back to vmrun stop.
+    #    'vmrun stop soft' fails immediately (-1) on this encrypted VM, so the old path
+    #    always fell through to a HARD power-off. A hard power-off is an UNCLEAN shutdown:
+    #    Windows marks the next boot dirty and boot-triggered (ONSTART) tasks do NOT fire -
+    #    which is exactly why the driver's Stage-2 install task never ran and the harness
+    #    had never once loaded the driver. A real MSI restart is clean and fires ONSTART,
+    #    so the harness must shut down cleanly too. Disabling hiberboot makes 'shutdown /s'
+    #    a FULL shutdown, so the Start-PhantomVm below is a true cold boot (fires ONSTART)
+    #    while remaining a full power-cycle - the thing that restores the guest-exec channel
+    #    (task 390) and lets the first-run signature-DB seed flush (task 389).
+    $cleanOff = $false
+    try {
+        $sd = Invoke-PhantomGuestScript -TimeoutSec 60 -AllowFailure -Script @'
+& powercfg /h off 2>&1 | Out-Null
+Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowStyle Hidden
+'clean-shutdown-issued'
+'@
+        if ($sd -and ($sd.Output -match 'clean-shutdown-issued')) {
+            $cleanOff = $true
+            Write-VmLog 'Clean in-guest shutdown issued (hiberboot off -> true cold boot, ONSTART fires)'
+        }
+    } catch { Write-VmLog "clean in-guest shutdown unavailable: $($_.Exception.Message)" }
+
+    # The clean-shutdown guest-exec OFTEN reports failure even when it worked: 'shutdown
+    # /s /t 0 /f' tears down VMware Tools mid-call, so the result file cannot be read back.
+    # The shutdown is still issued (Start-Process launched it before Tools died), so wait
+    # generously for the power-off regardless of the reported result, and only fall back
+    # to vmrun if it genuinely does not power off.
+    $stopDeadline = [DateTime]::UtcNow.AddSeconds(120)
     while ((Test-PhantomVmRunning) -and [DateTime]::UtcNow -lt $stopDeadline) { Start-Sleep -Seconds 5 }
+
+    # Fallback 1: vmrun graceful (ACPI) stop, bounded.
     if (Test-PhantomVmRunning) {
-        Write-VmLog 'Guest still running after the graceful-stop window - hard stop'
+        Write-VmLog 'Still running - vmrun graceful stop'
+        try { Stop-PhantomVm } catch { Write-VmLog "graceful stop: $($_.Exception.Message)" }
+        $g = [DateTime]::UtcNow.AddSeconds(180)
+        while ((Test-PhantomVmRunning) -and [DateTime]::UtcNow -lt $g) { Start-Sleep -Seconds 5 }
+    }
+    # Fallback 2: hard stop (UNCLEAN - ONSTART may not fire; last resort only).
+    if (Test-PhantomVmRunning) {
+        Write-VmLog 'Still running after graceful window - hard stop (last resort; ONSTART may not fire)'
         try { Stop-PhantomVm -Hard } catch { Write-VmLog "hard stop: $($_.Exception.Message)" }
-        $hardDeadline = [DateTime]::UtcNow.AddSeconds(120)
-        while ((Test-PhantomVmRunning) -and [DateTime]::UtcNow -lt $hardDeadline) { Start-Sleep -Seconds 5 }
+        $h = [DateTime]::UtcNow.AddSeconds(120)
+        while ((Test-PhantomVmRunning) -and [DateTime]::UtcNow -lt $h) { Start-Sleep -Seconds 5 }
     }
     if (Test-PhantomVmRunning) { throw "Guest did not power off within the stop window" }
 
-    # 2. Cold boot, then wait for a working guest-exec channel and a new boot time.
+    # 2. Cold boot. Prefer a working guest-exec channel + a new boot time. But once the
+    #    driver loads (it now does, because the boot is clean), it scores and blocks the
+    #    SYSTEM-spawned encoded PowerShell that guest-exec uses, so guest-exec can be
+    #    unavailable even though the guest is fully up. Use VMware Tools 'running' (no guest
+    #    process spawn, so a blocking driver cannot mask it) as a liveness fallback, with a
+    #    grace period, rather than mistaking a driver-loaded guest for a hung boot.
     Start-PhantomVm
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $toolsFirst = $null
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
             Wait-PhantomVmGuest -TimeoutSec 60
             $now = Get-PhantomGuestBootTime
             if ($now -gt $before.AddSeconds(5)) { Write-VmLog "Guest back up (booted $($now.ToString('HH:mm:ss')) UTC)"; return }
+        } catch { }
+        try {
+            if ((Invoke-Vmrun -Command checkToolsState -TimeoutSec 30).Output -match 'running') {
+                if (-not $toolsFirst) { $toolsFirst = [DateTime]::UtcNow }
+                elseif (([DateTime]::UtcNow - $toolsFirst).TotalSeconds -ge 150) {
+                    Write-VmLog 'Guest up (VMware Tools running) but guest-exec unavailable - a loaded driver is blocking process spawns; continuing with file-copy collection'
+                    return
+                }
+            }
         } catch { }
         Start-Sleep -Seconds 5
     }
