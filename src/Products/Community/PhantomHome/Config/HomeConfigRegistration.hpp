@@ -33,6 +33,7 @@ namespace Keys {
     inline constexpr std::string_view AutoQuarantine              = "Home/Protection/AutoQuarantine";
     inline constexpr std::string_view PUPDetection                = "Home/Protection/PUPDetection";
     inline constexpr std::string_view RansomwareShield            = "Home/Protection/RansomwareShield";
+    inline constexpr std::string_view VulnerableDriverPolicy      = "Home/Protection/VulnerableDriverPolicy";
 
     // --- Scan Settings ---
     inline constexpr std::string_view QuickScanOnStartup          = "Home/Scan/QuickScanOnStartup";
@@ -184,6 +185,20 @@ enum class BackupSchedule : uint32_t {
 /// @brief Validates the current Home configuration.
 /// @return true if configuration is valid
 [[nodiscard]] bool ValidateConfiguration();
+
+/// @brief Applies persisted protection settings to the live engine and
+///        subscribes for later user changes. Call once after the configuration
+///        is registered and validated. Currently applies the vulnerable-driver
+///        (BYOVD) response policy: this is the Home-tier bridge between the
+///        "Home/Protection/*" config keys and the tier-agnostic engine setters
+///        on RealTimeProtection. EDR/XDR tiers bridge their own keys the same way.
+/// @return true if the settings were applied and the subscription installed
+[[nodiscard]] bool ApplyProtectionPolicies();
+
+/// @brief Releases the configuration-change subscriptions installed by
+///        ApplyProtectionPolicies(). Call during Home shutdown so no callback
+///        runs against a torn-down engine. Idempotent and never throws.
+void ReleaseProtectionPolicySubscriptions() noexcept;
 
 /// @brief Resets all Home configuration keys to their registered defaults.
 ///        Useful for the "Restore Defaults" button in the Home UI.

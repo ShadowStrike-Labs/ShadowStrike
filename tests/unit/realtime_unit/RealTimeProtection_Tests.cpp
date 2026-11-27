@@ -37,6 +37,33 @@ protected:
     }
 };
 
+// BYOVD vulnerable-driver response policy: the pure decision and the config
+// parse. Both hold at compile time via static_asserts in the header; these
+// cases document the contract in the runtime suite and guard against a future
+// edit that drops the asserts.
+TEST(VulnerableDriverPolicyTest, DecideByovdActionHonoursPolicyAndDetection) {
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::Off, true), ByovdAction::None);
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::AlertOnly, true), ByovdAction::Alert);
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::Block, true), ByovdAction::Block);
+
+    // No detection never acts, whatever the policy.
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::Off, false), ByovdAction::None);
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::AlertOnly, false), ByovdAction::None);
+    EXPECT_EQ(DecideByovdAction(VulnerableDriverPolicy::Block, false), ByovdAction::None);
+}
+
+TEST(VulnerableDriverPolicyTest, ConfigValueMapsToPolicyAndFailsSafeToOff) {
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(0), VulnerableDriverPolicy::Off);
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(1), VulnerableDriverPolicy::AlertOnly);
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(2), VulnerableDriverPolicy::Block);
+
+    // Out-of-range (corrupt or future-versioned) config fails safe to Off,
+    // never to an unintended Block.
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(3), VulnerableDriverPolicy::Off);
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(100), VulnerableDriverPolicy::Off);
+    EXPECT_EQ(MapConfigValueToVulnerableDriverPolicy(0xFFFFFFFFu), VulnerableDriverPolicy::Off);
+}
+
 TEST_F(RealTimeProtectionTest, ConfigFactoriesAndResetHelpersRemainStable) {
     const auto defaults = RTPConfig::CreateDefault();
     const auto highSecurity = RTPConfig::CreateHighSecurity();

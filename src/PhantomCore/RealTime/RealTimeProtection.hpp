@@ -368,6 +368,37 @@ static_assert(DecideByovdAction(VulnerableDriverPolicy::AlertOnly, false) == Byo
 static_assert(DecideByovdAction(VulnerableDriverPolicy::Block, false) == ByovdAction::None);
 
 /**
+ * @brief Map a persisted configuration value to a VulnerableDriverPolicy.
+ *
+ * The setting is stored as an unsigned integer (0..2) that mirrors the enum's
+ * underlying values. Any value outside that range is treated as Off, so a
+ * corrupted or future-versioned configuration fails safe to "do nothing"
+ * rather than to an unintended Block. The product's config layer owns the key
+ * string; this helper keeps the uint-to-enum parse in one tier-agnostic place
+ * that EDR/XDR can reuse.
+ */
+[[nodiscard]] constexpr VulnerableDriverPolicy
+MapConfigValueToVulnerableDriverPolicy(uint32_t value) noexcept {
+    switch (value) {
+        case static_cast<uint32_t>(VulnerableDriverPolicy::AlertOnly):
+            return VulnerableDriverPolicy::AlertOnly;
+        case static_cast<uint32_t>(VulnerableDriverPolicy::Block):
+            return VulnerableDriverPolicy::Block;
+        case static_cast<uint32_t>(VulnerableDriverPolicy::Off):
+        default:
+            return VulnerableDriverPolicy::Off;
+    }
+}
+
+// Compile-time contract: the three valid values map 1:1, everything else is Off.
+static_assert(MapConfigValueToVulnerableDriverPolicy(0) == VulnerableDriverPolicy::Off);
+static_assert(MapConfigValueToVulnerableDriverPolicy(1) == VulnerableDriverPolicy::AlertOnly);
+static_assert(MapConfigValueToVulnerableDriverPolicy(2) == VulnerableDriverPolicy::Block);
+static_assert(MapConfigValueToVulnerableDriverPolicy(3) == VulnerableDriverPolicy::Off,
+              "out-of-range config must fail safe to Off");
+static_assert(MapConfigValueToVulnerableDriverPolicy(0xFFFFFFFFu) == VulnerableDriverPolicy::Off);
+
+/**
  * @enum KernelVerdict
  * @brief Verdict returned to kernel driver.
  */

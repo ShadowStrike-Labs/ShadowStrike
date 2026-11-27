@@ -6,7 +6,9 @@
 #include "HomeConfigRegistration.hpp"
 #include "PhantomCore/Config/ConfigManager.hpp"
 #include "PhantomCore/Config/ProfileManager.hpp"
+#include "PhantomCore/RealTime/RealTimeProtection.hpp"
 
+#include <atomic>
 #include <type_traits>
 #include <vector>
 
@@ -123,6 +125,12 @@ template <typename T>
         "Protection", "Detect potentially unwanted programs", true);
     ok &= RegKey<bool>(std::string(Keys::RansomwareShield),
         "Protection", "Ransomware behavior shield", true);
+    // Vulnerable-driver (BYOVD) response. OFF by default: many known-vulnerable
+    // drivers are legitimate signed software (RTCore64 in MSI Afterburner,
+    // DBUtil in Dell tooling), so the product acts only when the user opts in.
+    // 0=Off, 1=AlertOnly, 2=Block; parsed by MapConfigValueToVulnerableDriverPolicy.
+    ok &= RegKeyRange<uint32_t>(std::string(Keys::VulnerableDriverPolicy),
+        "Protection", "Vulnerable driver (BYOVD) response", 0u, 0u, 2u);
 
     // ---- Scan Settings ----
     ok &= RegKey<bool>(std::string(Keys::QuickScanOnStartup),
@@ -541,6 +549,70 @@ template <typename T>
     }
 
     return valid;
+}
+
+// ============================================================================
+// ApplyProtectionPolicies  (persisted config -> live engine bridge)
+// ============================================================================
+
+namespace {
+
+// Id of the "Home/Protection/VulnerableDriverPolicy" change subscription so
+// ReleaseProtectionPolicySubscriptions() can remove it at shutdown. Written
+// once at startup, read once at shutdown; atomic for visibility across the two
+// phases, which may run on different threads. Zero means "no subscription".
+std::atomic<uint64_t> g_vulnerableDriverPolicyCallbackId{0};
+
+// Reads the persisted BYOVD policy and pushes it to the engine. An out-of-range
+// value fails safe to Off inside MapConfigValueToVulnerableDriverPolicy, so a
+// corrupt store can never silently escalate to Block.
+void PushVulnerableDriverPolicyToEngine() {
+    const auto raw = CM::Instance().GetValue<uint32_t>(
+        std::string(Keys::VulnerableDriverPolicy), 0u);
+    const auto policy =
+        ::ShadowStrike::RealTime::MapConfigValueToVulnerableDriverPolicy(raw);
+    ::ShadowStrike::RealTime::RealTimeProtection::Instance()
+        .SetVulnerableDriverPolicy(policy);
+    Utils::Logger::Info("[Home Config] Vulnerable-driver (BYOVD) policy applied: {}",
+                        static_cast<uint32_t>(policy));
+}
+
+} // anonymous namespace
+
+[[nodiscard]] bool ApplyProtectionPolicies() {
+    try {
+        // Apply the persisted value immediately so the engine reflects the
+        // user's choice from the moment protection starts.
+        PushVulnerableDriverPolicyToEngine();
+
+        // Re-apply on every later change. The service process owns the single
+        // ConfigManager the IPC UpdateConfig handler writes to, so this callback
+        // fires in-process whenever the UI changes the setting. Register once.
+        if (g_vulnerableDriverPolicyCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::VulnerableDriverPolicy),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushVulnerableDriverPolicyToEngine();
+                });
+            g_vulnerableDriverPolicyCallbackId.store(id, std::memory_order_relaxed);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
+        return false;
+    }
+}
+
+void ReleaseProtectionPolicySubscriptions() noexcept {
+    try {
+        const uint64_t id =
+            g_vulnerableDriverPolicyCallbackId.exchange(0, std::memory_order_relaxed);
+        if (id != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(id);
+        }
+    } catch (...) {
+        // Shutdown path: never propagate.
+    }
 }
 
 // ============================================================================

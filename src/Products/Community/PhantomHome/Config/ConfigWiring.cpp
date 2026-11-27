@@ -117,6 +117,17 @@ struct HomeConfigRegistrar final {
                             // the entire product. Issues are already logged
                             // individually by ValidateConfiguration().
                         }
+                        // Bridge persisted protection settings into the live
+                        // engine (currently the BYOVD vulnerable-driver policy)
+                        // and subscribe for later UI changes. Runs after the
+                        // keys are registered (Initialize) and the persisted
+                        // values are loaded. Non-fatal: a failure here leaves
+                        // the engine at its safe defaults.
+                        if (!Cfg::ApplyProtectionPolicies()) {
+                            SS_LOG_WARN(kLogCategory,
+                                L"HomeConfig: ApplyProtectionPolicies() reported a failure — "
+                                L"protection settings may not reflect saved configuration");
+                        }
                         return true;
                     } catch (const std::exception& ex) {
                         SS_LOG_ERROR(kLogCategory,
@@ -130,9 +141,12 @@ struct HomeConfigRegistrar final {
                 },
 
                 .shutdown = []() noexcept {
-                    // Nothing to tear down — config keys remain valid for the
-                    // lifetime of the process and are cleaned up by the
-                    // ConfigManager singleton itself.
+                    // Release config-change subscriptions so no callback runs
+                    // against a torn-down engine. The config keys themselves
+                    // remain valid for the process lifetime and are cleaned up
+                    // by the ConfigManager singleton.
+                    namespace Cfg = ShadowStrike::Products::PhantomHome::Config;
+                    Cfg::ReleaseProtectionPolicySubscriptions();
                 }
             });
         } catch (...) {
