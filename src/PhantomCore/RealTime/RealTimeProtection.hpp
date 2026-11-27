@@ -325,6 +325,49 @@ enum class ProtectionMode : uint8_t {
 };
 
 /**
+ * @enum VulnerableDriverPolicy
+ * @brief User-settable response to a known-vulnerable (BYOVD) driver load.
+ *
+ * OFF by default: many BYOVD drivers are legitimate software (RTCore64.sys in MSI
+ * Afterburner, DBUtil in Dell tooling), so the product does not touch them unless
+ * the user opts in. Owner decision 2026-11-27, task 252.
+ */
+enum class VulnerableDriverPolicy : uint8_t {
+    Off = 0,        ///< Do nothing about vulnerable drivers (default).
+    AlertOnly = 1,  ///< Detect and alert, never remediate.
+    Block = 2       ///< Block the vulnerable driver's load.
+};
+
+/// @brief What a BYOVD detection should trigger, given the configured policy.
+enum class ByovdAction : uint8_t { None, Alert, Block };
+
+/**
+ * @brief Pure policy decision for a vulnerable-driver detection.
+ * @param policy The configured VulnerableDriverPolicy.
+ * @param detected True if the loaded driver matched the vulnerable-driver set.
+ * @return The action to take. A detection acts ONLY per the policy: Off never acts.
+ */
+[[nodiscard]] constexpr ByovdAction DecideByovdAction(VulnerableDriverPolicy policy,
+                                                      bool detected) noexcept {
+    if (!detected) return ByovdAction::None;
+    switch (policy) {
+        case VulnerableDriverPolicy::AlertOnly: return ByovdAction::Alert;
+        case VulnerableDriverPolicy::Block:     return ByovdAction::Block;
+        case VulnerableDriverPolicy::Off:
+        default:                                return ByovdAction::None;
+    }
+}
+
+// Compile-time contract for the policy (no runtime harness needed).
+static_assert(DecideByovdAction(VulnerableDriverPolicy::Off, true) == ByovdAction::None,
+              "Off must never act on a vulnerable-driver detection");
+static_assert(DecideByovdAction(VulnerableDriverPolicy::AlertOnly, true) == ByovdAction::Alert);
+static_assert(DecideByovdAction(VulnerableDriverPolicy::Block, true) == ByovdAction::Block);
+static_assert(DecideByovdAction(VulnerableDriverPolicy::AlertOnly, false) == ByovdAction::None,
+              "no detection must never act, whatever the policy");
+static_assert(DecideByovdAction(VulnerableDriverPolicy::Block, false) == ByovdAction::None);
+
+/**
  * @enum KernelVerdict
  * @brief Verdict returned to kernel driver.
  */
@@ -1709,6 +1752,17 @@ public:
      * @return Current mode.
      */
     [[nodiscard]] ProtectionMode GetProtectionMode() const noexcept;
+
+    /**
+     * @brief Sets the vulnerable-driver (BYOVD) response policy.
+     * @param policy Off (default), AlertOnly, or Block. Owner decision, task 252.
+     */
+    void SetVulnerableDriverPolicy(VulnerableDriverPolicy policy) noexcept;
+
+    /**
+     * @brief Gets the current vulnerable-driver (BYOVD) response policy.
+     */
+    [[nodiscard]] VulnerableDriverPolicy GetVulnerableDriverPolicy() const noexcept;
 
     // ========================================================================
     // EXCLUSION MANAGEMENT

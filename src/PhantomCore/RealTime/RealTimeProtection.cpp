@@ -377,6 +377,9 @@ public:
     // Pause() for why that was both inert and, once fixed, wasteful.
     std::atomic<std::chrono::steady_clock::rep> m_pauseAutoResumeAt{ 0 };
     std::atomic<ProtectionMode> m_mode{ ProtectionMode::BLOCK_KNOWN };
+    // Vulnerable-driver (BYOVD) response policy. Off by default (task 252): the
+    // product does not act on legitimate-but-vulnerable drivers unless the user opts in.
+    std::atomic<VulnerableDriverPolicy> m_vulnerableDriverPolicy{ VulnerableDriverPolicy::Off };
     std::atomic<bool> m_initialized{ false };
 
     // Threading
@@ -6244,7 +6247,15 @@ public:
                     auto& ked = Exploits::KernelExploitDetector::Instance();
                     if (ked.IsInitialized()) {
                         auto driverInfo = ked.ScanDriver(imagePath);
-                        if (driverInfo.isVulnerable || driverInfo.isMicrosoftBlocked || driverInfo.isLOLDriver) {
+                        const bool byovdDetected = driverInfo.isVulnerable ||
+                            driverInfo.isMicrosoftBlocked || driverInfo.isLOLDriver;
+                        // BYOVD response is gated by the user's vulnerable-driver policy
+                        // (off by default, task 252): Off does nothing; AlertOnly and Block
+                        // both report here because image load is notification-only, so real
+                        // load-blocking for Block is a kernel follow-up.
+                        const ByovdAction byovdAction = DecideByovdAction(
+                            m_vulnerableDriverPolicy.load(std::memory_order_acquire), byovdDetected);
+                        if (byovdAction != ByovdAction::None) {
                             Utils::Logger::Error(
                                 "RealTimeProtection: DETECTED vulnerable driver in PID {}: {} "
                                 "[LOLDriver={} MSBlocked={} sha256={}] - reported; a driver "
@@ -9378,6 +9389,14 @@ void RealTimeProtection::SetProtectionMode(ProtectionMode mode) {
 
 ProtectionMode RealTimeProtection::GetProtectionMode() const noexcept {
     return m_impl->m_mode.load();
+}
+
+void RealTimeProtection::SetVulnerableDriverPolicy(VulnerableDriverPolicy policy) noexcept {
+    m_impl->m_vulnerableDriverPolicy.store(policy, std::memory_order_release);
+}
+
+VulnerableDriverPolicy RealTimeProtection::GetVulnerableDriverPolicy() const noexcept {
+    return m_impl->m_vulnerableDriverPolicy.load(std::memory_order_acquire);
 }
 
 // ============================================================================
