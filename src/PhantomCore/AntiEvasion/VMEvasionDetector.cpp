@@ -2440,6 +2440,12 @@ void VMEvasionDetector::CheckWindows(VMEvasionResult& result) {
 // Process Analysis API
 // ============================================================================
 
+bool VMEvasionDetector::IsAntiVMEvasion(const CodeAnalysisResult& code) noexcept {
+    // A real privileged/descriptor instruction, a CPUID timing loop, or an RDTSC
+    // sandwich. CPUID/RDTSC frequency alone is intentionally excluded - see the header.
+    return code.hasPrivilegedInstructions || code.hasCpuidLoop || code.hasRdtscSandwich;
+}
+
 bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
     Utils::ProcessUtils::ProcessId processId,
     ProcessVMEvasionResult& result,
@@ -2452,24 +2458,19 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
     result.evasionScore = 0.0f;
     result.detectedTechniques = AntiVMTechnique::None;
 
-    // THE DECLARED TIMEOUT IS NOW ENFORCED. ProcessAnalysisConfig::timeoutMs has existed
-    // with a 10,000 ms default since this module was written and was read by NOTHING -
-    // measured, this file contained zero occurrences of timeoutMs and zero of steady_clock
-    // in 3,906 lines. So the scan below was unbounded on RealTimeProtection's
-    // process-creation path, which the kernel blocks CreateProcess on and abandons after
-    // PN_VERDICT_REPLY_TIMEOUT_MS = 500. Same class as tasks 36, 49, 52 and 54: a field the
-    // caller sets, an implementation that never reads it, and a call site that looks bounded.
+    // THE DECLARED TIMEOUT IS ENFORCED AT EACH REGION BOUNDARY. ProcessAnalysisConfig::
+    // timeoutMs defaulted to 10,000 ms and was read by nothing, so this scan was unbounded
+    // on RealTimeProtection's process-creation path - the callback the kernel blocks
+    // CreateProcess on and abandons after PN_VERDICT_REPLY_TIMEOUT_MS = 500. The caller now
+    // derives it from the remaining process-notify budget. 0 MEANS NO LIMIT, matching
+    // MetamorphicAnalysisConfig and PackerConfig so there is no third convention.
     //
-    // WHY THE WORK NEEDS A BOUND AT ALL. What follows is a full address-space walk -
-    // VirtualQueryEx from the minimum to the maximum application address - and for every
-    // committed executable image region it allocates up to 16 MB, ReadProcessMemory's it,
-    // and runs a byte-by-byte opcode scan, up to maxMemoryToScan which defaults to 64 MB.
-    // SandboxEvasionDetector's structurally identical target scan measured 367 ms per call
-    // at comparable settings, against a 250 ms budget shared by six detectors.
-    //
-    // 0 MEANS NO LIMIT, matching MetamorphicAnalysisConfig and PackerConfig so a caller
-    // does not have to remember a third convention. The caller on the kernel path passes a
-    // real value derived from the remaining process-notify budget.
+    // THE WORK IS A FULL ADDRESS-SPACE WALK - VirtualQueryEx from the minimum to the
+    // maximum application address - and for every committed executable MEM_IMAGE region it
+    // decodes the instruction stream with AnalyzeCodeBuffer, bounded per region by
+    // ExtendedAnalysisConfig::maxInstructionsPerRegion. The boundary check below stops
+    // starting new regions once the deadline passes; a single region is bounded by the
+    // instruction cap, so the worst-case overrun is one capped decode, not an open scan.
     const bool vmDeadlineEnabled = (config.timeoutMs > 0);
     const auto vmDeadline = std::chrono::steady_clock::now() +
                             std::chrono::milliseconds(config.timeoutMs);
@@ -2501,9 +2502,42 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         // RAII closer
         std::shared_ptr<void> hProcess(rawHandle, [](void* h) { CloseHandle((HANDLE)h); });
 
-        // 3. Scan Memory Regions
-        // Focus on MEM_COMMIT, PAGE_EXECUTE_*, MEM_IMAGE (likely .text sections)
+        // Decode as the target's bitness. A wrong mode turns valid code into garbage
+        // instructions and can manufacture anti-VM mnemonics that are not there, so a failed
+        // IsWow64Process query defaults to host bitness (this binary is x64) and is logged
+        // rather than guessed silently - the same handling AnalyzeProcessExtended uses.
+        BOOL isWow64 = FALSE;
+        if (!IsWow64Process(static_cast<HANDLE>(hProcess.get()), &isWow64)) {
+            SS_LOG_WARN(L"AntiEvasion",
+                L"AnalyzeProcessAntiVMBehavior: IsWow64Process failed for PID %lu (error %lu); "
+                L"defaulting target architecture to host (x64)",
+                processId, GetLastError());
+            isWow64 = FALSE;
+        }
+        const bool targetIs64Bit = !isWow64;
 
+        // WHY THE REAL DISASSEMBLER AND NOT A BYTE SCAN. This path used to slide a 3-byte
+        // comparison across raw memory looking for 0F 01 0D (SIDT), 0F 00 00 (SLDT) and
+        // 0F A2 (CPUID), then hardcode evasionScore = 100 on any hit. Those byte sequences
+        // occur constantly INSIDE other instructions - as displacements, immediates and
+        // ModRM/SIB bytes - so a code-heavy process matched hundreds of them: measured,
+        // ngen.exe scored 100 with 400 "techniques" and cmd.exe 100 with 381, and
+        // RealTimeProtection convicts a process creation on that score. AnalyzeCodeBuffer
+        // decodes the instruction stream, so 0F 00 00 counts as SLDT only when it really is
+        // an SLDT at an instruction boundary, and the score is graded, not pinned. This is
+        // the same decoder AnalyzeProcessExtended already runs over this same region walk.
+        ExtendedAnalysisConfig codeConfig;
+        codeConfig.detectCpuidLoops = true;
+        codeConfig.detectRdtscPatterns = true;
+        codeConfig.cancelFlag = config.cancelFlag;
+
+        // Aggregate the per-region decode results. The process score is the MAX across
+        // regions, not the sum: a real evasion routine concentrates its checks in one
+        // region, and summing would let incidental privileged instructions spread across
+        // many DLLs inflate a benign process.
+        CodeAnalysisResult agg;
+
+        // 3. Scan Memory Regions - MEM_COMMIT, PAGE_EXECUTE_*, MEM_IMAGE (code sections)
         SYSTEM_INFO sysInfo;
         GetSystemInfo(&sysInfo);
 
@@ -2516,10 +2550,10 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         MEMORY_BASIC_INFORMATION mbi = { 0 };
 
         while (pAddr < pMax && totalScanned < MAX_SCAN_SIZE) {
-            // Region boundary: the natural stage edge. Checking only here would still let
-            // one 16 MB region overrun the whole budget, which is why the byte scan below
-            // carries its own check - the lesson task 36 recorded when a deadline tested
-            // only between stages was overrun by a single DisassembleBuffer call.
+            // Region boundary is the deadline checkpoint. A single region is bounded by
+            // maxInstructionsPerRegion inside AnalyzeCodeBuffer, so it cannot overrun the
+            // budget the way the old 16 MB byte scan could - the within-region time check
+            // task 36 required is replaced by the instruction cap.
             if (vmPastDeadline()) {
                 vmTruncated = true;
                 break;
@@ -2529,149 +2563,90 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
                 continue;
             }
 
-            // Check for executable code
-            bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+            const bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 
             // Only scan committed, executable image pages (code sections)
             if (mbi.State == MEM_COMMIT && isExecutable && mbi.Type == MEM_IMAGE) {
+                // AnalyzeCodeBuffer stops at maxInstructionsPerRegion (10,000) instructions,
+                // which at the x86-64 maximum of 15 bytes each spans at most ~150 KB. A
+                // 256 KB read and a 16 MB read therefore decode the SAME first 10,000
+                // instructions - the larger read only copies bytes the decode never reaches -
+                // so the read is capped just above the reachable decode window instead of at
+                // the old 16 MB. The remainder of a larger region is deferred with the file.
+                constexpr size_t MAX_REGION_READ = 256 * 1024; // 256KB covers the instruction cap
+                const size_t regionReadSize = std::min<size_t>(mbi.RegionSize, MAX_REGION_READ);
 
-                // Cap per-region allocation to prevent OOM on huge mapped regions
-                constexpr size_t MAX_REGION_SCAN = 16 * 1024 * 1024; // 16MB per region
-                const size_t regionScanSize = std::min<size_t>(mbi.RegionSize, MAX_REGION_SCAN);
-
-                std::vector<uint8_t> buffer;
-                buffer.resize(regionScanSize);
+                std::vector<uint8_t> buffer(regionReadSize);
                 SIZE_T bytesRead = 0;
 
-                if (ReadProcessMemory((HANDLE)hProcess.get(), mbi.BaseAddress, buffer.data(), regionScanSize, &bytesRead)) {
-                    // Scan buffer for Anti-VM patterns — guard against underflow
-                    if (bytesRead >= 4) {
-                        // Checked on a STRIDE against an explicit next-checkpoint rather
-                        // than on (i % N), because the loop body advances i by 32 on a hit
-                        // and a modulus test can be stepped straight over.
-                        size_t vmNextDeadlineCheck = 0;
-                        for (size_t i = 0; i <= bytesRead - 4; ++i) {
-                            if (i >= vmNextDeadlineCheck) {
-                                vmNextDeadlineCheck = i + (64u * 1024u);
-                                if (vmPastDeadline()) {
-                                    vmTruncated = true;
-                                    break;
-                                }
+                if (ReadProcessMemory((HANDLE)hProcess.get(), mbi.BaseAddress,
+                                      buffer.data(), regionReadSize, &bytesRead) &&
+                    bytesRead > 0) {
+
+                    const auto bufferSpan = std::span<const uint8_t>(buffer.data(), bytesRead);
+                    const uint64_t regionBase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+
+                    CodeAnalysisResult regionResult;
+                    if (AnalyzeCodeBuffer(bufferSpan, regionBase, targetIs64Bit,
+                                          regionResult, codeConfig)) {
+                        agg.cpuidCount             += regionResult.cpuidCount;
+                        agg.rdtscCount             += regionResult.rdtscCount;
+                        agg.sidtCount              += regionResult.sidtCount;
+                        agg.sgdtCount              += regionResult.sgdtCount;
+                        agg.sldtCount              += regionResult.sldtCount;
+                        agg.strCount               += regionResult.strCount;
+                        agg.ioPortAccessCount      += regionResult.ioPortAccessCount;
+                        agg.vmInstructionCount     += regionResult.vmInstructionCount;
+                        agg.timingInstructionCount += regionResult.timingInstructionCount;
+                        agg.totalInstructionsAnalyzed += regionResult.totalInstructionsAnalyzed;
+                        agg.hasCpuidLoop     = agg.hasCpuidLoop     || regionResult.hasCpuidLoop;
+                        agg.hasRdtscSandwich = agg.hasRdtscSandwich || regionResult.hasRdtscSandwich;
+                        agg.hasPrivilegedInstructions =
+                            agg.hasPrivilegedInstructions || regionResult.hasPrivilegedInstructions;
+                        agg.evasionScore = std::max(agg.evasionScore, regionResult.evasionScore);
+
+                        // Convert decoded anti-VM instructions into technique detail for the
+                        // SOC. The bitmask records every technique; the detail vector is
+                        // capped so a packer region cannot flood telemetry (the counts and
+                        // score above are unaffected by the cap).
+                        constexpr size_t kMaxTechniqueDetails = 256;
+                        for (const auto& instr : regionResult.antiVMInstructions) {
+                            result.detectedTechniques =
+                                result.detectedTechniques | instr.associatedTechnique;
+                            if (result.techniqueDetails.size() >= kMaxTechniqueDetails) {
+                                continue;
                             }
-                        // Pattern 1: SIDT (Red Pill)
-                        // x86: 0F 01 0D
-                        // x64: 0F 01 4C 24 (SIDT [RSP+...]) or just 0F 01 (SIDT/SGDT)
-
-                        bool redPillFound = false;
-
-                        // Check for SIDT (0F 01 0D...)
-                        if (buffer[i] == 0x0F && buffer[i+1] == 0x01 && buffer[i+2] == 0x0D) {
-                            redPillFound = true;
-                        }
-                        // Check for x64 SIDT (0F 01 4C 24)
-                        else if (buffer[i] == 0x0F && buffer[i+1] == 0x01 && buffer[i+2] == 0x4C && buffer[i+3] == 0x24) {
-                            redPillFound = true;
-                        }
-
-                        if (redPillFound) {
                             DetectedAntiVMTechnique tech;
-                            tech.technique = AntiVMTechnique::RedPillTest;
+                            tech.technique = instr.associatedTechnique;
                             tech.category = VMDetectionCategory::BehaviorAnalysis;
-                            tech.description = L"Red Pill (SIDT) instruction sequence detected";
-                            tech.address = (uint64_t)mbi.BaseAddress + i;
-                            tech.severity = 90.0f;
+                            tech.description = instr.fullText.empty()
+                                ? Utils::StringUtils::ToWide(instr.mnemonic)
+                                : Utils::StringUtils::ToWide(instr.fullText);
+                            tech.address = instr.address;
+                            tech.severity = GetInstructionEvasionScore(instr.mnemonic);
                             tech.isActive = true;
-
-                            // Check for duplicates
-                            bool isDuplicate = false;
-                            for(const auto& existing : result.techniqueDetails) {
-                                if (existing.technique == tech.technique && existing.address == tech.address) {
-                                    isDuplicate = true; break;
-                                }
-                            }
-                            if(!isDuplicate) {
-                                result.techniqueDetails.push_back(tech);
-                                result.detectedTechniques = result.detectedTechniques | AntiVMTechnique::RedPillTest;
-                            }
-                        }
-
-                        // Pattern 2: SLDT (No Pill) - 0F 00 00
-                        if (buffer[i] == 0x0F && buffer[i+1] == 0x00 && buffer[i+2] == 0x00) {
-                            DetectedAntiVMTechnique tech;
-                            tech.technique = AntiVMTechnique::NoPillTest;
-                            tech.category = VMDetectionCategory::BehaviorAnalysis;
-                            tech.description = L"No Pill (SLDT) instruction sequence detected";
-                            tech.address = (uint64_t)mbi.BaseAddress + i;
-                            tech.severity = 80.0f;
-                            tech.isActive = true;
-
-                            bool isDuplicate = false;
-                            for(const auto& existing : result.techniqueDetails) {
-                                if (existing.technique == tech.technique && existing.address == tech.address) {
-                                    isDuplicate = true; break;
-                                }
-                            }
-                            if(!isDuplicate) {
-                                result.techniqueDetails.push_back(tech);
-                                result.detectedTechniques = result.detectedTechniques | AntiVMTechnique::NoPillTest;
-                            }
-                        }
-
-                        // Pattern 3: CPUID Loops (0F A2)
-                        if (buffer[i] == 0x0F && buffer[i+1] == 0xA2) {
-                            // Check for another CPUID within small window
-                            bool loopDetected = false;
-                            for (size_t k = 1; k < 32 && (i + k + 1) < bytesRead; ++k) {
-                                if (buffer[i+k] == 0x0F && buffer[i+k+1] == 0xA2) {
-                                    loopDetected = true;
-                                    break;
-                                }
-                            }
-
-                            if (loopDetected) {
-                                DetectedAntiVMTechnique tech;
-                                tech.technique = AntiVMTechnique::CPUIDHypervisorCheck;
-                                tech.category = VMDetectionCategory::BehaviorAnalysis;
-                                tech.description = L"CPUID instruction loop detected (Timing/Fuzzing)";
-                                tech.address = (uint64_t)mbi.BaseAddress + i;
-                                tech.severity = 70.0f;
-                                tech.isActive = true;
-
-                                bool isDuplicate = false;
-                                for(const auto& existing : result.techniqueDetails) {
-                                    if (existing.technique == tech.technique &&
-                                       (existing.address > tech.address - 64 && existing.address < tech.address + 64)) {
-                                        isDuplicate = true; break;
-                                    }
-                                }
-                                if(!isDuplicate) {
-                                    result.techniqueDetails.push_back(tech);
-                                    result.detectedTechniques = result.detectedTechniques | AntiVMTechnique::CPUIDHypervisorCheck;
-                                }
-
-                                i += 32; // Skip to avoid flood
-                            }
+                            const size_t rawLen = std::min<size_t>(instr.length, instr.rawBytes.size());
+                            tech.codePattern.assign(instr.rawBytes.begin(),
+                                                    instr.rawBytes.begin() + rawLen);
+                            result.techniqueDetails.push_back(std::move(tech));
                         }
                     }
-                    } // if (bytesRead >= 4)
+
+                    totalScanned += bytesRead;
                 }
-
-                totalScanned += bytesRead;
             }
 
-            if (vmTruncated) {
-                break;
-            }
-
-            pAddr += mbi.RegionSize;
+            pAddr += mbi.RegionSize ? mbi.RegionSize : sysInfo.dwPageSize;
         }
 
-        if (!result.techniqueDetails.empty()) {
-            result.hasAntiVMBehavior = true;
-            result.evasionScore = 100.0f;
-            if (m_impl) {
-                m_impl->m_statistics.antiVMBehaviorDetected.fetch_add(1, std::memory_order_relaxed);
-            }
+        // SEMANTIC VERDICT, GRADED SCORE. Flag only on a real privileged/descriptor
+        // instruction or a CPUID loop or an RDTSC sandwich - never on raw byte frequency -
+        // and report the graded 0-100 score AnalyzeCodeBuffer computed, not a hardcoded 100.
+        result.evasionScore = agg.evasionScore;
+        result.hasAntiVMBehavior = IsAntiVMEvasion(agg);
+        if (result.hasAntiVMBehavior && m_impl) {
+            m_impl->m_statistics.antiVMBehaviorDetected.fetch_add(1, std::memory_order_relaxed);
         }
 
         // completed stays TRUE for a truncated run and that is deliberate, not sloppy.

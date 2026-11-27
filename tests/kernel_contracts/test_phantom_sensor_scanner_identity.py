@@ -9519,34 +9519,60 @@ class VmEvasionAnalysisDeadlineContractTests(unittest.TestCase):
             "principle - this is the state task 199 recorded",
         )
 
-    def test_the_deadline_is_checked_inside_the_scan_and_not_only_around_it(self) -> None:
-        """One 16 MB region can overrun a budget on its own.
+    def test_a_single_region_cannot_overrun_the_budget(self) -> None:
+        """One region must not be able to spend the whole budget on its own.
 
-        Task 36 recorded exactly this: a deadline tested only between stages was overrun by
-        a single DisassembleBuffer call, so the fix needed an instruction bound as well. The
-        equivalent here is that the byte scan inside a region must be interruptible, not
-        just the loop over regions.
+        Task 36 recorded this with the old byte scan: a deadline tested only between stages
+        was overrun by a single 16 MB DisassembleBuffer call, so that scan carried an
+        in-region time check as well. The scan no longer walks bytes - it decodes each
+        executable region with AnalyzeCodeBuffer - so the in-region bound is now STRUCTURAL
+        and stronger than a time check that only fires AFTER a region has already run: the
+        read is capped to a small compile-time slice and the decode is capped by
+        maxInstructionsPerRegion, so a region's cost is fixed (~a couple ms) regardless of
+        the budget. The region-boundary deadline check still stops the walk from STARTING
+        new regions once time is spent.
         """
-        checks = len(re.findall(r"vmPastDeadline\s*\(\s*\)", self.vme))
+        # (1) The outer, region-boundary time bound still exists - the walk over regions
+        # stops starting new work once the deadline passes.
+        boundary = len(re.findall(r"vmPastDeadline\s*\(\s*\)", self.vme))
         self.assertGreaterEqual(
-            checks,
-            2,
-            f"the deadline is tested {checks} time(s). It must be tested both at the region "
-            "boundary AND inside the per-region byte scan, or one large region overruns the "
-            "whole budget while the code looks bounded.",
+            boundary,
+            1,
+            f"the region-boundary deadline check is tested {boundary} time(s); the walk "
+            "over regions is unbounded in time again",
         )
 
-        # The stride check must not be expressed as a modulus: the loop advances i by 32 on
-        # a hit, so a modulus test can be stepped straight over.
+        # (2) The per-region READ is capped to a small compile-time slice, not the whole
+        # region and not the old 16 MB. A single region therefore reads a bounded amount.
+        self.assertRegex(
+            self.vme,
+            r"constexpr\s+size_t\s+MAX_REGION_READ\s*=",
+            "the per-region read is no longer capped by a compile-time constant; a single "
+            "region can read an unbounded slice and overrun the budget",
+        )
+        self.assertRegex(
+            self.vme,
+            r"std::min<size_t>\s*\(\s*mbi\.RegionSize\s*,\s*MAX_REGION_READ\s*\)",
+            "the per-region read is not the smaller of the region size and the cap, so the "
+            "cap does not actually bound what one region reads",
+        )
+
+        # (3) The per-region work is the instruction-bounded disassembler, not an unbounded
+        # byte scan. AnalyzeCodeBuffer stops at maxInstructionsPerRegion, so the decode of a
+        # single region is bounded in instructions as well as in bytes read.
+        self.assertIn(
+            "AnalyzeCodeBuffer(",
+            self.vme,
+            "the per-region analysis is not routed through the instruction-bounded "
+            "disassembler, so one region's decode cost is not bounded",
+        )
+        # And the old hardcoded conviction is gone: the score must be graded, never pinned
+        # to 100 on the mere presence of a byte match.
         self.assertNotRegex(
-            "\n".join(
-                line
-                for line in self.vme.splitlines()
-                if "vmNextDeadlineCheck" in line or "vmPastDeadline" in line
-            ),
-            r"%\s*\d+|&\s*0x[0-9A-Fa-f]+",
-            "the in-region deadline check uses a modulus or mask; the loop can skip past "
-            "it because it advances i by 32 on a detection. Use an explicit next-checkpoint.",
+            self.vme,
+            r"evasionScore\s*=\s*100\.0f",
+            "evasionScore is hardcoded to 100 again; the score must be the graded value "
+            "AnalyzeCodeBuffer computes, not a conviction on byte frequency",
         )
 
     def test_a_truncated_scan_keeps_its_findings_and_requeues_the_remainder(self) -> None:

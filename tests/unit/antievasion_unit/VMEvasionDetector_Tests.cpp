@@ -258,4 +258,139 @@ TEST(VMEvasionDetector_Mitre, DetectionDerivesItsIdFromItsTechnique) {
         << "changing the technique must change the id with it";
 }
 
+// ============================================================================
+// Anti-VM evasion gate and instruction decoding
+//
+// AnalyzeProcessAntiVMBehavior used to slide a 3-byte comparison over process
+// memory (0F 01 0D = SIDT, 0F 00 00 = SLDT, 0F A2 = CPUID) and hardcode
+// evasionScore = 100 on any hit. Those byte sequences occur constantly INSIDE
+// other instructions, so code-heavy processes were convicted - measured,
+// ngen.exe scored 100 with 400 "techniques" and cmd.exe 100 with 381, and
+// RealTimeProtection returns Block on that. The fix routes the scan through the
+// real disassembler (AnalyzeCodeBuffer) and makes the verdict a semantic
+// predicate (IsAntiVMEvasion) over a graded score. These tests pin both halves.
+// ============================================================================
+
+TEST(VMEvasionDetector_EvasionGate, PrivilegedOrPatternFlags_FrequencyAloneDoesNot) {
+    using CAR = CodeAnalysisResult;
+
+    // A genuine ring-0 / descriptor instruction (SIDT/SGDT/SLDT/STR/IN/OUT/VMx/MSR) is
+    // anomalous in user-mode code; any one of them flags.
+    CAR privileged;
+    privileged.sldtCount = 1;
+    privileged.hasPrivilegedInstructions = true;
+    EXPECT_TRUE(VMEvasionDetector::IsAntiVMEvasion(privileged));
+
+    // A CPUID timing loop flags on the pattern.
+    CAR cpuidLoop;
+    cpuidLoop.cpuidCount = 2;
+    cpuidLoop.hasCpuidLoop = true;
+    EXPECT_TRUE(VMEvasionDetector::IsAntiVMEvasion(cpuidLoop));
+
+    // An RDTSC sandwich flags on the pattern.
+    CAR rdtscSandwich;
+    rdtscSandwich.rdtscCount = 2;
+    rdtscSandwich.hasRdtscSandwich = true;
+    EXPECT_TRUE(VMEvasionDetector::IsAntiVMEvasion(rdtscSandwich));
+
+    // A single CPUID (CRT ISA detection) is NOT evasion by itself.
+    CAR loneCpuid;
+    loneCpuid.cpuidCount = 1;
+    EXPECT_FALSE(VMEvasionDetector::IsAntiVMEvasion(loneCpuid));
+
+    // Many RDTSC with no sandwich pattern (profilers, high-resolution timers) is NOT
+    // evasion - this is the frequency case the old heuristic convicted on.
+    CAR manyRdtsc;
+    manyRdtsc.rdtscCount = 9;
+    manyRdtsc.timingInstructionCount = 9;
+    EXPECT_FALSE(VMEvasionDetector::IsAntiVMEvasion(manyRdtsc));
+
+    // Nothing decoded → not evasion.
+    EXPECT_FALSE(VMEvasionDetector::IsAntiVMEvasion(CAR{}));
+}
+
+TEST(VMEvasionDetector_CodeDecode, IncidentalRedPillBytesInsideOperandsAreNotDetected) {
+    // The bytes 0F 00 00 - the old heuristic's "SLDT" signature - appear here three times,
+    // but only ever inside the 32-bit immediate of `mov eax, 0xF00` (B8 00 0F 00 00), never
+    // at an instruction boundary. The byte scanner matched each and convicted; the decoder
+    // steps over the whole MOV and never decodes at the 0F, so no SLDT is seen. This is the
+    // exact false positive the fix removes.
+    const std::vector<uint8_t> benign = {
+        0xB8, 0x00, 0x0F, 0x00, 0x00,   // mov eax, 0xF00   (immediate contains 0F 00 00)
+        0xB8, 0x00, 0x0F, 0x00, 0x00,   // mov eax, 0xF00
+        0xB8, 0x00, 0x0F, 0x00, 0x00,   // mov eax, 0xF00
+        0x90,                           // nop
+        0xC3                            // ret
+    };
+
+    VMEvasionDetector detector;
+    CodeAnalysisResult result;
+    ASSERT_TRUE(detector.AnalyzeCodeBuffer(
+        std::span<const uint8_t>(benign.data(), benign.size()), 0x140001000ULL, true, result));
+
+    EXPECT_EQ(0u, result.sldtCount);
+    EXPECT_EQ(0u, result.sidtCount);
+    EXPECT_FALSE(result.hasPrivilegedInstructions);
+    EXPECT_FALSE(result.hasCpuidLoop);
+    EXPECT_FALSE(result.hasRdtscSandwich);
+    EXPECT_FLOAT_EQ(0.0f, result.evasionScore);
+    EXPECT_FALSE(VMEvasionDetector::IsAntiVMEvasion(result));
+}
+
+TEST(VMEvasionDetector_CodeDecode, RealSldtAtInstructionBoundaryIsDetected) {
+    // 0F 00 00 decoded at a boundary IS `sldt word ptr [rax]` - a real red-pill descriptor
+    // read. Detection of what the old scanner caught is preserved, and now graded.
+    const std::vector<uint8_t> sldt = { 0x0F, 0x00, 0x00, 0xC3 }; // sldt [rax]; ret
+    VMEvasionDetector detector;
+    CodeAnalysisResult result;
+    ASSERT_TRUE(detector.AnalyzeCodeBuffer(
+        std::span<const uint8_t>(sldt.data(), sldt.size()), 0x140001000ULL, true, result));
+
+    EXPECT_GE(result.sldtCount, 1u);
+    EXPECT_TRUE(result.hasPrivilegedInstructions);
+    EXPECT_TRUE(VMEvasionDetector::IsAntiVMEvasion(result));
+    EXPECT_GE(result.evasionScore, 75.0f);
+}
+
+TEST(VMEvasionDetector_CodeDecode, CpuidTimingLoopIsDetectedAndScoresCritical) {
+    // Two CPUIDs a few instructions apart - the hypervisor-bit / timing probe the old
+    // scanner's "CPUID loop" pattern looked for. Now graded, and high enough to cross the
+    // RealTimeProtection CRITICAL threshold (>= 80).
+    const std::vector<uint8_t> loop = {
+        0x0F, 0xA2,   // cpuid
+        0x90,         // nop
+        0x0F, 0xA2,   // cpuid
+        0xC3          // ret
+    };
+    VMEvasionDetector detector;
+    CodeAnalysisResult result;
+    ASSERT_TRUE(detector.AnalyzeCodeBuffer(
+        std::span<const uint8_t>(loop.data(), loop.size()), 0x140001000ULL, true, result));
+
+    EXPECT_EQ(2u, result.cpuidCount);
+    EXPECT_TRUE(result.hasCpuidLoop);
+    EXPECT_TRUE(VMEvasionDetector::IsAntiVMEvasion(result));
+    EXPECT_GE(result.evasionScore, 80.0f);
+}
+
+TEST(VMEvasionDetector_CodeDecode, LoneCpuidDecodesButIsNotEvasion) {
+    // A single CPUID is CRT/feature-detection boilerplate. It is counted but sets neither
+    // the loop nor the privileged signal, so it does not read as evasion - the property
+    // that stops code-heavy benign processes from being convicted.
+    const std::vector<uint8_t> single = {
+        0x0F, 0xA2,   // cpuid
+        0x90,         // nop
+        0xC3          // ret
+    };
+    VMEvasionDetector detector;
+    CodeAnalysisResult result;
+    ASSERT_TRUE(detector.AnalyzeCodeBuffer(
+        std::span<const uint8_t>(single.data(), single.size()), 0x140001000ULL, true, result));
+
+    EXPECT_EQ(1u, result.cpuidCount);
+    EXPECT_FALSE(result.hasCpuidLoop);
+    EXPECT_FALSE(result.hasPrivilegedInstructions);
+    EXPECT_FALSE(VMEvasionDetector::IsAntiVMEvasion(result));
+}
+
 } // namespace ShadowStrike::AntiEvasion::Tests

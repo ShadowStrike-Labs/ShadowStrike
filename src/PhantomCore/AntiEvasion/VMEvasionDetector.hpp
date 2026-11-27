@@ -1933,6 +1933,28 @@ namespace ShadowStrike {
              */
             [[nodiscard]] static float GetInstructionEvasionScore(std::string_view mnemonic);
 
+            /**
+             * @brief Decide whether decoded code analysis is genuine anti-VM evasion.
+             *
+             * This is the SEMANTIC gate for AnalyzeProcessAntiVMBehavior, kept as a pure,
+             * testable predicate so detection integrity can be pinned without a live
+             * process. It fires only on evidence that is anomalous in user-mode code:
+             *  - any genuinely ring-0 / descriptor-table instruction
+             *    (SIDT/SGDT/SLDT/STR/IN/OUT/VMx/RDMSR/WRMSR/SMSW/LMSW/INVD/WBINVD, all of
+             *    which set CodeAnalysisResult::hasPrivilegedInstructions), or
+             *  - a CPUID timing loop (hasCpuidLoop), or
+             *  - an RDTSC sandwich (hasRdtscSandwich).
+             *
+             * It deliberately does NOT fire on CPUID or RDTSC frequency alone: a lone CPUID
+             * (CRT ISA detection) or RDTSC (any high-resolution timer) is ubiquitous in
+             * benign code and is not, by itself, evasion. The old byte-frequency heuristic
+             * flagged exactly those and convicted code-heavy processes such as ngen.exe.
+             *
+             * @param code Aggregated per-process code analysis.
+             * @return true if the code exhibits real anti-VM / anti-sandbox behavior.
+             */
+            [[nodiscard]] static bool IsAntiVMEvasion(const CodeAnalysisResult& code) noexcept;
+
             // ========================================================================
             // HOST CONTEXT COLLECTION (INTERNAL USE ONLY)
             // ========================================================================
