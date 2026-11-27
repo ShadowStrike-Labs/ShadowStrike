@@ -291,7 +291,7 @@ namespace {
         {
             "31f4cfb4c71da44120752721103a16512e1c0c2b04108e285a14ff3a1b90e2e0",
             {
-                "a7c452bb8fcf2f9c1b51d5a0e3d0c6f3c3b3f3b3f3b3f3b3f3b3f3b3f3b3f3b3",
+                "31f4cfb4c71da44120752721103a16512e1c0c2b04108e285a14ff3a1b90e2e0",
                 L"gdrv.sys",
                 L"Gigabyte",
                 { L"CVE-2018-19320" },
