@@ -7,6 +7,7 @@
 #include "PhantomCore/Config/ConfigManager.hpp"
 #include "PhantomCore/Config/ProfileManager.hpp"
 #include "PhantomCore/RealTime/RealTimeProtection.hpp"
+#include "PhantomCore/Core/Engine/ScanEngine.hpp"
 
 #include <atomic>
 #include <type_traits>
@@ -607,6 +608,86 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
     try {
         const uint64_t id =
             g_vulnerableDriverPolicyCallbackId.exchange(0, std::memory_order_relaxed);
+        if (id != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(id);
+        }
+    } catch (...) {
+        // Shutdown path: never propagate.
+    }
+}
+
+// ============================================================================
+// ApplyEngineConfigPolicies  (persisted config -> live ScanEngine bridge)
+// ============================================================================
+
+namespace {
+
+// Id of the "Home/Protection/CloudLookup" change subscription. Written once
+// after the engine is up, read once at shutdown; atomic for cross-phase
+// visibility. Zero means "no subscription".
+std::atomic<uint64_t> g_cloudLookupCallbackId{0};
+
+// Reads the persisted cloud-lookup toggle and pushes it into the live
+// ScanEngine. The reputation gate (ScanEngine ScanFile stage 3) reads
+// EngineConfig.enableCloudLookup on every scan, and the whole EngineConfig is
+// replaced by UpdateConfig, so this is a read-modify-write of the single field.
+// There is no competing writer: ScanEngine::UpdateConfig has no other caller.
+// Disabling only skips the cloud/threat-intel reputation query; local
+// signatures, heuristics and YARA still run, so detection is not weakened - only
+// the network reputation stage is user-gated.
+void PushCloudLookupToEngine() {
+    using EngineT = ::ShadowStrike::Core::Engine::ScanEngine;
+    if (!EngineT::HasInstance()) {
+        return;  // Engine singleton not constructed (engine-only path down).
+    }
+    auto& engine = EngineT::Instance();
+    if (!engine.IsInitialized()) {
+        // ScanEngine not initialized yet. ApplyEngineConfigPolicies() runs from
+        // the post-core-start hook precisely so this does not happen at startup;
+        // this guard also protects the live key-change callback during teardown.
+        return;
+    }
+    const bool enabled =
+        CM::Instance().GetValue<bool>(std::string(Keys::CloudLookup), true);
+    auto cfg = engine.GetConfig();
+    if (cfg.enableCloudLookup == enabled) {
+        return;  // Already in the desired state; avoid a redundant config swap.
+    }
+    cfg.enableCloudLookup = enabled;
+    engine.UpdateConfig(cfg);
+    Utils::Logger::Info("[Home Config] Cloud-lookup reputation {} (ScanEngine)",
+                        enabled ? "enabled" : "disabled");
+}
+
+} // anonymous namespace
+
+[[nodiscard]] bool ApplyEngineConfigPolicies() {
+    try {
+        // Apply the persisted value now that the engine is initialized.
+        PushCloudLookupToEngine();
+
+        // Re-apply on every later change. The service process owns the single
+        // ConfigManager the IPC UpdateConfig handler writes to, so this callback
+        // fires in-process whenever the UI changes the setting. Register once.
+        if (g_cloudLookupCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::CloudLookup),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushCloudLookupToEngine();
+                });
+            g_cloudLookupCallbackId.store(id, std::memory_order_relaxed);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        Utils::Logger::Error("[Home Config] ApplyEngineConfigPolicies failed: {}", e.what());
+        return false;
+    }
+}
+
+void ReleaseEngineConfigSubscriptions() noexcept {
+    try {
+        const uint64_t id =
+            g_cloudLookupCallbackId.exchange(0, std::memory_order_relaxed);
         if (id != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(id);
         }

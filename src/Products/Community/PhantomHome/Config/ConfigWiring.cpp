@@ -147,6 +147,7 @@ struct HomeConfigRegistrar final {
                     // by the ConfigManager singleton.
                     namespace Cfg = ShadowStrike::Products::PhantomHome::Config;
                     Cfg::ReleaseProtectionPolicySubscriptions();
+                    Cfg::ReleaseEngineConfigSubscriptions();
                 }
             });
         } catch (...) {

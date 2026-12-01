@@ -200,6 +200,25 @@ enum class BackupSchedule : uint32_t {
 ///        runs against a torn-down engine. Idempotent and never throws.
 void ReleaseProtectionPolicySubscriptions() noexcept;
 
+/// @brief Applies persisted ENGINE-LEVEL protection settings that must be
+///        pushed AFTER the PhantomCore scan engine is initialized, and
+///        subscribes for later user changes. Unlike ApplyProtectionPolicies()
+///        - which sets order-immune RealTimeProtection atomics at the Foundation
+///        phase - these settings live in ScanEngine's EngineConfig, which
+///        RealTimeProtection::Start() initializes from compiled defaults during
+///        the service Start phase. Applying them at Foundation phase would be
+///        clobbered by that initialization, so this runs from the product
+///        post-core-start hook (ProductExtensions::StartProduct) instead.
+///        Currently applies Home/Protection/CloudLookup to
+///        EngineConfig.enableCloudLookup. Call once after the engine is up.
+/// @return true if the settings were applied and the subscription installed
+[[nodiscard]] bool ApplyEngineConfigPolicies();
+
+/// @brief Releases the subscriptions installed by ApplyEngineConfigPolicies().
+///        Call during Home shutdown so no callback runs against a torn-down
+///        engine. Idempotent and never throws.
+void ReleaseEngineConfigSubscriptions() noexcept;
+
 /// @brief Resets all Home configuration keys to their registered defaults.
 ///        Useful for the "Restore Defaults" button in the Home UI.
 /// @return true if all keys were reset successfully

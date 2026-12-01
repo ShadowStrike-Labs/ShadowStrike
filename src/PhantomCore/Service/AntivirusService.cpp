@@ -875,6 +875,23 @@ public:
         Communication::IPCManager::Instance().SetScanServicingReady(true);
         ::ShadowStrikeAppendBootTrace(L"impl-Start-ScanServicingReady");
 
+        // PhantomCore engine is now fully up (RealTimeProtection + ScanEngine +
+        // IPCManager). Run the product's post-core-start hook so persisted
+        // engine-level settings (e.g. the Home cloud-lookup toggle) are applied
+        // to the live engine BEFORE the UI IPC pipe below opens and a client can
+        // connect. The product orchestrator was already initialized+started in
+        // Impl::Initialize() (ProductExtensions::InitializeProduct), which runs
+        // before the engine exists; config values that must survive
+        // ScanEngine::Initialize() can only be applied from here. Non-fatal: a
+        // failure leaves the engine at its safe compiled defaults.
+        ::ShadowStrikeAppendBootTrace(L"impl-Start-ProductPostCoreStart-enter");
+        if (!ProductExtensions::Instance().StartProduct()) {
+            SS_LOG_WARN(LOG_CATEGORY,
+                L"Product post-core-start hook reported a failure; "
+                L"engine settings may not reflect saved configuration");
+        }
+        ::ShadowStrikeAppendBootTrace(L"impl-Start-ProductPostCoreStart-leave");
+
         // Start Communication subsystems
         ::ShadowStrikeAppendBootTrace(L"impl-Start-ServiceCommunication-enter");
         if (!Communication::ServiceCommunication::Instance().Start(true)) {

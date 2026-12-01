@@ -38,6 +38,7 @@
 #include "pch.h"
 
 #include "HomeProductOrchestrator.hpp"
+#include "Config/HomeConfigRegistration.hpp"
 
 #include "../../../PhantomCore/Service/ProductExtensions.hpp"
 #include "../../../PhantomCore/Utils/Logger.hpp"
@@ -98,6 +99,27 @@ struct HomeProductRegistrar final {
                     } catch (...) {
                         SS_LOG_ERROR(kLogCategory,
                             L"PhantomHome shutdown threw unknown exception");
+                    }
+                },
+                /*postCoreStart=*/[]() -> bool {
+                    // Runs after PhantomCore's engine (RealTimeProtection +
+                    // ScanEngine + IPCManager) is fully up. Bridges persisted
+                    // engine-level Home settings (currently the cloud-lookup
+                    // toggle) into the live ScanEngine. The orchestrator's own
+                    // Foundation-phase bridge (ApplyProtectionPolicies) ran
+                    // earlier, before the engine existed, so settings that live
+                    // in ScanEngine's EngineConfig are applied from here.
+                    try {
+                        namespace Cfg = ShadowStrike::Products::PhantomHome::Config;
+                        return Cfg::ApplyEngineConfigPolicies();
+                    } catch (const std::exception& e) {
+                        SS_LOG_ERROR(kLogCategory,
+                            L"PhantomHome post-core-start hook threw: %hs", e.what());
+                        return false;
+                    } catch (...) {
+                        SS_LOG_ERROR(kLogCategory,
+                            L"PhantomHome post-core-start hook threw unknown exception");
+                        return false;
                     }
                 });
         } catch (...) {

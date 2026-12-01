@@ -99,6 +99,13 @@ public:
     /// Contract: must not throw. Enforced by try/catch in ShutdownProduct().
     using ShutdownFn = std::function<void()>;
 
+    /// Optional post-core-start hook. Returns true on success. Contract: must
+    /// not throw. Enforced by a try/catch wrapper inside StartProduct().
+    /// Invoked after PhantomCore's engine (RealTimeProtection + ScanEngine +
+    /// IPCManager) is fully up, so a product can apply persisted engine-level
+    /// configuration that only exists once those subsystems have initialized.
+    using PostCoreStartFn = std::function<bool()>;
+
     [[nodiscard]] static ProductExtensions& Instance() noexcept;
 
     /**
@@ -112,10 +119,14 @@ public:
      *                    defensively to 64 chars.
      * @param initializeAndStart Callback invoked by InitializeProduct().
      * @param shutdown Callback invoked by ShutdownProduct().
+     * @param postCoreStart Optional callback invoked by StartProduct() after the
+     *                      PhantomCore engine is fully up. May be empty when a
+     *                      product has no engine-level configuration to apply.
      */
     void SetProductEntry(std::string_view productName,
                          InitializeFn initializeAndStart,
-                         ShutdownFn shutdown) noexcept;
+                         ShutdownFn shutdown,
+                         PostCoreStartFn postCoreStart = {}) noexcept;
 
     /**
      * @brief Invoke the registered product's initialize+start callback.
@@ -128,6 +139,27 @@ public:
      *         registered); false on product-reported failure or on exception.
      */
     [[nodiscard]] bool InitializeProduct() noexcept;
+
+    /**
+     * @brief Invoke the registered product's post-core-start hook.
+     *
+     * Called by AntivirusService::Start() AFTER PhantomCore's engine
+     * (RealTimeProtection + ScanEngine + IPCManager) is fully initialized and
+     * BEFORE the UI IPC pipe opens. This is the only point at which a product
+     * can apply persisted settings that live in engine config initialized
+     * during the service Start phase (e.g. ScanEngine's EngineConfig): the
+     * product orchestrator itself runs earlier, inside InitializeProduct(),
+     * before the engine exists.
+     *
+     * No-op (returns true) if no product registered, the product did not
+     * initialize, or the product supplied no post-core-start hook. Idempotent:
+     * the hook runs at most once per InitializeProduct().
+     *
+     * @return true if the hook ran successfully (or there was nothing to run);
+     *         false on product-reported failure or exception. Non-fatal to the
+     *         service either way - the engine keeps its safe compiled defaults.
+     */
+    [[nodiscard]] bool StartProduct() noexcept;
 
     /**
      * @brief Invoke the registered product's shutdown callback.
@@ -161,8 +193,10 @@ private:
     std::string m_productName;
     InitializeFn m_initStart;
     ShutdownFn m_shutdown;
+    PostCoreStartFn m_postCoreStart;
     std::atomic<bool> m_registered{false};
     std::atomic<bool> m_initialized{false};
+    std::atomic<bool> m_started{false};
 };
 
 }  // namespace Service

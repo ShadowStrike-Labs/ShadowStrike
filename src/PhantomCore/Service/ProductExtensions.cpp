@@ -29,7 +29,8 @@ ProductExtensions& ProductExtensions::Instance() noexcept {
 
 void ProductExtensions::SetProductEntry(std::string_view productName,
                                         InitializeFn initializeAndStart,
-                                        ShutdownFn shutdown) noexcept {
+                                        ShutdownFn shutdown,
+                                        PostCoreStartFn postCoreStart) noexcept {
     // Defensive copies; callers are allowed to pass temporary lambdas.
     try {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -62,6 +63,9 @@ void ProductExtensions::SetProductEntry(std::string_view productName,
         m_productName = std::move(name);
         m_initStart = std::move(initializeAndStart);
         m_shutdown = std::move(shutdown);
+        // Optional: a product may register no post-core-start hook (empty
+        // std::function). StartProduct() treats an empty hook as a no-op.
+        m_postCoreStart = std::move(postCoreStart);
         m_registered.store(true, std::memory_order_release);
     } catch (...) {
         // Static-init-time registration cannot safely propagate exceptions.
@@ -116,6 +120,64 @@ bool ProductExtensions::InitializeProduct() noexcept {
     return true;
 }
 
+bool ProductExtensions::StartProduct() noexcept {
+    PostCoreStartFn fn;
+    std::string name;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_registered.load(std::memory_order_acquire)) {
+            return true;  // Engine-only: no product, nothing to start.
+        }
+        if (!m_initialized.load(std::memory_order_acquire)) {
+            // InitializeProduct() did not succeed; running a post-core-start
+            // hook against a product that never came up is meaningless.
+            SS_LOG_WARN(kLogCategory,
+                L"StartProduct called without a successful InitializeProduct; "
+                L"skipping post-core-start hook");
+            return true;  // Non-fatal.
+        }
+        if (m_started.exchange(true, std::memory_order_acq_rel)) {
+            SS_LOG_WARN(kLogCategory,
+                L"Product post-core-start hook already ran; ignoring duplicate call");
+            return true;
+        }
+        if (!m_postCoreStart) {
+            // Product registered no engine-config hook. Nothing to do; the
+            // m_started flag above already marks the phase complete.
+            return true;
+        }
+        fn = m_postCoreStart;
+        name = m_productName;
+    }
+
+    SS_LOG_INFO(kLogCategory,
+        L"Running post-core-start hook for product: %hs", name.c_str());
+
+    bool ok = false;
+    try {
+        ok = fn();
+    } catch (const std::exception& e) {
+        SS_LOG_ERROR(kLogCategory,
+            L"Product '%hs' threw during post-core-start hook: %hs",
+            name.c_str(), e.what());
+    } catch (...) {
+        SS_LOG_ERROR(kLogCategory,
+            L"Product '%hs' threw unknown exception during post-core-start hook",
+            name.c_str());
+    }
+
+    if (!ok) {
+        SS_LOG_WARN(kLogCategory,
+            L"Product '%hs' post-core-start hook reported a failure; engine "
+            L"configuration may not reflect saved settings", name.c_str());
+    } else {
+        SS_LOG_INFO(kLogCategory,
+            L"Product '%hs' post-core-start hook completed", name.c_str());
+    }
+    return ok;
+}
+
 void ProductExtensions::ShutdownProduct() noexcept {
     ShutdownFn fn;
     std::string name;
@@ -146,6 +208,9 @@ void ProductExtensions::ShutdownProduct() noexcept {
     }
 
     m_initialized.store(false, std::memory_order_release);
+    // Allow a subsequent InitializeProduct()+StartProduct() cycle (recovery
+    // restart within the same process) to run the post-core-start hook again.
+    m_started.store(false, std::memory_order_release);
 }
 
 bool ProductExtensions::HasProduct() const noexcept {
