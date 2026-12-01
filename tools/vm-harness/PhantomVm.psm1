@@ -216,7 +216,17 @@ exit [int]`$global:LASTEXITCODE
     $rc = 0
     if ($r.ExitCode -ne 0) {
         $m = [regex]::Match($r.Output, 'exit code:\s*(-?\d+)')
-        if ($m.Success) { $rc = [int]$m.Groups[1].Value } else { throw "runProgramInGuest failed: $($r.Output)" }
+        if ($m.Success) { $rc = [int]$m.Groups[1].Value }
+        elseif ($AllowFailure) {
+            # runProgramInGuest could not even launch the helper - e.g. VMware Tools
+            # will not start a process in the active interactive session, exactly the
+            # state an interactive-login smoke (task 396) must survive, and the same
+            # degradation that aborted earlier collect phases. With -AllowFailure the
+            # caller wants to continue (to VIX-file-op validation), so report the
+            # infra failure instead of aborting the whole run.
+            return [pscustomobject]@{ ExitCode = -1; Output = "runProgramInGuest failed: $($r.Output)" }
+        }
+        else { throw "runProgramInGuest failed: $($r.Output)" }
     }
     $local = Join-Path $env:TEMP "ss-vm-out-$id.txt"
     $text = ''
@@ -244,6 +254,33 @@ function Copy-ToPhantomGuest {
 function Copy-FromPhantomGuest {
     param([Parameter(Mandatory)][string]$GuestPath, [Parameter(Mandatory)][string]$HostPath, [int]$TimeoutSec = 600)
     Assert-Vmrun (Invoke-Vmrun -Command CopyFileFromGuestToHost -Guest -Arguments @($GuestPath, $HostPath) -TimeoutSec $TimeoutSec) "copy from guest $GuestPath"
+}
+
+function Set-PhantomGuestAutoLogon {
+    <#
+        Arms an interactive auto-logon for the saved guest user on the next boot.
+        The harness otherwise drives the guest through a non-interactive logon token
+        at the logon screen, which never creates a desktop session and so never
+        exercises the per-user logon path - the shell and the per-user AppX package
+        registration that task 396 showed the kernel could block into a blank
+        desktop. Call BEFORE the post-install restart; the value persists the reboot.
+        The password stays inside the module (taken from the saved guest credential),
+        never logged. Test VM only - undone by the next snapshot revert.
+    #>
+    if (-not $script:Ctx) { throw 'Initialize-PhantomVm has not been called.' }
+    $user = $script:Ctx.Guest.UserName
+    if ($user -match '\\') { $user = ($user -split '\\')[-1] }
+    $userEsc = $user -replace "'", "''"
+    $passEsc = ($script:Ctx.Guest.Password) -replace "'", "''"
+    $s = @"
+`$k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+Set-ItemProperty -Path `$k -Name AutoAdminLogon   -Value '1'         -Type String -Force
+Set-ItemProperty -Path `$k -Name DefaultUserName  -Value '$userEsc'  -Type String -Force
+Set-ItemProperty -Path `$k -Name DefaultPassword  -Value '$passEsc'  -Type String -Force
+Set-ItemProperty -Path `$k -Name DefaultDomainName -Value `$env:COMPUTERNAME -Type String -Force
+'armed ' + `$env:COMPUTERNAME + '\' + '$userEsc'
+"@
+    return (Invoke-PhantomGuestScript -Script $s -TimeoutSec 90 -AllowFailure)
 }
 
 function Get-PhantomGuestBootTime {
@@ -346,4 +383,4 @@ Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowSty
 
 Export-ModuleMember -Function Initialize-PhantomVm, Invoke-Vmrun, Test-PhantomVmRunning, Restore-PhantomVmSnapshot,
     Start-PhantomVm, Stop-PhantomVm, Wait-PhantomVmGuest, Invoke-PhantomGuestScript, Copy-ToPhantomGuest,
-    Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Write-VmLog
+    Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Set-PhantomGuestAutoLogon, Write-VmLog

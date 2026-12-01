@@ -27,6 +27,11 @@ param(
     [string]$VmxPath  = 'C:\Users\RTX40\Documents\Virtual Machines\PRODUCT_TESTS\PRODUCT_TESTS.vmx',
     [string]$Snapshot = 'Test1234',
     [int]$ProductWaitSec = 480,
+    # Arm a one-shot interactive auto-logon before the post-install restart, then
+    # validate the per-user logon path (shell + per-user AppX registration) came up
+    # without a kernel mass-delete block (task 396). The validation uses VIX file
+    # ops, so a hung session is detected rather than hanging the harness.
+    [switch]$InteractiveLogin,
     [switch]$PowerOff,
     # Skip install and restart; only collect logs from the running VM, for
     # example after testing the UI by hand.
@@ -98,6 +103,15 @@ powercfg.exe /hibernate off | Out-Null
 '@
 Step "Windows Update paused for this run: $($wu.Output.Trim())"
 
+# -- 1c. Arm interactive auto-logon (task 396) ----------------------------------
+# Set BEFORE the product is installed, so no registry self-protection is active
+# yet; the value persists the post-install restart, which then boots straight
+# into a real desktop session and exercises the per-user AppX registration path.
+if ($InteractiveLogin) {
+    $al = Set-PhantomGuestAutoLogon
+    Step "Interactive auto-logon armed: $($al.Output.Trim())"
+}
+
 # -- 2. Installer into the guest ------------------------------------------------
 $copy = Invoke-PhantomGuestScript -TimeoutSec 300 -Script @"
 New-Item -ItemType Directory -Force '$GuestWork' | Out-Null
@@ -137,7 +151,13 @@ if ($inst.ExitCode -in 0, 3010) {
     # -- 5. Wait for the product ---------------------------------------------------
     $deadline = [DateTime]::UtcNow.AddSeconds($ProductWaitSec)
     $state = $null
-    while ([DateTime]::UtcNow -lt $deadline) {
+    # With an interactive auto-logon, VMware Tools will not run a guest process in
+    # the active desktop session, so the guest-exec poll below cannot work. Let the
+    # session, driver, service and per-user AppX registration settle, then validate
+    # with VIX file ops (step 5b). The AppX-registration denials under test fire in
+    # the first seconds after logon, so this window captures them.
+    if ($InteractiveLogin) { Step 'Interactive mode: letting the desktop session + AppX registration settle (180s)'; Start-Sleep -Seconds 180 }
+    while (-not $InteractiveLogin -and [DateTime]::UtcNow -lt $deadline) {
         $state = (Invoke-PhantomGuestScript -TimeoutSec 120 -AllowFailure -Script @'
 $logs = 'C:\ProgramData\ShadowStrike\Logs'
 $stage2 = [bool](Get-ChildItem $logs -Filter 'DriverResume.*.log' -ErrorAction SilentlyContinue |
@@ -152,6 +172,41 @@ $att = [bool](Get-ChildItem $logs -Filter 'PhantomHome.Service*.log' -ErrorActio
         Start-Sleep -Seconds 10
     }
     Step "Product state: $state"
+
+    # -- 5b. Interactive-login smoke (task 396) ---------------------------------
+    # The per-user logon path - shell + per-user AppX registration - is what the
+    # kernel mass-delete heuristic blocked into a blank desktop. Validate with VIX
+    # file ops (which survive a hung session, the very failure under test), not
+    # guest-exec: scan the service log for an interactive SESSION_LOGON and for
+    # reason=0x2 denials against the AppX stores, plus a screenshot for the record.
+    if ($InteractiveLogin) {
+        $shotKB = -1
+        $shot = Join-Path $OutHost 'interactive-login-screen.png'
+        try {
+            $cap = Invoke-Vmrun -Command captureScreen -Guest -Arguments @($shot) -TimeoutSec 60
+            if ($cap.ExitCode -eq 0 -and (Test-Path $shot)) { $shotKB = [int]((Get-Item $shot).Length / 1KB) }
+        } catch { }
+        $sessionLogon = $false; $appxDenied = -1
+        $svcLocal = Join-Path $OutHost 'PhantomHome.Service.interactive.log'
+        try {
+            Copy-FromPhantomGuest -GuestPath 'C:\ProgramData\ShadowStrike\Logs\PhantomHome.Service.log' -HostPath $svcLocal -TimeoutSec 180
+            $svclog = Get-Content $svcLocal
+            # An interactive user session appears either as an OnSessionChange LOGON
+            # (user signs in while the service runs) or, with auto-logon, as a user
+            # token issued for a session at service-start (the user was already present
+            # when the service came up, so no change event fires).
+            $sessionLogon = [bool](($svclog | Select-String -SimpleMatch 'IPC auth token issued for session' | Select-Object -First 1) -or
+                                   ($svclog | Select-String -SimpleMatch 'OnSessionChange' |
+                                    Where-Object { $_.Line -match 'type=5|SESSION_LOGON' } | Select-Object -First 1))
+            $appxDenied = @($svclog | Select-String -SimpleMatch 'KERNEL DENIED' |
+                            Where-Object { $_.Line -match 'reason=0x2' -and $_.Line -match 'AppReadiness|AppRepository' }).Count
+        } catch { }
+        $verdict =
+            if (-not $sessionLogon) { 'INCONCLUSIVE - no interactive SESSION_LOGON seen (auto-logon may not have fired)' }
+            elseif ($appxDenied -gt 0) { "FAIL - $appxDenied AppX-registration denial(s); the shell-hang defect is present (task 396)" }
+            else { 'PASS - interactive logon, no AppX-registration denial' }
+        Step "InteractiveLogin smoke: screen=${shotKB}KB sessionLogon=$sessionLogon appxDenials=$appxDenied -> $verdict"
+    }
 }
 
 }  # end of install/restart/wait (skipped with -CollectOnly)
@@ -190,6 +245,6 @@ foreach (`$u in Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinu
 Step "Collected $($collect.Output.Trim()) file(s) into vm_shrd\PhantomHome\$OutRel"
 
 if ($CollectOnly) { Wait-PhantomVmGuest -TimeoutSec 60 }
-if ($PowerOff) { Stop-PhantomVm } else { Step 'VM left running - sign in to test the UI' }
+if ($PowerOff) { Stop-PhantomVm -Hard } else { Step 'VM left running - sign in to test the UI' }
 Write-VmLog "Done in $([int]$sw.Elapsed.TotalSeconds) s. Logs: $OutHost"
 Stop-Transcript | Out-Null
