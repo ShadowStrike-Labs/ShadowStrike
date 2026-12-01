@@ -2162,6 +2162,16 @@ PsipIsWindowsServicingDeletion(
         L"\\Windows\\WinSxS\\",
         L"\\Windows\\servicing\\",
         L"\\Windows\\CbsTemp\\",
+        // Per-user AppX package registration at interactive logon (task 396).
+        // StateRepository/AppReadiness rebuild the machine-wide package stores -
+        // which ARE the modern shell (Start, ShellExperienceHost, the WinUI
+        // framework) - by replacing many files at once, which crosses the
+        // mass-delete threshold. Without these two roots the shell's own package
+        // registration was blocked as data destruction and the desktop came up
+        // blank. Machine-wide stores only; the per-user profile (AppData\Local\
+        // Packages) is deliberately NOT exempt, so user-data wipers stay covered.
+        L"\\ProgramData\\Microsoft\\Windows\\AppRepository\\",
+        L"\\ProgramData\\Microsoft\\Windows\\AppReadiness\\",
     };
     UNICODE_STRING relative;
     BOOLEAN inStore = FALSE;
