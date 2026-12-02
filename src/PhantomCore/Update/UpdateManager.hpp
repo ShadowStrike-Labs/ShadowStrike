@@ -131,6 +131,7 @@
 
 namespace ShadowStrike::Update {
     class UpdateManagerImpl;
+    enum class CheckTrigger : uint8_t;  // defined in UpdateScheduler.hpp
 }
 
 namespace ShadowStrike {
@@ -681,7 +682,14 @@ public:
 private:
     UpdateManager();
     ~UpdateManager();
-    
+
+    /// @brief Runs one automatic update cycle, invoked on the scheduler thread
+    ///        when a check is triggered. Always CHECKS for updates (so the UI and
+    ///        history see availability); APPLIES the verified packages only when
+    ///        auto-update is enabled in configuration. Never throws back into the
+    ///        scheduler. Manual CheckForUpdates/StartUpdate are unaffected.
+    void RunAutomaticUpdateCycle(CheckTrigger trigger);
+
     std::unique_ptr<UpdateManagerImpl> m_impl;
     std::atomic<UpdateStatus> m_status{UpdateStatus::Idle};
     static std::atomic<bool> s_instanceCreated;

@@ -10,6 +10,7 @@
 #include "PhantomCore/Core/Engine/ScanEngine.hpp"
 #include "PhantomCore/RansomwareProtection/RansomwareWiring.hpp"
 #include "PhantomCore/Communication/TelemetryCollector.hpp"
+#include "PhantomCore/Update/UpdateManager.hpp"
 
 #include <atomic>
 #include <type_traits>
@@ -672,6 +673,31 @@ void PushTelemetryConsentToEngine() {
                         optedIn ? "opted in (basic)" : "opted out (none)");
 }
 
+// Id of the "Home/Update/AutoUpdate" change subscription.
+std::atomic<uint64_t> g_autoUpdateCallbackId{0};
+
+// Reads the persisted auto-update toggle and applies it to UpdateManager. ON
+// (default) lets the update scheduler auto-apply verified updates; OFF leaves the
+// scheduler CHECKING (so availability is still surfaced) but not auto-applying -
+// the user installs manually. Read-modify-write of the whole UpdateConfiguration
+// (no competing Home writer). Guarded by HasInstance/IsInitialized. The scheduler
+// callback reads autoUpdate live, so this is order-immune; manual update operations
+// are never gated.
+void PushAutoUpdateToEngine() {
+    using UM = ::ShadowStrike::Update::UpdateManager;
+    if (!UM::HasInstance()) return;
+    auto& um = UM::Instance();
+    if (!um.IsInitialized()) return;
+    const bool autoUpd =
+        CM::Instance().GetValue<bool>(std::string(Keys::AutoUpdate), true);
+    auto cfg = um.GetConfiguration();
+    if (cfg.autoUpdate == autoUpd) return;  // already in the desired state
+    cfg.autoUpdate = autoUpd;
+    (void)um.UpdateConfiguration(cfg);
+    Utils::Logger::Info("[Home Config] Automatic updates {}",
+                        autoUpd ? "enabled (auto-apply)" : "check-only (manual apply)");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -752,6 +778,19 @@ void PushTelemetryConsentToEngine() {
                 });
             g_telemetryOptInCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Automatic updates (Home/Update/AutoUpdate). Order-immune (the scheduler
+        // callback reads autoUpdate live); UpdateManager is already initialized by
+        // the time this Foundation-phase bridge runs.
+        PushAutoUpdateToEngine();
+        if (g_autoUpdateCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::AutoUpdate),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushAutoUpdateToEngine();
+                });
+            g_autoUpdateCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -790,6 +829,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_telemetryOptInCallbackId.exchange(0, std::memory_order_relaxed);
         if (tid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(tid);
+        }
+        const uint64_t auid =
+            g_autoUpdateCallbackId.exchange(0, std::memory_order_relaxed);
+        if (auid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(auid);
         }
     } catch (...) {
         // Shutdown path: never propagate.

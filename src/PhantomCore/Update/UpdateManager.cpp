@@ -1057,8 +1057,80 @@ bool UpdateManager::Initialize(const ::ShadowStrike::Update::UpdateConfiguration
     m_impl->m_initialized.store(true, std::memory_order_release);
     m_status.store(UpdateStatus::Idle, std::memory_order_release);
 
+    // Drive the update cycle from the scheduler. InitializeSubModules() brought
+    // the scheduler up but it was never started and had no check-triggered
+    // handler, so automatic updates never ran. Register the handler now and,
+    // when updates are enabled, start the scheduler. Best-effort: a scheduler
+    // problem must not fail UpdateManager init, because manual
+    // CheckForUpdates/StartUpdate still work regardless.
+    if (UpdateScheduler::HasInstance() &&
+        UpdateScheduler::Instance().IsInitialized())
+    {
+        auto& scheduler = UpdateScheduler::Instance();
+        scheduler.RegisterCheckTriggeredCallback(
+            [this](CheckTrigger trigger) { RunAutomaticUpdateCycle(trigger); });
+
+        bool updatesEnabled, autoApply;
+        {
+            std::shared_lock lk(m_impl->m_mutex);
+            updatesEnabled = m_impl->m_config.enabled;
+            autoApply      = m_impl->m_config.autoUpdate;
+        }
+        if (updatesEnabled) {
+            scheduler.Start();
+            SS_LOG_INFO(kLogCategory,
+                L"Update scheduler started (automatic apply %s)",
+                autoApply ? L"on" : L"check-only");
+        } else {
+            SS_LOG_INFO(kLogCategory,
+                L"Updates disabled by configuration; scheduler not started");
+        }
+    }
+
     SS_LOG_INFO(kLogCategory, L"UpdateManager initialized successfully");
     return true;
+}
+
+// Invoked on the scheduler thread each time a check is triggered. Always checks
+// (so availability reaches the UI/history even when auto-apply is off) and
+// applies only when auto-update is enabled. ApplyPackageInternal (reached through
+// StartAllUpdates) verifies every package's signature and fails closed, so an
+// unattended apply can never install an unverified package. Exceptions are
+// swallowed: this runs on a background thread the scheduler owns.
+void UpdateManager::RunAutomaticUpdateCycle(CheckTrigger /*trigger*/) {
+    try {
+        if (!m_impl->m_initialized.load(std::memory_order_acquire)) return;
+
+        bool enabled, autoApply;
+        {
+            std::shared_lock lk(m_impl->m_mutex);
+            enabled   = m_impl->m_config.enabled;
+            autoApply = m_impl->m_config.autoUpdate;
+        }
+        if (!enabled) return;
+
+        // Always check - this is the "detect" half, never user-gated, so the UI
+        // and update history can surface an available update regardless of the
+        // auto-apply setting.
+        CheckForUpdates();
+
+        if (!autoApply) {
+            SS_LOG_INFO(kLogCategory,
+                L"Automatic update check complete; auto-apply is off, leaving any "
+                L"available packages pending for user-initiated install");
+            return;
+        }
+
+        if (HasPendingUpdates()) {
+            SS_LOG_INFO(kLogCategory,
+                L"Auto-update enabled; applying pending verified update(s)");
+            (void)StartAllUpdates();  // each package is signature-verified; fails closed
+        }
+    } catch (const std::exception& ex) {
+        SS_LOG_ERROR(kLogCategory, L"RunAutomaticUpdateCycle exception: %S", ex.what());
+    } catch (...) {
+        SS_LOG_ERROR(kLogCategory, L"RunAutomaticUpdateCycle unknown exception");
+    }
 }
 
 void UpdateManager::Shutdown() {
