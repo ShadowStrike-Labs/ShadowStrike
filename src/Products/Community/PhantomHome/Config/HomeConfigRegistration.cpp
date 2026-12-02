@@ -8,6 +8,7 @@
 #include "PhantomCore/Config/ProfileManager.hpp"
 #include "PhantomCore/RealTime/RealTimeProtection.hpp"
 #include "PhantomCore/Core/Engine/ScanEngine.hpp"
+#include "PhantomCore/RansomwareProtection/RansomwareWiring.hpp"
 
 #include <atomic>
 #include <type_traits>
@@ -578,6 +579,22 @@ void PushVulnerableDriverPolicyToEngine() {
                         static_cast<uint32_t>(policy));
 }
 
+// Id of the "Home/Protection/RansomwareShield" change subscription.
+std::atomic<uint64_t> g_ransomwareShieldCallbackId{0};
+
+// Reads the persisted ransomware-shield master toggle and pushes it to the
+// ransomware subsystem. The flag is an order-immune atomic read on the kernel
+// event path, so applying it at the Foundation phase - before the subsystem is
+// even initialized - is safe. Defaults to true: a missing or corrupt key leaves
+// the shield ON, never silently off.
+void PushRansomwareShieldToEngine() {
+    const bool enabled = CM::Instance().GetValue<bool>(
+        std::string(Keys::RansomwareShield), true);
+    ::ShadowStrike::Ransomware::Wiring::SetRansomwareShieldEnabled(enabled);
+    Utils::Logger::Info("[Home Config] Ransomware behavior shield {}",
+                        enabled ? "enabled" : "disabled");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -597,6 +614,18 @@ void PushVulnerableDriverPolicyToEngine() {
                 });
             g_vulnerableDriverPolicyCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Ransomware behavior shield master toggle (Home/Protection/RansomwareShield).
+        // Same pattern: apply the persisted value now, then re-apply on change.
+        PushRansomwareShieldToEngine();
+        if (g_ransomwareShieldCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::RansomwareShield),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushRansomwareShieldToEngine();
+                });
+            g_ransomwareShieldCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -610,6 +639,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_vulnerableDriverPolicyCallbackId.exchange(0, std::memory_order_relaxed);
         if (id != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(id);
+        }
+        const uint64_t rid =
+            g_ransomwareShieldCallbackId.exchange(0, std::memory_order_relaxed);
+        if (rid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(rid);
         }
     } catch (...) {
         // Shutdown path: never propagate.

@@ -27,6 +27,8 @@
 // and redefines none of the pair-wise-conflicting subsystem types.
 #include "../Diagnostics/DiagTrace.hpp"
 
+#include <atomic>
+
 namespace ShadowStrike::Ransomware::Wiring::Internal {
 
 bool BackupProtector_Init() noexcept;
@@ -119,6 +121,32 @@ void FileBackupManager_OnProcessNotify(std::uint32_t pid,
 
 namespace ShadowStrike::Ransomware::Wiring {
 
+// ===========================================================================
+// SHIELD MASTER SWITCH
+// ===========================================================================
+//
+// Order-immune runtime gate for the whole subsystem's live event feed. The
+// nine modules stay initialized; this flag only decides whether the Dispatch*
+// functions below forward kernel events into them. Default enabled, so the
+// shield is on unless the Home config bridge turns it off
+// (Home/Protection/RansomwareShield). Set/read from the config thread and read
+// from the kernel-event path, hence atomic.
+namespace {
+std::atomic<bool> g_ransomwareShieldEnabled{true};
+}  // namespace
+
+void SetRansomwareShieldEnabled(bool enabled) noexcept {
+    const bool was = g_ransomwareShieldEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (was != enabled) {
+        Utils::Logger::Info("RansomwareWiring: behavior shield {}",
+                            enabled ? "enabled" : "disabled");
+    }
+}
+
+bool IsRansomwareShieldEnabled() noexcept {
+    return g_ransomwareShieldEnabled.load(std::memory_order_acquire);
+}
+
 bool InitializeRansomwareSubsystem() noexcept {
     using namespace Internal;
 
@@ -179,6 +207,10 @@ void DispatchFileWrite(std::uint32_t pid,
                        const std::wstring& filePath,
                        const std::wstring& /*processName*/) noexcept {
     using namespace Internal;
+    // Shield master switch: with the shield off, no kernel event reaches any
+    // ransomware module. Checked before the honeypot short-circuit below so a
+    // disabled shield is fully quiet.
+    if (!g_ransomwareShieldEnabled.load(std::memory_order_acquire)) return;
     if (filePath.empty()) return;
 
     // Honeypot first — a decoy touch is an immediate high-confidence signal.
@@ -203,6 +235,7 @@ void DispatchFileRename(std::uint32_t pid,
                         const std::wstring& oldPath,
                         const std::wstring& newPath) noexcept {
     using namespace Internal;
+    if (!g_ransomwareShieldEnabled.load(std::memory_order_acquire)) return; // shield master switch
     if (oldPath.empty() && newPath.empty()) return;
 
     if (RansomwareDetector_IsHoneypotPath(oldPath) ||
@@ -219,6 +252,7 @@ void DispatchFileRename(std::uint32_t pid,
 void DispatchFileDelete(std::uint32_t pid,
                         const std::wstring& filePath) noexcept {
     using namespace Internal;
+    if (!g_ransomwareShieldEnabled.load(std::memory_order_acquire)) return; // shield master switch
     if (filePath.empty()) return;
 
     if (RansomwareDetector_IsHoneypotPath(filePath)) {
@@ -235,6 +269,7 @@ void DispatchProcessNotify(std::uint32_t pid,
                            const std::wstring& commandLine,
                            bool isCreation) noexcept {
     using namespace Internal;
+    if (!g_ransomwareShieldEnabled.load(std::memory_order_acquire)) return; // shield master switch
 
     {
         SS_DIAG_SCOPE("RansomFanOut", isCreation ? "detector-create" : "detector-exit");
@@ -312,6 +347,7 @@ void DispatchImageLoad(std::uint32_t pid,
                        std::uintptr_t imageBase,
                        std::size_t imageSize) noexcept {
     using namespace Internal;
+    if (!g_ransomwareShieldEnabled.load(std::memory_order_acquire)) return; // shield master switch
     RansomwareDetector_OnImageLoad(pid, imagePath, imageBase, imageSize);
     LockyDetector_OnImageLoad(pid, imagePath, imageBase);
     HoneypotManager_OnImageLoad(pid, imagePath, imageBase);

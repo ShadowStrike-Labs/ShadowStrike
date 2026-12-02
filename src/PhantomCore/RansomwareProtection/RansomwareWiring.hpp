@@ -67,6 +67,29 @@ namespace ShadowStrike::Ransomware::Wiring {
 void ShutdownRansomwareSubsystem() noexcept;
 
 // ============================================================================
+// SHIELD MASTER SWITCH  (Home/Protection/RansomwareShield)
+// ============================================================================
+
+/**
+ * @brief Enable or disable the ransomware behavior shield at runtime.
+ *
+ * When disabled, every kernel event routed through the Dispatch* functions
+ * below is dropped before it reaches any ransomware module, so behavioral
+ * write/rename/delete analysis, honeypot tripwires, the family detectors and
+ * VSS/backup-destruction blocking all go quiet. The subsystem stays
+ * initialized - its modules keep their state - so re-enabling is immediate and
+ * needs no re-initialization; only the live event feed is gated.
+ *
+ * Thread-safe and order-immune: the flag is a process-wide atomic that may be
+ * set before or after InitializeRansomwareSubsystem(). It defaults to enabled,
+ * so a configuration that never calls this leaves the shield on.
+ */
+void SetRansomwareShieldEnabled(bool enabled) noexcept;
+
+/// @brief Whether the ransomware behavior shield is currently enabled.
+[[nodiscard]] bool IsRansomwareShieldEnabled() noexcept;
+
+// ============================================================================
 // KERNEL EVENT DISPATCH  (called from RealTimeProtection's kernel handlers)
 //
 // Each dispatch routes a single kernel-observed event into every ransomware
