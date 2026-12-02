@@ -380,6 +380,11 @@ public:
     // Vulnerable-driver (BYOVD) response policy. Off by default (task 252): the
     // product does not act on legitimate-but-vulnerable drivers unless the user opts in.
     std::atomic<VulnerableDriverPolicy> m_vulnerableDriverPolicy{ VulnerableDriverPolicy::Off };
+    // "Automatically quarantine threats" user setting (Home/Protection/AutoQuarantine).
+    // On by default. When off, the engine still detects, counts, logs and blocks a
+    // threat on-access via the kernel verdict; only the automatic quarantine MOVE is
+    // withheld (see MayRemediateDetectedFile). Manual quarantine stays available.
+    std::atomic<bool> m_autoQuarantineEnabled{ true };
     std::atomic<bool> m_initialized{ false };
 
     // Threading
@@ -3379,6 +3384,22 @@ public:
     [[nodiscard]] bool MayRemediateDetectedFile(
         const std::wstring& filePath,
         const Core::Engine::EngineResult& result) {
+        // "Automatically quarantine threats" user setting (Home/Protection/AutoQuarantine).
+        // When off, the detection still stands - it was counted and logged before this
+        // call, and the kernel verdict still blocks the file on-access - but the engine's
+        // automatic quarantine MOVE is withheld so the user can act manually. This gate is
+        // first because a disabled auto-quarantine applies to every detection class,
+        // identified or inferred. Manual quarantine (the public QuarantineFile) is a
+        // separate, deliberate action and is NOT gated here.
+        if (!m_autoQuarantineEnabled.load(std::memory_order_acquire)) {
+            Utils::Logger::Info(
+                "RealTimeProtection: auto-quarantine disabled by policy - detection of "
+                "{} stands and is reported, the file is blocked on-access, but it is NOT "
+                "auto-quarantined (user may quarantine manually)",
+                Utils::StringUtils::ToNarrow(filePath));
+            return false;
+        }
+
         // An identification (hash / signature / YARA / threat-intel) names a
         // specific known-bad thing, so it still remediates even on a signed file -
         // a signed binary matching a malware signature IS the stolen-cert and
@@ -9397,6 +9418,14 @@ void RealTimeProtection::SetVulnerableDriverPolicy(VulnerableDriverPolicy policy
 
 VulnerableDriverPolicy RealTimeProtection::GetVulnerableDriverPolicy() const noexcept {
     return m_impl->m_vulnerableDriverPolicy.load(std::memory_order_acquire);
+}
+
+void RealTimeProtection::SetAutoQuarantineEnabled(bool enabled) noexcept {
+    m_impl->m_autoQuarantineEnabled.store(enabled, std::memory_order_release);
+}
+
+bool RealTimeProtection::IsAutoQuarantineEnabled() const noexcept {
+    return m_impl->m_autoQuarantineEnabled.load(std::memory_order_acquire);
 }
 
 // ============================================================================

@@ -1795,6 +1795,24 @@ public:
      */
     [[nodiscard]] VulnerableDriverPolicy GetVulnerableDriverPolicy() const noexcept;
 
+    /**
+     * @brief Enable or disable automatic quarantine of detected threats
+     *        (the "Automatically quarantine threats" Home setting).
+     *
+     * On by default. When disabled, detection is unchanged - threats are still
+     * identified, counted, logged and blocked on-access by the kernel verdict -
+     * but the engine's automatic quarantine MOVE is withheld so the user can
+     * review and quarantine manually. Detection is never weakened by this
+     * setting; only the destructive auto-action is gated. Thread-safe and
+     * order-immune (a process-wide atomic).
+     */
+    void SetAutoQuarantineEnabled(bool enabled) noexcept;
+
+    /**
+     * @brief Whether automatic quarantine of detected threats is enabled.
+     */
+    [[nodiscard]] bool IsAutoQuarantineEnabled() const noexcept;
+
     // ========================================================================
     // EXCLUSION MANAGEMENT
     // ========================================================================

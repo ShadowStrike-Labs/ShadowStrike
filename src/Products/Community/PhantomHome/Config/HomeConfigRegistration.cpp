@@ -595,6 +595,25 @@ void PushRansomwareShieldToEngine() {
                         enabled ? "enabled" : "disabled");
 }
 
+// Id of the "Home/Protection/AutoQuarantine" change subscription.
+std::atomic<uint64_t> g_autoQuarantineCallbackId{0};
+
+// Reads the persisted "automatically quarantine threats" toggle and pushes it to
+// the engine. Order-immune atomic on RealTimeProtection, so the Foundation phase
+// is the right place (same as the BYOVD policy). Defaults to true: a missing or
+// corrupt key leaves auto-quarantine ON, the protective default. Scope note: this
+// governs the scan engine's automatic quarantine of detected files (the primary
+// "automatically quarantine threats" path). Detection, kernel on-access blocking
+// and manual quarantine are never gated by it.
+void PushAutoQuarantineToEngine() {
+    const bool enabled = CM::Instance().GetValue<bool>(
+        std::string(Keys::AutoQuarantine), true);
+    ::ShadowStrike::RealTime::RealTimeProtection::Instance()
+        .SetAutoQuarantineEnabled(enabled);
+    Utils::Logger::Info("[Home Config] Automatic quarantine {}",
+                        enabled ? "enabled" : "disabled");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -626,6 +645,18 @@ void PushRansomwareShieldToEngine() {
                 });
             g_ransomwareShieldCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Automatic-quarantine master toggle (Home/Protection/AutoQuarantine).
+        // Order-immune atomic on RealTimeProtection, same pattern again.
+        PushAutoQuarantineToEngine();
+        if (g_autoQuarantineCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::AutoQuarantine),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushAutoQuarantineToEngine();
+                });
+            g_autoQuarantineCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -644,6 +675,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_ransomwareShieldCallbackId.exchange(0, std::memory_order_relaxed);
         if (rid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(rid);
+        }
+        const uint64_t qid =
+            g_autoQuarantineCallbackId.exchange(0, std::memory_order_relaxed);
+        if (qid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(qid);
         }
     } catch (...) {
         // Shutdown path: never propagate.
