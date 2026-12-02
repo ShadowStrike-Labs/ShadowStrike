@@ -1831,6 +1831,24 @@ public:
      */
     [[nodiscard]] bool IsRealtimeFileProtectionEnabled() const noexcept;
 
+    /**
+     * @brief Enable or disable blocking of potentially-unwanted programs (the
+     *        "Detect potentially unwanted programs" Home setting; ON = block).
+     *
+     * On by default. When enabled, a PUA/PUP detection is blocked on-access. When
+     * disabled, a PUA is still detected, counted, logged and reported to the user
+     * (a notification is raised), but it is NOT blocked. This never affects
+     * malware - an Infected verdict always blocks regardless - and never suppresses
+     * the detection itself; it gates only the block action on a PUA verdict.
+     * Thread-safe and order-immune (a process-wide atomic).
+     */
+    void SetBlockPotentiallyUnwanted(bool enabled) noexcept;
+
+    /**
+     * @brief Whether blocking of potentially-unwanted programs is enabled.
+     */
+    [[nodiscard]] bool IsBlockPotentiallyUnwantedEnabled() const noexcept;
+
     // ========================================================================
     // EXCLUSION MANAGEMENT
     // ========================================================================

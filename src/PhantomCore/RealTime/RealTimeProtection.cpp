@@ -391,6 +391,12 @@ public:
     // ONLY the file path; process, image-load, registry and network monitoring are
     // unaffected, as are manual/on-demand scans. A corrupt config fails safe to on.
     std::atomic<bool> m_realtimeFileProtectionEnabled{ true };
+    // "Detect potentially unwanted programs" user setting (Home/Protection/PUPDetection),
+    // ON=block semantics. On by default: a PUA/PUP detection is blocked on-access. When
+    // off, a PUA is still detected, counted, logged and the user is notified, but it is
+    // not blocked (verdict Monitor). Never affects malware (Infected), which always
+    // blocks, and never suppresses the detection itself - only the block action on a PUA.
+    std::atomic<bool> m_blockPotentiallyUnwanted{ true };
     std::atomic<bool> m_initialized{ false };
 
     // Threading
@@ -3406,6 +3412,18 @@ public:
             return false;
         }
 
+        // Potentially-unwanted programs are remediated only when the user's "block
+        // potentially unwanted programs" setting is on. When off, a PUA detection
+        // still stands and is reported, but it is not quarantined by this deferred
+        // path (and is not blocked on-access either), matching the user's choice to
+        // be notified about PUAs rather than have them acted on. Malware is never a
+        // PUA - it is Infected or malware-Suspicious - so this never withholds
+        // remediation of a real threat.
+        if (result.verdict == Core::Engine::ScanVerdict::PUA &&
+            !m_blockPotentiallyUnwanted.load(std::memory_order_acquire)) {
+            return false;
+        }
+
         // An identification (hash / signature / YARA / threat-intel) names a
         // specific known-bad thing, so it still remediates even on a signed file -
         // a signed binary matching a malware signature IS the stolen-cert and
@@ -4706,7 +4724,13 @@ public:
 
             case Core::Engine::ScanVerdict::PUA:
                 m_stats.puaFiles++;
-                if (m_mode.load(std::memory_order_acquire) == ProtectionMode::BLOCK_UNKNOWN) {
+                // "Detect potentially unwanted programs" setting, ON = block. The
+                // detection already fired and was reported at step 9 (HandleThreatDetection
+                // runs for a PUA because MapEngineResult marks it a threat), so the user is
+                // notified either way. ON blocks the PUA on-access; OFF leaves it to
+                // Monitor - detected, logged and notified, but not blocked. Malware never
+                // reaches this case: it is Infected and always blocks above.
+                if (m_blockPotentiallyUnwanted.load(std::memory_order_acquire)) {
                     m_stats.filesBlocked++;
                     return Communication::KernelVerdict::Block;
                 }
@@ -9041,7 +9065,8 @@ public:
     ScanResult MapEngineResult(const Core::Engine::EngineResult& er, const std::wstring& filePath) {
         ScanResult sr;
         sr.isThreat = (er.verdict == Core::Engine::ScanVerdict::Infected ||
-                       er.verdict == Core::Engine::ScanVerdict::Suspicious);
+                       er.verdict == Core::Engine::ScanVerdict::Suspicious ||
+                       er.verdict == Core::Engine::ScanVerdict::PUA);
         sr.threatName = Utils::StringUtils::ToWide(er.threatName);
         // Clamp confidence float [0.0-1.0] to uint8 [0-100]
         sr.confidence = static_cast<uint8_t>(std::clamp(er.confidence * 100.0f, 0.0f, 100.0f));
@@ -9062,7 +9087,9 @@ public:
                              KernelVerdict::BLOCK : KernelVerdict::MONITOR;
                 break;
             case Core::Engine::ScanVerdict::PUA:
-                sr.verdict = KernelVerdict::MONITOR;
+                sr.verdict = m_blockPotentiallyUnwanted.load(std::memory_order_acquire)
+                                 ? KernelVerdict::BLOCK
+                                 : KernelVerdict::MONITOR;
                 break;
             case Core::Engine::ScanVerdict::Error:
                 sr.verdict = KernelVerdict::ERROR;
@@ -9450,6 +9477,14 @@ void RealTimeProtection::SetRealtimeFileProtectionEnabled(bool enabled) noexcept
 
 bool RealTimeProtection::IsRealtimeFileProtectionEnabled() const noexcept {
     return m_impl->m_realtimeFileProtectionEnabled.load(std::memory_order_acquire);
+}
+
+void RealTimeProtection::SetBlockPotentiallyUnwanted(bool enabled) noexcept {
+    m_impl->m_blockPotentiallyUnwanted.store(enabled, std::memory_order_release);
+}
+
+bool RealTimeProtection::IsBlockPotentiallyUnwantedEnabled() const noexcept {
+    return m_impl->m_blockPotentiallyUnwanted.load(std::memory_order_acquire);
 }
 
 // ============================================================================

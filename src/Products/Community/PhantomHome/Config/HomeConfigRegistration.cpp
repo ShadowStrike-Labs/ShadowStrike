@@ -632,6 +632,23 @@ void PushRealtimeFileProtectionToEngine() {
                         enabled ? "enabled" : "disabled");
 }
 
+// Id of the "Home/Protection/PUPDetection" change subscription.
+std::atomic<uint64_t> g_pupDetectionCallbackId{0};
+
+// Reads the persisted "Detect potentially unwanted programs" toggle (ON = block)
+// and pushes it to the engine. Order-immune atomic on RealTimeProtection, so the
+// Foundation phase is correct. Defaults to true: a missing or corrupt key leaves
+// PUA blocking ON, the protective default. When off, a PUA is still detected,
+// logged and notified; only the block action is withheld.
+void PushPUPDetectionToEngine() {
+    const bool blockPua = CM::Instance().GetValue<bool>(
+        std::string(Keys::PUPDetection), true);
+    ::ShadowStrike::RealTime::RealTimeProtection::Instance()
+        .SetBlockPotentiallyUnwanted(blockPua);
+    Utils::Logger::Info("[Home Config] Potentially-unwanted program blocking {}",
+                        blockPua ? "enabled" : "disabled (detect and notify only)");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -687,6 +704,18 @@ void PushRealtimeFileProtectionToEngine() {
                 });
             g_realtimeFileProtectionCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Potentially-unwanted program blocking (Home/Protection/PUPDetection, ON=block).
+        // Order-immune atomic on RealTimeProtection, same pattern again.
+        PushPUPDetectionToEngine();
+        if (g_pupDetectionCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::PUPDetection),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushPUPDetectionToEngine();
+                });
+            g_pupDetectionCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -715,6 +744,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_realtimeFileProtectionCallbackId.exchange(0, std::memory_order_relaxed);
         if (rtid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(rtid);
+        }
+        const uint64_t pupid =
+            g_pupDetectionCallbackId.exchange(0, std::memory_order_relaxed);
+        if (pupid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(pupid);
         }
     } catch (...) {
         // Shutdown path: never propagate.

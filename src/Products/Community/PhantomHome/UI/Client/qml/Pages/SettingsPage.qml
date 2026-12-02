@@ -29,7 +29,7 @@ PageHost {
                 { key: "Home/Protection/RealTime",       label: qsTr("Real-time file protection"),      description: qsTr("Monitor file activity continuously."),                  defaultValue: true  },
                 { key: "Home/Protection/CloudLookup",    label: qsTr("Cloud reputation lookup"),        description: qsTr("Use cloud intelligence for unknown files."),             defaultValue: true  },
                 { key: "Home/Protection/AutoQuarantine", label: qsTr("Automatic quarantine"),           description: qsTr("Contain confirmed threats without prompting."),          defaultValue: true  },
-                { key: "Home/Protection/PUPDetection",   label: qsTr("Potentially unwanted programs"), description: qsTr("Detect unwanted installers, bundles, and toolbars."),    defaultValue: true  },
+                { key: "Home/Protection/PUPDetection",   label: qsTr("Block potentially unwanted programs"), description: qsTr("On: block PUPs (bundled installers, toolbars, adware). Off: detect and notify only, without blocking."),    defaultValue: true  },
                 { key: "Home/Protection/RansomwareShield", label: qsTr("Ransomware behavior shield"),   description: qsTr("Block suspicious encryption and tampering behavior."),  defaultValue: true  }
             ]
         },

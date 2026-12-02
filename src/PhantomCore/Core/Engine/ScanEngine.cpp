@@ -75,6 +75,7 @@
 // STANDARD LIBRARY INCLUDES
 // ============================================================================
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <filesystem>
@@ -1718,6 +1719,30 @@ bool ScanEngine::IsInitialized() const {
 // ============================================================================
 // SINGLE FILE SCANNING
 // ============================================================================
+
+namespace {
+// Whether a detection category names a potentially-unwanted program (PUA/PUP)
+// rather than malware. Matched case-insensitively against EngineResult.threatCategory,
+// which the product's own detectors populate. Deliberately an explicit allow-list of
+// potentially-unwanted taxonomy labels: a malware category ("Trojan", "Ransomware",
+// "Malware", ...) never matches, so the PUA reclassification below can never relabel
+// malware as merely unwanted.
+[[nodiscard]] bool IsPotentiallyUnwantedCategory(const std::string& category) {
+    if (category.empty()) return false;
+    std::string lower;
+    lower.reserve(category.size());
+    for (unsigned char c : category) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    static constexpr std::string_view kMarkers[] = {
+        "pua", "pup", "unwanted", "adware", "riskware", "bundleware", "grayware",
+    };
+    for (const auto marker : kMarkers) {
+        if (lower.find(marker) != std::string::npos) return true;
+    }
+    return false;
+}
+} // namespace
 
 EngineResult ScanEngine::ScanFile(
     const std::wstring& filePath,
@@ -3961,6 +3986,23 @@ EngineResult ScanEngine::ScanFile(
         result.sha256 = fileHash;
 
     finalize_scan:
+        // POTENTIALLY-UNWANTED RECLASSIFICATION. A detection the pipeline rated
+        // Suspicious whose category is an explicit potentially-unwanted label
+        // (PUA/PUP/adware/riskware/...) is surfaced as the first-class PUA verdict
+        // so the on-access layer can apply the user's "potentially unwanted
+        // programs" policy to it independently of malware. This runs once, here at
+        // the convergence point after every stage has set the final category, and
+        // before the result is cached. It NEVER touches Infected: a file the
+        // pipeline judged malware stays malware and always blocks. No detection is
+        // weakened - a Suspicious PUA is relabelled, not downgraded; it still
+        // reports, and with the user's setting on it still blocks. The relabelling
+        // is unconditional (identification is not user-gated); only the block-vs-
+        // monitor ACTION on a PUA is gated, by RealTimeProtection, downstream.
+        if (result.verdict == ScanVerdict::Suspicious &&
+            IsPotentiallyUnwantedCategory(result.threatCategory)) {
+            result.verdict = ScanVerdict::PUA;
+        }
+
         // Calculate total scan duration
         const auto scanEnd = steady_clock::now();
         result.scanDurationUs = duration_cast<microseconds>(
