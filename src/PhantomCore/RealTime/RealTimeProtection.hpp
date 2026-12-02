@@ -1813,6 +1813,24 @@ public:
      */
     [[nodiscard]] bool IsAutoQuarantineEnabled() const noexcept;
 
+    /**
+     * @brief Enable or disable real-time file protection (the "Real-time file
+     *        protection" Home setting).
+     *
+     * On by default. When disabled, the kernel's on-access file-scan requests are
+     * answered Allow without scanning, so no file is scanned or blocked in real
+     * time. This gates ONLY the file path: process, image-load, registry and
+     * network monitoring continue, and manual/on-demand scans are unaffected.
+     * Off is the user's explicit choice; a corrupt config fails safe to on.
+     * Thread-safe and order-immune (a process-wide atomic).
+     */
+    void SetRealtimeFileProtectionEnabled(bool enabled) noexcept;
+
+    /**
+     * @brief Whether real-time file protection is enabled.
+     */
+    [[nodiscard]] bool IsRealtimeFileProtectionEnabled() const noexcept;
+
     // ========================================================================
     // EXCLUSION MANAGEMENT
     // ========================================================================

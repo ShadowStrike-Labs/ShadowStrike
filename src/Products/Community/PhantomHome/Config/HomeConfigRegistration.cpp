@@ -614,6 +614,24 @@ void PushAutoQuarantineToEngine() {
                         enabled ? "enabled" : "disabled");
 }
 
+// Id of the "Home/Protection/RealTime" change subscription.
+std::atomic<uint64_t> g_realtimeFileProtectionCallbackId{0};
+
+// Reads the persisted "real-time file protection" toggle and pushes it to the
+// engine. Order-immune atomic on RealTimeProtection, so the Foundation phase is
+// correct (same as the other protection atoms). Defaults to true: a missing or
+// corrupt key leaves real-time protection ON, the protective default. When off,
+// on-access file scans are answered Allow without scanning; process/image/registry
+// monitoring and manual/on-demand scans are unaffected.
+void PushRealtimeFileProtectionToEngine() {
+    const bool enabled = CM::Instance().GetValue<bool>(
+        std::string(Keys::RealTimeProtection), true);
+    ::ShadowStrike::RealTime::RealTimeProtection::Instance()
+        .SetRealtimeFileProtectionEnabled(enabled);
+    Utils::Logger::Info("[Home Config] Real-time file protection {}",
+                        enabled ? "enabled" : "disabled");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -657,6 +675,18 @@ void PushAutoQuarantineToEngine() {
                 });
             g_autoQuarantineCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Real-time file protection master toggle (Home/Protection/RealTime).
+        // Order-immune atomic on RealTimeProtection, same pattern again.
+        PushRealtimeFileProtectionToEngine();
+        if (g_realtimeFileProtectionCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::RealTimeProtection),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushRealtimeFileProtectionToEngine();
+                });
+            g_realtimeFileProtectionCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -680,6 +710,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_autoQuarantineCallbackId.exchange(0, std::memory_order_relaxed);
         if (qid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(qid);
+        }
+        const uint64_t rtid =
+            g_realtimeFileProtectionCallbackId.exchange(0, std::memory_order_relaxed);
+        if (rtid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(rtid);
         }
     } catch (...) {
         // Shutdown path: never propagate.

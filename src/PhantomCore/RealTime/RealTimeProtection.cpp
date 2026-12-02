@@ -385,6 +385,12 @@ public:
     // threat on-access via the kernel verdict; only the automatic quarantine MOVE is
     // withheld (see MayRemediateDetectedFile). Manual quarantine stays available.
     std::atomic<bool> m_autoQuarantineEnabled{ true };
+    // "Real-time file protection" user setting (Home/Protection/RealTime). On by
+    // default. When off, OnKernelFileScan answers the kernel's file-scan requests
+    // Allow without scanning, so no file is scanned or blocked on-access. Gates
+    // ONLY the file path; process, image-load, registry and network monitoring are
+    // unaffected, as are manual/on-demand scans. A corrupt config fails safe to on.
+    std::atomic<bool> m_realtimeFileProtectionEnabled{ true };
     std::atomic<bool> m_initialized{ false };
 
     // Threading
@@ -3756,6 +3762,16 @@ public:
         m_performanceMetrics.kernelMessages++;
 
         if (m_state != ProtectionState::ACTIVE) {
+            return Communication::KernelVerdict::Allow;
+        }
+
+        // "Real-time file protection" user setting (Home/Protection/RealTime). When
+        // off, answer the kernel's file-scan request Allow without scanning, so no
+        // file is scanned or blocked on-access. This gates ONLY the on-access file
+        // path - OnKernelProcessNotify, OnKernelImageLoad, OnKernelRegistryOp and the
+        // network path are untouched, and manual/on-demand scans run through a
+        // different entry point. Default on; a corrupt config fails safe to on.
+        if (!m_realtimeFileProtectionEnabled.load(std::memory_order_acquire)) {
             return Communication::KernelVerdict::Allow;
         }
 
@@ -9426,6 +9442,14 @@ void RealTimeProtection::SetAutoQuarantineEnabled(bool enabled) noexcept {
 
 bool RealTimeProtection::IsAutoQuarantineEnabled() const noexcept {
     return m_impl->m_autoQuarantineEnabled.load(std::memory_order_acquire);
+}
+
+void RealTimeProtection::SetRealtimeFileProtectionEnabled(bool enabled) noexcept {
+    m_impl->m_realtimeFileProtectionEnabled.store(enabled, std::memory_order_release);
+}
+
+bool RealTimeProtection::IsRealtimeFileProtectionEnabled() const noexcept {
+    return m_impl->m_realtimeFileProtectionEnabled.load(std::memory_order_acquire);
 }
 
 // ============================================================================
