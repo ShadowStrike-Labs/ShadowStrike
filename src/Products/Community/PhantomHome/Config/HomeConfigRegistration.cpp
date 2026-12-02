@@ -9,6 +9,7 @@
 #include "PhantomCore/RealTime/RealTimeProtection.hpp"
 #include "PhantomCore/Core/Engine/ScanEngine.hpp"
 #include "PhantomCore/RansomwareProtection/RansomwareWiring.hpp"
+#include "PhantomCore/Communication/TelemetryCollector.hpp"
 
 #include <atomic>
 #include <type_traits>
@@ -649,6 +650,28 @@ void PushPUPDetectionToEngine() {
                         blockPua ? "enabled" : "disabled (detect and notify only)");
 }
 
+// Id of the "Home/Telemetry/OptIn" change subscription.
+std::atomic<uint64_t> g_telemetryOptInCallbackId{0};
+
+// Reads the persisted telemetry opt-in toggle and applies it to the telemetry
+// collector's consent level. Opt-out (the default) maps to ConsentLevel::None,
+// which TelemetryCollector checks before recording any event (RecordEventFull
+// returns early on None), so nothing is collected until the user opts in.
+// Opt-in maps to Basic - a privacy-conscious level, not Full. Order-immune (an
+// atomic consent store), so the Foundation phase is fine; the collector is
+// already initialized by the time this runs.
+void PushTelemetryConsentToEngine() {
+    using TC = ::ShadowStrike::Communication::TelemetryCollector;
+    if (!TC::HasInstance()) return;
+    const bool optedIn =
+        CM::Instance().GetValue<bool>(std::string(Keys::TelemetryOptIn), false);
+    TC::Instance().SetConsentLevel(
+        optedIn ? ::ShadowStrike::Communication::ConsentLevel::Basic
+                : ::ShadowStrike::Communication::ConsentLevel::None);
+    Utils::Logger::Info("[Home Config] Telemetry consent {}",
+                        optedIn ? "opted in (basic)" : "opted out (none)");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -716,6 +739,19 @@ void PushPUPDetectionToEngine() {
                 });
             g_pupDetectionCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Telemetry opt-in (Home/Telemetry/OptIn). Not a protection policy, but an
+        // order-immune service-config atom that belongs on this same Foundation-phase
+        // bridge: it maps the user's opt-in choice to the telemetry consent level.
+        PushTelemetryConsentToEngine();
+        if (g_telemetryOptInCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::TelemetryOptIn),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushTelemetryConsentToEngine();
+                });
+            g_telemetryOptInCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -749,6 +785,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_pupDetectionCallbackId.exchange(0, std::memory_order_relaxed);
         if (pupid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(pupid);
+        }
+        const uint64_t tid =
+            g_telemetryOptInCallbackId.exchange(0, std::memory_order_relaxed);
+        if (tid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(tid);
         }
     } catch (...) {
         // Shutdown path: never propagate.
