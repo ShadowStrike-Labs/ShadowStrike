@@ -84,6 +84,7 @@ struct TrayState {
     std::uint32_t pausedMinutesRemaining = 0;
     bool          showTrayIcon         = true;  ///< Home/UX/ShowTrayIcon; default on
     bool          showThreatPopup      = true;  ///< Home/UX/ShowThreatPopup; default on
+    bool          notificationSound    = true;  ///< Home/UX/NotificationSound; default on
     std::uint64_t lastThreatId         = 0;     ///< newest ThreatDetected report id (0 = none)
     std::string   lastThreatTitle;              ///< short title for the balloon (bounded by service)
 };

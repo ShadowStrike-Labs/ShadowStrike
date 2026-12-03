@@ -396,14 +396,17 @@ struct TrayApp::Impl {
     // NOTIFYICONDATAW carrying only NIF_INFO, so the icon and tooltip set by
     // ApplyStateToIcon are left untouched. No-op if the icon is not present -
     // a balloon has no anchor without it.
-    void ShowBalloon(const std::wstring& title, const std::wstring& text) noexcept {
+    void ShowBalloon(const std::wstring& title, const std::wstring& text, bool silent) noexcept {
         if (!iconAdded) return;
         NOTIFYICONDATAW b{};
         b.cbSize      = sizeof(NOTIFYICONDATAW);
         b.hWnd        = nid.hWnd;
         b.uID         = kIconId;
         b.uFlags      = NIF_INFO;
-        b.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+        // NIIF_WARNING carries the warning glyph and, unless silenced, the system
+        // warning sound. Home/UX/NotificationSound off adds NIIF_NOSOUND so the balloon
+        // still shows but makes no sound.
+        b.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME | (silent ? NIIF_NOSOUND : 0u);
         wcsncpy_s(b.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(b.szInfo,      text.c_str(),  _TRUNCATE);
         if (!Shell_NotifyIconW(NIM_MODIFY, &b)) {
@@ -556,7 +559,8 @@ struct TrayApp::Impl {
                                 ? std::wstring(L"Threat detected")
                                 : Utf8ToWide(ipcState.lastThreatTitle);
                             ShowBalloon(title,
-                                L"A threat was detected. Click to review in ShadowStrike.");
+                                L"A threat was detected. Click to review in ShadowStrike.",
+                                !ipcState.notificationSound);
                         }
                         lastThreatIdShown = ipcState.lastThreatId;
                     }

@@ -730,6 +730,10 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         // to the UI, which already shows them), so no untrusted path reaches the popup.
         const bool showThreatPopup = ConfigManager::Instance().GetValue<bool>(
             "Home/UX/ShowThreatPopup", true);
+        // Home/UX/NotificationSound gates whether local-alert balloons make a sound
+        // (the tray adds NIIF_NOSOUND when off). Same poll channel; default true.
+        const bool notificationSound = ConfigManager::Instance().GetValue<bool>(
+            "Home/UX/NotificationSound", true);
         std::uint64_t lastThreatId = 0;
         std::string   lastThreatTitle;
         {
@@ -756,6 +760,7 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             {"modulesCount",      static_cast<std::uint32_t>(modules.size())},
             {"showTrayIcon",      showTrayIcon},
             {"showThreatPopup",   showThreatPopup},
+            {"notificationSound", notificationSound},
             {"lastThreatId",      lastThreatId},
             {"lastThreatTitle",   lastThreatTitle}
         };
