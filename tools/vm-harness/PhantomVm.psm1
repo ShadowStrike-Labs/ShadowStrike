@@ -205,10 +205,23 @@ exit [int]`$global:LASTEXITCODE
     $hostPs1  = Join-Path $env:TEMP "ss-vm-$id.ps1"
     $guestPs1 = "$dir\run-$id.ps1"
     [IO.File]::WriteAllText($hostPs1, $wrapped, [Text.UTF8Encoding]::new($true))
+    $copyIn = $null
     try {
         [void](Invoke-Vmrun -Command createDirectoryInGuest -Guest -Arguments @($dir) -TimeoutSec 60)
-        Assert-Vmrun (Invoke-Vmrun -Command CopyFileFromHostToGuest -Guest -Arguments @($hostPs1, $guestPs1) -TimeoutSec 120) 'copy script to guest'
+        $copyIn = Invoke-Vmrun -Command CopyFileFromHostToGuest -Guest -Arguments @($hostPs1, $guestPs1) -TimeoutSec 120
     } finally { Remove-Item -LiteralPath $hostPs1 -Force -ErrorAction SilentlyContinue }
+    # -AllowFailure must cover EVERY guest op this helper performs, not only the
+    # runProgramInGuest below. Once the product is active the whole VIX guest channel
+    # can go down (task 390) and the copy-in is the first casualty; it was throwing
+    # past -AllowFailure and aborting the run at the postBoot/collect steps, so the
+    # InteractiveLogin screenshot step was never reached. Report the infra failure in
+    # the same shape runProgramInGuest uses so the caller can fall back (host-side
+    # captureScreen, VIX-independent HGFS dead-drop) instead of dying here.
+    if ($copyIn.ExitCode -ne 0) {
+        $msg = "copy script to guest failed (vmrun exit $($copyIn.ExitCode)): $($copyIn.Output)"
+        if ($AllowFailure) { return [pscustomobject]@{ ExitCode = -1; Output = $msg } }
+        throw $msg
+    }
     $cmdLine = "/c C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $guestPs1 > $out 2>&1"
     $r = Invoke-Vmrun -Command runProgramInGuest -Guest -TimeoutSec $TimeoutSec -Arguments @(
         'C:\Windows\System32\cmd.exe', $cmdLine)
@@ -278,9 +291,99 @@ Set-ItemProperty -Path `$k -Name AutoAdminLogon   -Value '1'         -Type Strin
 Set-ItemProperty -Path `$k -Name DefaultUserName  -Value '$userEsc'  -Type String -Force
 Set-ItemProperty -Path `$k -Name DefaultPassword  -Value '$passEsc'  -Type String -Force
 Set-ItemProperty -Path `$k -Name DefaultDomainName -Value `$env:COMPUTERNAME -Type String -Force
+# Skip the OOBE 'Choose privacy settings for your device' page, which otherwise
+# covers the desktop on the first interactive sign-in so the shell and tray never
+# render (the auto-logon fires, but the screenshot shows the privacy prompt, not
+# the desktop). Both the product key and the policy key, set before the reboot.
+New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE' -Name DisablePrivacyExperience -Type DWord -Value 1 -Force
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | Out-Null
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Name DisablePrivacyExperience -Type DWord -Value 1 -Force
 'armed ' + `$env:COMPUTERNAME + '\' + '$userEsc'
 "@
     return (Invoke-PhantomGuestScript -Script $s -TimeoutSec 90 -AllowFailure)
+}
+
+function Set-PhantomGuestLogDeadDrop {
+    <#
+        Arms a VIX-INDEPENDENT evidence collector for the post-install reboot. Once the
+        product is active, VMware's VIX guest-exec + file-copy channel can go fully down
+        (task 390): the sensor scores the SYSTEM-spawned encoded PowerShell that guest-exec
+        uses and the whole VGAuth/VIX channel stops answering (exit -1), so the normal
+        collect returns nothing. This drops a small collector script into the guest over
+        the still-working pre-reboot channel and registers a scheduled task that runs it at
+        the next interactive logon. The collector copies C:\ProgramData\ShadowStrike\Logs\
+        *.log to a dead-drop on the HGFS shared folder - reading each file with FileShare
+        ReadWrite so the live service log the service holds open for write still copies (a
+        plain copy or robocopy gets a sharing violation and skips it) - captures a desktop
+        screenshot, and writes a status file. The host reads it all from vm_shrd with no
+        guest-exec. HGFS is a different VMware Tools component from VGAuth/VIX and keeps
+        working - the normal collect already proves a guest can write to \\vmware-host\
+        Shared Folders. Task Scheduler (not VGAuth) spawns the collector, which runs
+        powershell -File (not the -EncodedCommand the sensor scores) as the interactive
+        user, so it is not the blocked pattern. Armed BEFORE the restart. The status file
+        makes a blocked or failed collector visible rather than silent. Test VM only -
+        undone by the next revert.
+    #>
+    param([Parameter(Mandatory)][string]$DeadDropUnc, [int]$TimeoutSec = 120)
+    if (-not $script:Ctx) { throw 'Initialize-PhantomVm has not been called.' }
+    $user = $script:Ctx.Guest.UserName
+    if ($user -match '\\') { $user = ($user -split '\\')[-1] }
+    $userEsc = $user -replace "'", "''"
+    # The collector runs IN the guest; its own $-vars stay literal (single-quoted here-
+    # string), with the one host value - the dead-drop path - spliced in by placeholder.
+    $collector = @'
+$ErrorActionPreference = 'Continue'
+$dst  = '@@DST@@'
+$logs = 'C:\ProgramData\ShadowStrike\Logs'
+try { New-Item -ItemType Directory -Force $dst | Out-Null } catch {}
+$status = Join-Path $dst '_collector-status.txt'
+Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " started pid=$PID user=$env:USERNAME session=" + [Diagnostics.Process]::GetCurrentProcess().SessionId)
+$deadline = (Get-Date).AddMinutes(9)
+$pass = 0; $svcSeen = $false; $extra = 0
+while ((Get-Date) -lt $deadline) {
+  $pass++
+  Get-ChildItem $logs -Filter *.log -File -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $in = [IO.File]::Open($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+      try { $o = [IO.File]::Create((Join-Path $dst $_.Name)); try { $in.CopyTo($o) } finally { $o.Dispose() } } finally { $in.Dispose() }
+      if ($_.Name -eq 'PhantomHome.Service.log') { $svcSeen = $true }
+    } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " FAILED " + $_.Name + ": " + $_.Exception.Message) }
+  }
+  try {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $vs = [Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object Drawing.Bitmap $vs.Width, $vs.Height
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($vs.Location, [Drawing.Point]::Empty, $vs.Size)
+    $bmp.Save((Join-Path $dst 'desktop.png'), [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+  } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " screenshot failed: " + $_.Exception.Message) }
+  Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " pass=$pass svcSeen=$svcSeen")
+  if ($svcSeen) { $extra++ }
+  if ($extra -ge 2) { break }
+  Start-Sleep -Seconds 15
+}
+Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " done pass=$pass svcSeen=$svcSeen")
+'@
+    $collector = $collector.Replace('@@DST@@', ($DeadDropUnc -replace "'", "''"))
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($collector))
+    # The arming script writes the collector to the guest and registers the task, all over
+    # the still-working pre-reboot channel. The collector body travels base64-encoded to
+    # dodge every nested-quoting hazard.
+    $s = @"
+`$p = 'C:\ProgramData\ss-vm\collector.ps1'
+New-Item -ItemType Directory -Force (Split-Path `$p) | Out-Null
+[IO.File]::WriteAllText(`$p, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64')), [Text.UTF8Encoding]::new(`$false))
+`$action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ' + `$p)
+`$trigger   = New-ScheduledTaskTrigger -AtLogOn
+`$trigger.Delay = 'PT75S'
+`$trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(75) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Minutes 6)).Repetition
+`$principal = New-ScheduledTaskPrincipal -UserId '$userEsc' -LogonType Interactive -RunLevel Highest
+`$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName 'SsVmLogDeadDrop' -Action `$action -Trigger `$trigger -Principal `$principal -Settings `$settings -Force | Out-Null
+'deaddrop-armed ' + '$userEsc'
+"@
+    return (Invoke-PhantomGuestScript -Script $s -TimeoutSec $TimeoutSec -AllowFailure)
 }
 
 function Get-PhantomGuestBootTime {
@@ -383,4 +486,5 @@ Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowSty
 
 Export-ModuleMember -Function Initialize-PhantomVm, Invoke-Vmrun, Test-PhantomVmRunning, Restore-PhantomVmSnapshot,
     Start-PhantomVm, Stop-PhantomVm, Wait-PhantomVmGuest, Invoke-PhantomGuestScript, Copy-ToPhantomGuest,
-    Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Set-PhantomGuestAutoLogon, Write-VmLog
+    Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Set-PhantomGuestAutoLogon,
+    Set-PhantomGuestLogDeadDrop, Write-VmLog

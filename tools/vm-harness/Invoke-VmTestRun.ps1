@@ -140,6 +140,14 @@ if ($inst.ExitCode -notin 0, 3010) {
 
 # -- 4. Restart -------------------------------------------------------------------
 if ($inst.ExitCode -in 0, 3010) {
+    # Arm a VIX-independent log dead-drop before the reboot. Once the product is
+    # active the VIX guest channel can go down (task 390) and the normal collect
+    # returns nothing; this scheduled task copies the logs to the HGFS share, which
+    # the host reads directly (step 5b fallback). Best-effort - the normal VIX collect
+    # still runs when the channel survives, and this is skipped if arming fails.
+    $deadDrop = Set-PhantomGuestLogDeadDrop -DeadDropUnc "$GuestShare\$OutRel\deaddrop"
+    Step "Log dead-drop armed: $($deadDrop.Output.Trim())"
+
     Restart-PhantomGuest -TimeoutSec 900
     Step 'Guest restarted'
     $postBoot = (Invoke-PhantomGuestScript -TimeoutSec 60 -AllowFailure -Script @'
@@ -183,13 +191,41 @@ $att = [bool](Get-ChildItem $logs -Filter 'PhantomHome.Service*.log' -ErrorActio
         $shotKB = -1
         $shot = Join-Path $OutHost 'interactive-login-screen.png'
         try {
+            # Host-side screenshot via vmrun - works while the guest channel is up (the
+            # healthy path). When it is wedged (task 390) it fails, and the guest-side
+            # collector's desktop.png on the HGFS dead-drop is the fallback below.
             $cap = Invoke-Vmrun -Command captureScreen -Guest -Arguments @($shot) -TimeoutSec 60
             if ($cap.ExitCode -eq 0 -and (Test-Path $shot)) { $shotKB = [int]((Get-Item $shot).Length / 1KB) }
         } catch { }
         $sessionLogon = $false; $appxDenied = -1
         $svcLocal = Join-Path $OutHost 'PhantomHome.Service.interactive.log'
+        $logSource = 'none'
+        # Primary: VIX file copy, which works when the guest channel survived the reboot.
         try {
             Copy-FromPhantomGuest -GuestPath 'C:\ProgramData\ShadowStrike\Logs\PhantomHome.Service.log' -HostPath $svcLocal -TimeoutSec 180
+            if (Test-Path $svcLocal) { $logSource = 'vix' }
+        } catch { }
+        # Fallback: the VIX-independent dead-drop the pre-reboot task robocopies to the
+        # HGFS share (task 390 - the VIX channel is down after the product loads, HGFS is
+        # not). The host sees it directly under the output folder; poll briefly, as the
+        # task fires ~90s after logon and then repeats.
+        if ($logSource -eq 'none') {
+            $ddSvc = Join-Path $OutHost 'deaddrop\PhantomHome.Service.log'
+            $ddDeadline = [DateTime]::UtcNow.AddSeconds(300)
+            while (-not (Test-Path $ddSvc) -and [DateTime]::UtcNow -lt $ddDeadline) { Start-Sleep -Seconds 10 }
+            if (Test-Path $ddSvc) { Copy-Item -LiteralPath $ddSvc -Destination $svcLocal -Force; $logSource = 'deaddrop' }
+        }
+        # Screenshot fallback: when the host-side vmrun capture failed (wedged channel),
+        # use the desktop.png the guest collector dropped on HGFS.
+        if ($shotKB -le 0) {
+            $ddPng = Join-Path $OutHost 'deaddrop\desktop.png'
+            if (Test-Path $ddPng) { Copy-Item -LiteralPath $ddPng -Destination $shot -Force; $shotKB = [int]((Get-Item $shot).Length / 1KB) }
+        }
+        # Surface what the guest collector actually did, so a blocked or failed collector
+        # is visible in the run log rather than silent.
+        $ddStatus = Join-Path $OutHost 'deaddrop\_collector-status.txt'
+        if (Test-Path $ddStatus) { Write-VmLog ("Dead-drop collector: " + ((Get-Content $ddStatus) | Select-Object -Last 1)) }
+        if (Test-Path $svcLocal) {
             $svclog = Get-Content $svcLocal
             # An interactive user session appears either as an OnSessionChange LOGON
             # (user signs in while the service runs) or, with auto-logon, as a user
@@ -200,12 +236,12 @@ $att = [bool](Get-ChildItem $logs -Filter 'PhantomHome.Service*.log' -ErrorActio
                                     Where-Object { $_.Line -match 'type=5|SESSION_LOGON' } | Select-Object -First 1))
             $appxDenied = @($svclog | Select-String -SimpleMatch 'KERNEL DENIED' |
                             Where-Object { $_.Line -match 'reason=0x2' -and $_.Line -match 'AppReadiness|AppRepository' }).Count
-        } catch { }
+        }
         $verdict =
             if (-not $sessionLogon) { 'INCONCLUSIVE - no interactive SESSION_LOGON seen (auto-logon may not have fired)' }
             elseif ($appxDenied -gt 0) { "FAIL - $appxDenied AppX-registration denial(s); the shell-hang defect is present (task 396)" }
             else { 'PASS - interactive logon, no AppX-registration denial' }
-        Step "InteractiveLogin smoke: screen=${shotKB}KB sessionLogon=$sessionLogon appxDenials=$appxDenied -> $verdict"
+        Step "InteractiveLogin smoke: screen=${shotKB}KB log=$logSource sessionLogon=$sessionLogon appxDenials=$appxDenied -> $verdict"
     }
 }
 
