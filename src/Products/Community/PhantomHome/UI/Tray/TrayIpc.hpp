@@ -85,6 +85,9 @@ struct TrayState {
     bool          showTrayIcon         = true;  ///< Home/UX/ShowTrayIcon; default on
     bool          showThreatPopup      = true;  ///< Home/UX/ShowThreatPopup; default on
     bool          notificationSound    = true;  ///< Home/UX/NotificationSound; default on
+    bool          showScanProgress     = true;  ///< Home/UX/ShowScanProgress; default on
+    bool          scanActive           = false; ///< a scan is currently running
+    std::uint32_t scanPercent          = 0;     ///< representative scan progress 0-100
     std::uint64_t lastThreatId         = 0;     ///< newest ThreatDetected report id (0 = none)
     std::string   lastThreatTitle;              ///< short title for the balloon (bounded by service)
 };

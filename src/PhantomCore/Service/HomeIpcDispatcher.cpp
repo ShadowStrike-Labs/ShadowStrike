@@ -500,6 +500,40 @@ struct HomeIpcDispatcher::Impl {
         return it != activeScans.end() ? it->second : nullptr;
     }
 
+    // Compact active-scan summary for the status poll: whether any scan is still
+    // running, and a representative percent (items / totalFiles). The tray surfaces
+    // this as live progress in its tooltip when Home/UX/ShowScanProgress is on.
+    // Reports the LEAST-complete running scan so the indicator stays up while any
+    // scan is still working. totalFiles can be 0 before the engine has enumerated,
+    // which reads as 0% rather than a fabricated number.
+    struct ActiveScanInfo { bool active = false; int percent = 0; };
+    [[nodiscard]] ActiveScanInfo ActiveScanSnapshot() const {
+        ActiveScanInfo info;
+        std::shared_lock<std::shared_mutex> lk(scanMutex);
+        for (const auto& kv : activeScans) {
+            const auto& rec = kv.second;
+            if (rec->finished.load(std::memory_order_acquire)) continue;
+            bool running;
+            {
+                std::lock_guard<std::mutex> slk(rec->stateMutex);
+                running = (rec->stateStr == "running");
+            }
+            if (!running) continue;
+            const std::uint64_t total = rec->totalFiles.load(std::memory_order_acquire);
+            const std::uint64_t done  = rec->itemsScanned.load(std::memory_order_acquire);
+            int pct = 0;
+            if (total > 0) {
+                pct = static_cast<int>((done * 100) / total);
+                if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
+            }
+            if (!info.active || pct < info.percent) {
+                info.active  = true;
+                info.percent = pct;
+            }
+        }
+        return info;
+    }
+
     // ---- Config key allow-list ----------------------------------------------
     //
     // ConfigManager::SetValue accepts arbitrary string keys. Even with the
@@ -734,6 +768,11 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         // (the tray adds NIIF_NOSOUND when off). Same poll channel; default true.
         const bool notificationSound = ConfigManager::Instance().GetValue<bool>(
             "Home/UX/NotificationSound", true);
+        // Home/UX/ShowScanProgress: the tray shows live scan progress in its tooltip
+        // while a scan runs. Surface the flag plus a compact active-scan summary.
+        const bool showScanProgress = ConfigManager::Instance().GetValue<bool>(
+            "Home/UX/ShowScanProgress", true);
+        const auto scanInfo = impl->ActiveScanSnapshot();
         std::uint64_t lastThreatId = 0;
         std::string   lastThreatTitle;
         {
@@ -761,6 +800,9 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             {"showTrayIcon",      showTrayIcon},
             {"showThreatPopup",   showThreatPopup},
             {"notificationSound", notificationSound},
+            {"showScanProgress",  showScanProgress},
+            {"scanActive",        scanInfo.active},
+            {"scanPercent",       scanInfo.percent},
             {"lastThreatId",      lastThreatId},
             {"lastThreatTitle",   lastThreatTitle}
         };

@@ -258,6 +258,12 @@ struct TrayApp::Impl {
     std::uint64_t lastThreatIdShown{0};
     bool          threatBaselineSet{false};
 
+    // Live scan-progress tooltip (Home/UX/ShowScanProgress). Set from the status poll
+    // and read when the icon tooltip is refreshed - both on the message-window thread.
+    bool          showScanProgress{true};
+    bool          scanActive{false};
+    int           scanPercent{0};
+
     // ---- Construction / destruction -----------------------------------------
 
     Impl()  = default;
@@ -371,7 +377,16 @@ struct TrayApp::Impl {
 
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.hIcon  = IconForState(s);
-        wcscpy_s(nid.szTip, TipForState(s));
+        // While a scan runs and Home/UX/ShowScanProgress is on, the tooltip shows live
+        // progress; otherwise it shows the health label. The icon itself still tracks
+        // health, so protection state is never masked by a scan.
+        if (showScanProgress && scanActive) {
+            int pct = scanPercent;
+            if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
+            swprintf_s(nid.szTip, L"ShadowStrike - Scanning %d%%", pct);
+        } else {
+            wcscpy_s(nid.szTip, TipForState(s));
+        }
 
         if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
             SS_LOG_LAST_ERROR(kLogCategory, L"Shell_NotifyIconW(NIM_MODIFY) failed");
@@ -540,6 +555,11 @@ struct TrayApp::Impl {
                         default:                               newState = TrayState::Unknown;  break;
                         }
                     }
+                    // Live scan progress for the tooltip (consumed in ApplyStateToIcon,
+                    // which SetState triggers). Both run on this message-window thread.
+                    showScanProgress = ipcState.showScanProgress;
+                    scanActive       = ipcState.scanActive;
+                    scanPercent      = static_cast<int>(ipcState.scanPercent);
                     TrayApp::Instance().SetState(newState);
 
                     // Threat popup (Home/UX/ShowThreatPopup). The service reports the

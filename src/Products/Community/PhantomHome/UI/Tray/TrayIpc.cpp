@@ -698,6 +698,9 @@ bool TrayIpc::GetState(TrayState& out) noexcept {
             // no threat (id 0) so nothing fires until a real one is seen.
             m_lastState.showThreatPopup = j.value("showThreatPopup", true);
             m_lastState.notificationSound = j.value("notificationSound", true);
+            m_lastState.showScanProgress = j.value("showScanProgress", true);
+            m_lastState.scanActive      = j.value("scanActive", false);
+            m_lastState.scanPercent     = static_cast<std::uint32_t>(j.value("scanPercent", 0));
             m_lastState.lastThreatId    = j.value("lastThreatId", static_cast<std::uint64_t>(0));
             m_lastState.lastThreatTitle = j.value("lastThreatTitle", std::string());
 
