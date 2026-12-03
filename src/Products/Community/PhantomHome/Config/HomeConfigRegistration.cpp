@@ -698,6 +698,25 @@ void PushAutoUpdateToEngine() {
                         autoUpd ? "enabled (auto-apply)" : "check-only (manual apply)");
 }
 
+// Id of the "Home/Telemetry/CrashReporting" change subscription.
+std::atomic<uint64_t> g_crashReportingCallbackId{0};
+
+// Reads the persisted crash-reporting toggle and applies it to the telemetry
+// collector. OFF makes TelemetryCollector::RecordCrash drop the crash event (checked
+// at the top of RecordCrash) instead of enqueuing it. INDEPENDENT of telemetry
+// consent: a user can keep crash reporting while opting out of general telemetry, or
+// the reverse. Default true (the product's declared default). Order-immune atomic
+// store, so the Foundation phase is fine; the collector is already initialized.
+void PushCrashReportingToEngine() {
+    using TC = ::ShadowStrike::Communication::TelemetryCollector;
+    if (!TC::HasInstance()) return;
+    const bool enabled =
+        CM::Instance().GetValue<bool>(std::string(Keys::CrashReporting), true);
+    TC::Instance().SetCrashReportingEnabled(enabled);
+    Utils::Logger::Info("[Home Config] Crash reporting {}",
+                        enabled ? "enabled" : "disabled");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyProtectionPolicies() {
@@ -791,6 +810,18 @@ void PushAutoUpdateToEngine() {
                 });
             g_autoUpdateCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Crash reporting (Home/Telemetry/CrashReporting). Order-immune atomic on the
+        // telemetry collector; same Foundation-phase bridge as telemetry opt-in.
+        PushCrashReportingToEngine();
+        if (g_crashReportingCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::CrashReporting),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushCrashReportingToEngine();
+                });
+            g_crashReportingCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyProtectionPolicies failed: {}", e.what());
@@ -834,6 +865,11 @@ void ReleaseProtectionPolicySubscriptions() noexcept {
             g_autoUpdateCallbackId.exchange(0, std::memory_order_relaxed);
         if (auid != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(auid);
+        }
+        const uint64_t crid =
+            g_crashReportingCallbackId.exchange(0, std::memory_order_relaxed);
+        if (crid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(crid);
         }
     } catch (...) {
         // Shutdown path: never propagate.

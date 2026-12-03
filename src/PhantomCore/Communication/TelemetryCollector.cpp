@@ -270,6 +270,7 @@ public:
 
     // Consent
     void SetConsentLevel(ConsentLevel level);
+    void SetCrashReportingEnabled(bool enabled) noexcept;
     ConsentLevel GetConsentLevel() const noexcept;
     bool IsConsented() const noexcept;
     bool RequestConsent(ConsentLevel requestedLevel);
@@ -325,6 +326,7 @@ private:
 
     // Consent
     std::atomic<ConsentLevel> m_consentLevel{ConsentLevel::None};
+    std::atomic<bool> m_crashReportingEnabled{true};
 
     // Event queue
     std::deque<TelemetryEvent> m_eventQueue;
@@ -731,6 +733,9 @@ void TelemetryCollectorImpl::RecordPerformance(const PerformanceEventData& perf)
 }
 
 void TelemetryCollectorImpl::RecordCrash(const CrashEventData& crash) {
+    if (!m_crashReportingEnabled.load(std::memory_order_acquire)) {
+        return;  // Home/Telemetry/CrashReporting off: do not record or submit crashes.
+    }
     TelemetryEvent event;
     event.eventType = TelemetryEventType::Crash;
     event.subtype = "crash";
@@ -887,6 +892,13 @@ void TelemetryCollectorImpl::SetConsentLevel(ConsentLevel level) {
 
 ConsentLevel TelemetryCollectorImpl::GetConsentLevel() const noexcept {
     return m_consentLevel.load(std::memory_order_acquire);
+}
+
+void TelemetryCollectorImpl::SetCrashReportingEnabled(bool enabled) noexcept {
+    const bool old = m_crashReportingEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (old != enabled) {
+        Utils::Logger::Info("Crash reporting {}", enabled ? "enabled" : "disabled");
+    }
 }
 
 bool TelemetryCollectorImpl::IsConsented() const noexcept {
@@ -1544,6 +1556,10 @@ bool TelemetryCollector::IsSubmitting() const noexcept {
 
 void TelemetryCollector::SetConsentLevel(ConsentLevel level) {
     m_impl->SetConsentLevel(level);
+}
+
+void TelemetryCollector::SetCrashReportingEnabled(bool enabled) noexcept {
+    m_impl->SetCrashReportingEnabled(enabled);
 }
 
 ConsentLevel TelemetryCollector::GetConsentLevel() const noexcept {

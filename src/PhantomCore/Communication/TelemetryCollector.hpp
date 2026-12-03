@@ -642,6 +642,11 @@ public:
     
     /// @brief Set consent level
     void SetConsentLevel(ConsentLevel level);
+
+    /// @brief Enable or disable crash reporting (Home/Telemetry/CrashReporting).
+    /// When disabled, RecordCrash drops the crash event instead of enqueuing it.
+    /// Independent of the consent level - a separate, user-facing control.
+    void SetCrashReportingEnabled(bool enabled) noexcept;
     
     /// @brief Get consent level
     [[nodiscard]] ConsentLevel GetConsentLevel() const noexcept;
