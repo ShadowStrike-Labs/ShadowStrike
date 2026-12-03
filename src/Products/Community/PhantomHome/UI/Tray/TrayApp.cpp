@@ -264,6 +264,10 @@ struct TrayApp::Impl {
     bool          scanActive{false};
     int           scanPercent{0};
 
+    // Restart-notification edge tracking (Home/Update/NotifyBeforeRestart). Balloons
+    // once when a restart newly becomes pending. Touched only on the poll thread.
+    bool          lastRebootPending{false};
+
     // ---- Construction / destruction -----------------------------------------
 
     Impl()  = default;
@@ -584,6 +588,20 @@ struct TrayApp::Impl {
                         }
                         lastThreatIdShown = ipcState.lastThreatId;
                     }
+
+                    // Restart notification (Home/Update/NotifyBeforeRestart). When an
+                    // applied update newly needs a restart, balloon once on the rising
+                    // edge if the flag is on - the product never force-reboots, this only
+                    // tells the user. Edge-detected so it does not repeat every poll; the
+                    // notification-sound flag still governs the sound.
+                    if (ipcState.rebootPending && !lastRebootPending) {
+                        if (ipcState.notifyBeforeRestart && iconAdded) {
+                            ShowBalloon(L"Restart needed",
+                                        L"Restart to finish updating ShadowStrike.",
+                                        !ipcState.notificationSound);
+                        }
+                    }
+                    lastRebootPending = ipcState.rebootPending;
                 }
                 // On failure, cached last-known state is retained by TrayIpc; no icon update.
             }

@@ -54,6 +54,7 @@
 // For InvalidateCacheEntry on a quarantine restore - see the restore
 // branch of QuarantineAction below.
 #include "../RealTime/RealTimeProtection.hpp"
+#include "../Update/ProgramUpdater.hpp"
 #include "../Diagnostics/DiagTrace.hpp"
 #include "ServiceCommunicator.hpp"
 #include "IpcAuthToken.hpp"
@@ -773,6 +774,14 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         const bool showScanProgress = ConfigManager::Instance().GetValue<bool>(
             "Home/UX/ShowScanProgress", true);
         const auto scanInfo = impl->ActiveScanSnapshot();
+        // Home/Update/NotifyBeforeRestart: when an applied update needs a reboot, the
+        // tray notifies the user (the product never force-reboots). ProgramUpdater owns
+        // the reboot-required state; read it guarded by HasInstance.
+        const bool notifyBeforeRestart = ConfigManager::Instance().GetValue<bool>(
+            "Home/Update/NotifyBeforeRestart", true);
+        const bool rebootPending =
+            ::ShadowStrike::Update::ProgramUpdater::HasInstance() &&
+            ::ShadowStrike::Update::ProgramUpdater::Instance().IsRebootRequired();
         std::uint64_t lastThreatId = 0;
         std::string   lastThreatTitle;
         {
@@ -803,6 +812,8 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             {"showScanProgress",  showScanProgress},
             {"scanActive",        scanInfo.active},
             {"scanPercent",       scanInfo.percent},
+            {"notifyBeforeRestart", notifyBeforeRestart},
+            {"rebootPending",     rebootPending},
             {"lastThreatId",      lastThreatId},
             {"lastThreatTitle",   lastThreatTitle}
         };

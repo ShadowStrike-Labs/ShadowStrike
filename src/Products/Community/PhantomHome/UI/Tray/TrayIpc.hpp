@@ -88,6 +88,8 @@ struct TrayState {
     bool          showScanProgress     = true;  ///< Home/UX/ShowScanProgress; default on
     bool          scanActive           = false; ///< a scan is currently running
     std::uint32_t scanPercent          = 0;     ///< representative scan progress 0-100
+    bool          notifyBeforeRestart  = true;  ///< Home/Update/NotifyBeforeRestart; default on
+    bool          rebootPending        = false; ///< an applied update needs a restart
     std::uint64_t lastThreatId         = 0;     ///< newest ThreatDetected report id (0 = none)
     std::string   lastThreatTitle;              ///< short title for the balloon (bounded by service)
 };

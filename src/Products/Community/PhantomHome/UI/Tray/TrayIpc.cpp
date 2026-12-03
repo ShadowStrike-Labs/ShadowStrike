@@ -701,6 +701,8 @@ bool TrayIpc::GetState(TrayState& out) noexcept {
             m_lastState.showScanProgress = j.value("showScanProgress", true);
             m_lastState.scanActive      = j.value("scanActive", false);
             m_lastState.scanPercent     = static_cast<std::uint32_t>(j.value("scanPercent", 0));
+            m_lastState.notifyBeforeRestart = j.value("notifyBeforeRestart", true);
+            m_lastState.rebootPending   = j.value("rebootPending", false);
             m_lastState.lastThreatId    = j.value("lastThreatId", static_cast<std::uint64_t>(0));
             m_lastState.lastThreatTitle = j.value("lastThreatTitle", std::string());
 
