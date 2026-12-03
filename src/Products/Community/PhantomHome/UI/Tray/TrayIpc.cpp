@@ -688,6 +688,10 @@ bool TrayIpc::GetState(TrayState& out) noexcept {
                 j.value("pausedSecondsRemaining", j.value("pausedRemainingSec", 0)));
             m_lastState.pausedMinutesRemaining = static_cast<std::uint32_t>(
                 (pausedSeconds + 59u) / 60u);
+            // Home/UX/ShowTrayIcon, surfaced by the service in the GetStatus
+            // response. Default true so an older service that omits the field
+            // keeps the icon visible.
+            m_lastState.showTrayIcon = j.value("showTrayIcon", true);
 
             out = m_lastState;
             return true;

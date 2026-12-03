@@ -713,6 +713,13 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
                        ? std::numeric_limits<std::uint32_t>::max()
                        : static_cast<std::uint32_t>(rawPausedRemainingSec));
 
+        // UX preference consumed by the tray process (Home/UX/ShowTrayIcon). The
+        // tray polls GetStatus every few seconds and has no other channel to read
+        // config, so it is surfaced here. Default true; purely cosmetic - hiding
+        // the icon never affects protection.
+        const bool showTrayIcon = ConfigManager::Instance().GetValue<bool>(
+            "Home/UX/ShowTrayIcon", true);
+
         nlohmann::json resp{
             {"ok",                true},
             {"health",            health},
@@ -722,7 +729,8 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             {"pausedSecondsRemaining", pausedRemainingSec},
             {"pausedMinutesRemaining", static_cast<std::uint32_t>((pausedRemainingSec + 59u) / 60u)},
             {"failedModulesCount", static_cast<std::uint32_t>(failedCount)},
-            {"modulesCount",      static_cast<std::uint32_t>(modules.size())}
+            {"modulesCount",      static_cast<std::uint32_t>(modules.size())},
+            {"showTrayIcon",      showTrayIcon}
         };
         svc.SendResponseEnvelope(clientId, CommandType::GetStatus, requestId, resp.dump());
     });

@@ -472,6 +472,19 @@ struct TrayApp::Impl {
                 // Poll service state every 5 s; update tray icon/tooltip accordingly.
                 IPC::TrayState ipcState{};
                 if (IPC::TrayIpc::Instance().GetState(ipcState)) {
+                    // "Show system tray icon" (Home/UX/ShowTrayIcon). When the user
+                    // turns it off, remove the icon and stop here; when it is back
+                    // on, re-add it before refreshing. This handler runs on the
+                    // message-window thread, so Shell_NotifyIcon is safe to call
+                    // directly. Purely the presence indicator - protection is
+                    // unaffected either way.
+                    if (!ipcState.showTrayIcon) {
+                        RemoveTrayIcon();
+                        return 0;
+                    }
+                    if (!iconAdded) {
+                        (void)TryAddTrayIcon();
+                    }
                     TrayState newState = TrayState::Unknown;
                     if (ipcState.paused) {
                         newState = TrayState::Paused;

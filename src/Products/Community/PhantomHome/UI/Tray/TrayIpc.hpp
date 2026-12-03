@@ -82,6 +82,7 @@ struct TrayState {
     std::uint8_t  globalMode           = 0;  ///< ProtectionMode numeric value
     bool          paused               = false;
     std::uint32_t pausedMinutesRemaining = 0;
+    bool          showTrayIcon         = true;  ///< Home/UX/ShowTrayIcon; default on
 };
 
 // ============================================================================
