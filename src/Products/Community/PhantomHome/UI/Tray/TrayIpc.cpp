@@ -693,6 +693,13 @@ bool TrayIpc::GetState(TrayState& out) noexcept {
             // keeps the icon visible.
             m_lastState.showTrayIcon = j.value("showTrayIcon", true);
 
+            // Home/UX/ShowThreatPopup plus the newest ThreatDetected report, from
+            // the same response. Defaults keep an older service safe: popups on,
+            // no threat (id 0) so nothing fires until a real one is seen.
+            m_lastState.showThreatPopup = j.value("showThreatPopup", true);
+            m_lastState.lastThreatId    = j.value("lastThreatId", static_cast<std::uint64_t>(0));
+            m_lastState.lastThreatTitle = j.value("lastThreatTitle", std::string());
+
             out = m_lastState;
             return true;
 

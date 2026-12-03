@@ -250,6 +250,14 @@ struct TrayApp::Impl {
     bool iconAdded{false};
     int  retryCount{0};
 
+    // Threat-popup tracking (Home/UX/ShowThreatPopup). lastThreatIdShown is the
+    // id of the newest ThreatDetected report the tray has already acted on;
+    // threatBaselineSet guards the first poll so threats that predate tray
+    // startup do not all balloon at once. Touched only on the message-window
+    // thread (the poll handler), so no synchronisation is needed.
+    std::uint64_t lastThreatIdShown{0};
+    bool          threatBaselineSet{false};
+
     // ---- Construction / destruction -----------------------------------------
 
     Impl()  = default;
@@ -367,6 +375,39 @@ struct TrayApp::Impl {
 
         if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
             SS_LOG_LAST_ERROR(kLogCategory, L"Shell_NotifyIconW(NIM_MODIFY) failed");
+        }
+    }
+
+    // ---- Threat balloon (Home/UX/ShowThreatPopup) ---------------------------
+
+    // Converts UTF-8 (the IPC wire encoding) to UTF-16 for the Win32 balloon.
+    [[nodiscard]] static std::wstring Utf8ToWide(const std::string& s) noexcept {
+        if (s.empty()) return std::wstring();
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                                          static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return std::wstring();
+        std::wstring w(static_cast<std::size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
+                            w.data(), n);
+        return w;
+    }
+
+    // Shows a notification balloon on the existing tray icon. Uses a minimal
+    // NOTIFYICONDATAW carrying only NIF_INFO, so the icon and tooltip set by
+    // ApplyStateToIcon are left untouched. No-op if the icon is not present -
+    // a balloon has no anchor without it.
+    void ShowBalloon(const std::wstring& title, const std::wstring& text) noexcept {
+        if (!iconAdded) return;
+        NOTIFYICONDATAW b{};
+        b.cbSize      = sizeof(NOTIFYICONDATAW);
+        b.hWnd        = nid.hWnd;
+        b.uID         = kIconId;
+        b.uFlags      = NIF_INFO;
+        b.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+        wcsncpy_s(b.szInfoTitle, title.c_str(), _TRUNCATE);
+        wcsncpy_s(b.szInfo,      text.c_str(),  _TRUNCATE);
+        if (!Shell_NotifyIconW(NIM_MODIFY, &b)) {
+            SS_LOG_LAST_ERROR(kLogCategory, L"Shell_NotifyIconW(NIF_INFO balloon) failed");
         }
     }
 
@@ -497,6 +538,28 @@ struct TrayApp::Impl {
                         }
                     }
                     TrayApp::Instance().SetState(newState);
+
+                    // Threat popup (Home/UX/ShowThreatPopup). The service reports the
+                    // newest ThreatDetected id; a balloon fires once per genuinely new
+                    // threat (id strictly greater than the last one acted on) when the
+                    // setting is on. The first poll only sets the baseline, so threats
+                    // that predate tray startup never balloon in a burst. The id is
+                    // advanced whether or not the popup is shown, so turning the setting
+                    // on later never replays an old threat. The balloon needs the icon,
+                    // so this sits after the show-tray-icon gate above.
+                    if (!threatBaselineSet) {
+                        lastThreatIdShown = ipcState.lastThreatId;
+                        threatBaselineSet = true;
+                    } else if (ipcState.lastThreatId > lastThreatIdShown) {
+                        if (ipcState.showThreatPopup && iconAdded) {
+                            const std::wstring title = ipcState.lastThreatTitle.empty()
+                                ? std::wstring(L"Threat detected")
+                                : Utf8ToWide(ipcState.lastThreatTitle);
+                            ShowBalloon(title,
+                                L"A threat was detected. Click to review in ShadowStrike.");
+                        }
+                        lastThreatIdShown = ipcState.lastThreatId;
+                    }
                 }
                 // On failure, cached last-known state is retained by TrayIpc; no icon update.
             }

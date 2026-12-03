@@ -38,7 +38,8 @@ class ShowTrayIconServiceContract(unittest.TestCase):
     def test_getstatus_exposes_flag_default_true(self) -> None:
         src = _strip_c_comments(DISPATCH_CPP.read_text(encoding="utf-8"))
         start = src.index("CommandType::GetStatus")
-        window = src[start: start + 3000]
+        send = src.index("SendResponseEnvelope(clientId, CommandType::GetStatus", start)
+        window = src[start: send + 300]
         self.assertRegex(
             window,
             r'GetValue<bool>\(\s*"Home/UX/ShowTrayIcon",\s*true\s*\)',

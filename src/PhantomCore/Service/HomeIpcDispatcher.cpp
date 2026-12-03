@@ -720,6 +720,30 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         const bool showTrayIcon = ConfigManager::Instance().GetValue<bool>(
             "Home/UX/ShowTrayIcon", true);
 
+        // Threat popup (Home/UX/ShowThreatPopup), also consumed by the tray over this
+        // same poll - the tray has no other channel. Surface the flag plus the newest
+        // ThreatDetected report: its monotonic id lets the tray tell a genuinely new
+        // threat from a repeat across polls, and a short title gives the balloon its
+        // text. HomeReportsStore is the same source GetDashboard reads, fed live by the
+        // AlertSystem->reports bridge. Only the id and a bounded title cross the wire;
+        // the file path / details stay OUT of the tray balloon (the user clicks through
+        // to the UI, which already shows them), so no untrusted path reaches the popup.
+        const bool showThreatPopup = ConfigManager::Instance().GetValue<bool>(
+            "Home/UX/ShowThreatPopup", true);
+        std::uint64_t lastThreatId = 0;
+        std::string   lastThreatTitle;
+        {
+            ReportQuery tq;
+            tq.kind        = ReportKind::ThreatDetected;
+            tq.max_entries = 1;  // newest only; Query walks newest -> oldest
+            const auto latest = HomeReportsStore::Instance().Query(tq);
+            if (!latest.empty()) {
+                lastThreatId    = latest.front().id;
+                lastThreatTitle = latest.front().title;
+                if (lastThreatTitle.size() > 160) lastThreatTitle.resize(160);
+            }
+        }
+
         nlohmann::json resp{
             {"ok",                true},
             {"health",            health},
@@ -730,9 +754,16 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             {"pausedMinutesRemaining", static_cast<std::uint32_t>((pausedRemainingSec + 59u) / 60u)},
             {"failedModulesCount", static_cast<std::uint32_t>(failedCount)},
             {"modulesCount",      static_cast<std::uint32_t>(modules.size())},
-            {"showTrayIcon",      showTrayIcon}
+            {"showTrayIcon",      showTrayIcon},
+            {"showThreatPopup",   showThreatPopup},
+            {"lastThreatId",      lastThreatId},
+            {"lastThreatTitle",   lastThreatTitle}
         };
-        svc.SendResponseEnvelope(clientId, CommandType::GetStatus, requestId, resp.dump());
+        // Dump with the replace handler: lastThreatTitle is stored content bounded here
+        // by byte length, which can clip a multi-byte UTF-8 sequence; replace keeps the
+        // poll response always serialisable instead of throwing on a crafted title.
+        svc.SendResponseEnvelope(clientId, CommandType::GetStatus, requestId,
+            resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     });
 
     // ==========================================================================
