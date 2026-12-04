@@ -11,6 +11,7 @@
 #include "PhantomCore/RansomwareProtection/RansomwareWiring.hpp"
 #include "PhantomCore/Communication/TelemetryCollector.hpp"
 #include "PhantomCore/Update/UpdateManager.hpp"
+#include "Products/Community/PhantomHome/USB_Protection/USBDeviceMonitor.hpp"
 
 #include <atomic>
 #include <type_traits>
@@ -950,6 +951,33 @@ void PushScanArchivesToEngine() {
                         scanArchives ? "enabled (extract)" : "disabled (skip)");
 }
 
+// Id of the "Home/Scan/RemovableMedia" change subscription.
+std::atomic<uint64_t> g_removableMediaCallbackId{0};
+
+// Reads the persisted removable-media toggle and pushes it into USBDeviceMonitor.
+// The monitor already scans a freshly mounted removable volume through USBScanner when
+// policy.autoScanOnMount is set (its mount path); this toggle GATES that existing path
+// rather than adding a second scan trigger, which would double-scan an insert.
+// Read-modify-write of GetConfiguration; guarded by HasInstance+IsInitialized - USBWiring
+// starts the monitor during Home product start, before this post-core-start phase.
+// Default true.
+void PushRemovableMediaScanToEngine() {
+    using Mon = ::ShadowStrike::USB::USBDeviceMonitor;
+    if (!Mon::HasInstance()) return;
+    auto& mon = Mon::Instance();
+    if (!mon.IsInitialized()) return;
+    const bool enabled =
+        CM::Instance().GetValue<bool>(std::string(Keys::ScanRemovableMedia), true);
+    auto cfg = mon.GetConfiguration();
+    if (cfg.policy.autoScanOnMount == enabled) {
+        return;  // already in the desired state; avoid a redundant config swap.
+    }
+    cfg.policy.autoScanOnMount = enabled;
+    (void)mon.UpdateConfiguration(cfg);
+    Utils::Logger::Info("[Home Config] Removable-media scan-on-insert {}",
+                        enabled ? "enabled" : "disabled");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyEngineConfigPolicies() {
@@ -980,6 +1008,18 @@ void PushScanArchivesToEngine() {
                 });
             g_scanArchivesCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Removable-media scan-on-insert (Home/Scan/RemovableMedia) -> USBDeviceMonitor
+        // autoScanOnMount. Same engine-config phase; the monitor is up by now.
+        PushRemovableMediaScanToEngine();
+        if (g_removableMediaCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::ScanRemovableMedia),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushRemovableMediaScanToEngine();
+                });
+            g_removableMediaCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyEngineConfigPolicies failed: {}", e.what());
@@ -998,6 +1038,11 @@ void ReleaseEngineConfigSubscriptions() noexcept {
             g_scanArchivesCallbackId.exchange(0, std::memory_order_relaxed);
         if (said != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(said);
+        }
+        const uint64_t rmid =
+            g_removableMediaCallbackId.exchange(0, std::memory_order_relaxed);
+        if (rmid != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(rmid);
         }
     } catch (...) {
         // Shutdown path: never propagate.
