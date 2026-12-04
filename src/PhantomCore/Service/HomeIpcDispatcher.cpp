@@ -57,6 +57,7 @@
 #include "../Update/ProgramUpdater.hpp"
 #include "../Diagnostics/DiagTrace.hpp"
 #include "ServiceCommunicator.hpp"
+#include "ScanScheduleDecision.hpp"
 #include "IpcAuthToken.hpp"
 #include "EventPush.hpp"
 
@@ -85,6 +86,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <filesystem>
 #include <future>
@@ -307,15 +309,29 @@ struct HomeIpcDispatcher::Impl {
     std::atomic<bool>                                       pauseTimerActive{false};
     std::jthread                                            pauseTimerThread;
 
+    // ---- Scan scheduler -----------------------------------------------------
+    // A single background thread (same jthread + stop_token discipline as the
+    // pause timer) that fires the startup quick scan once and the weekly full
+    // scan at the configured day/hour. Started from Install() after ScanEngine
+    // is up; joined by this destructor. Launches go through LaunchScan with
+    // onlyIfIdle=true, so a scheduled scan never stacks on a running one.
+    mutable std::mutex                                      scanSchedMutex;
+    std::condition_variable                                 scanSchedCv;
+    std::optional<int>                                      lastScheduledScanYday;
+    std::jthread                                            scanSchedulerThread;
+
     ~Impl() {
-        // Request stop then notify so the timer wakes and observes the token
+        // Request stop then notify so each timer wakes and observes the token
         // before std::jthread's own destructor joins. Without the notify, the
-        // wait_until predicate is never re-evaluated and the join blocks
-        // indefinitely.
+        // wait predicate is never re-evaluated and the join blocks indefinitely.
         if (pauseTimerThread.joinable()) {
             pauseTimerThread.request_stop();
         }
         pauseCv.notify_all();
+        if (scanSchedulerThread.joinable()) {
+            scanSchedulerThread.request_stop();
+        }
+        scanSchedCv.notify_all();
     }
 
     void ScheduleResume(std::chrono::seconds delay) {
@@ -546,6 +562,72 @@ struct HomeIpcDispatcher::Impl {
     // "" if not launched. Defined out-of-line below, after the helpers it uses.
     std::string LaunchScan(ServiceCommunicator& svc, const std::string& scope,
                            std::vector<std::wstring> paths, bool onlyIfIdle);
+
+    // Starts the scan-scheduler thread (idempotent). Called from Install() once
+    // ScanEngine is up. The thread settles past boot, fires the startup quick scan
+    // if enabled, then wakes once a minute to fire the weekly scheduled scan.
+    void StartScanScheduler() {
+        if (scanSchedulerThread.joinable()) return;  // already running
+        scanSchedulerThread = std::jthread([this](std::stop_token stoken) {
+            // Boot settle so a startup scan does not pile onto a busy boot; wakes
+            // early on shutdown via scanSchedCv.
+            {
+                std::unique_lock<std::mutex> lk(scanSchedMutex);
+                scanSchedCv.wait_for(lk, std::chrono::seconds(90),
+                                     [&] { return stoken.stop_requested(); });
+            }
+            if (stoken.stop_requested()) return;
+
+            if (ConfigManager::Instance().GetValue<bool>(
+                    "Home/Scan/QuickScanOnStartup", false)) {
+                (void)LaunchScan(ServiceCommunicator::Instance(), "fast", {}, true);
+            }
+
+            while (!stoken.stop_requested()) {
+                {
+                    std::unique_lock<std::mutex> lk(scanSchedMutex);
+                    scanSchedCv.wait_for(lk, std::chrono::minutes(1),
+                                         [&] { return stoken.stop_requested(); });
+                }
+                if (stoken.stop_requested()) return;
+                MaybeRunScheduledScan();
+            }
+        });
+    }
+
+    // Fires the weekly full scan when the configured day/hour is reached, at most
+    // once per day. FULL per the owner's scheduled-scan choice; onlyIfIdle so it
+    // never stacks on a running scan. The day/hour/slot decision is the pure,
+    // unit-tested IsScheduledScanDue; the yday guard is advanced only on a launch
+    // that actually started, so a scan busy at the slot minute is retried next tick.
+    void MaybeRunScheduledScan() {
+        const bool enabled =
+            ConfigManager::Instance().GetValue<bool>("Home/Scan/ScheduledScan", true);
+        const auto day =
+            ConfigManager::Instance().GetValue<std::uint32_t>("Home/Scan/ScheduledDay", 7u);
+        const auto hour =
+            ConfigManager::Instance().GetValue<std::uint32_t>("Home/Scan/ScheduledHour", 2u);
+
+        const std::time_t now = std::time(nullptr);
+        std::tm lt{};
+        if (localtime_s(&lt, &now) != 0) return;
+
+        std::optional<int> lastYday;
+        {
+            std::lock_guard<std::mutex> lk(scanSchedMutex);
+            lastYday = lastScheduledScanYday;
+        }
+        if (!IsScheduledScanDue(enabled, day, hour,
+                                lt.tm_wday, lt.tm_hour, lt.tm_yday, lastYday)) {
+            return;
+        }
+        const std::string id =
+            LaunchScan(ServiceCommunicator::Instance(), "full", {}, true);
+        if (!id.empty()) {
+            std::lock_guard<std::mutex> lk(scanSchedMutex);
+            lastScheduledScanYday = lt.tm_yday;
+        }
+    }
 
     // ---- Config key allow-list ----------------------------------------------
     //
@@ -2353,6 +2435,11 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         }
         svc.SendResponseEnvelope(clientId, CommandType::RevokeZeroTrustDecision, requestId, resp.dump());
     });
+
+    // Start the background scan scheduler now that ScanEngine is up (Install runs
+    // after ServiceCommunicator::Start, which is after RTP/ScanEngine init). It owns
+    // the startup quick scan and the weekly scheduled full scan.
+    impl->StartScanScheduler();
 
     SS_LOG_INFO(kLogCat, L"HomeIpcDispatcher: all handlers installed");
 }
