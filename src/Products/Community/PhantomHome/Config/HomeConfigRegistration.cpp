@@ -919,6 +919,37 @@ void PushCloudLookupToEngine() {
                         enabled ? "enabled" : "disabled");
 }
 
+// Id of the "Home/Scan/Archives" change subscription.
+std::atomic<uint64_t> g_scanArchivesCallbackId{0};
+
+// Reads the persisted archive-scanning toggle and pushes it into the live ScanEngine.
+// Archive scanning is gated by (context.scanArchives && archiveOptions.action != Skip);
+// user-initiated directory scans set context.scanArchives=true, so the engine policy
+// archiveOptions.action is the lever. ON maps to Extract (the engine's own thorough
+// default from CreateDefault), OFF to Skip - so a disabled toggle never extracts
+// archives, and an enabled one is never weaker than the default. On-access never
+// extracts archives by design, so this only affects on-demand / scheduled scans.
+// Read-modify-write of the single field; no competing writer (ScanEngine::UpdateConfig).
+void PushScanArchivesToEngine() {
+    using EngineT = ::ShadowStrike::Core::Engine::ScanEngine;
+    if (!EngineT::HasInstance()) return;
+    auto& engine = EngineT::Instance();
+    if (!engine.IsInitialized()) return;
+    const bool scanArchives =
+        CM::Instance().GetValue<bool>(std::string(Keys::ScanArchives), true);
+    const auto desired = scanArchives
+        ? ::ShadowStrike::Core::Engine::ArchiveAction::Extract
+        : ::ShadowStrike::Core::Engine::ArchiveAction::Skip;
+    auto cfg = engine.GetConfig();
+    if (cfg.archiveOptions.action == desired) {
+        return;  // Already in the desired state; avoid a redundant config swap.
+    }
+    cfg.archiveOptions.action = desired;
+    engine.UpdateConfig(cfg);
+    Utils::Logger::Info("[Home Config] Archive scanning {} (ScanEngine)",
+                        scanArchives ? "enabled (extract)" : "disabled (skip)");
+}
+
 } // anonymous namespace
 
 [[nodiscard]] bool ApplyEngineConfigPolicies() {
@@ -937,6 +968,18 @@ void PushCloudLookupToEngine() {
                 });
             g_cloudLookupCallbackId.store(id, std::memory_order_relaxed);
         }
+
+        // Archive scanning (Home/Scan/Archives) -> EngineConfig.archiveOptions.action.
+        // Same engine-config phase; applies to on-demand and scheduled scans.
+        PushScanArchivesToEngine();
+        if (g_scanArchivesCallbackId.load(std::memory_order_relaxed) == 0) {
+            const uint64_t id = CM::Instance().RegisterKeyChangeCallback(
+                std::string(Keys::ScanArchives),
+                [](const ShadowStrike::Config::ConfigChangeEvent&) {
+                    PushScanArchivesToEngine();
+                });
+            g_scanArchivesCallbackId.store(id, std::memory_order_relaxed);
+        }
         return true;
     } catch (const std::exception& e) {
         Utils::Logger::Error("[Home Config] ApplyEngineConfigPolicies failed: {}", e.what());
@@ -950,6 +993,11 @@ void ReleaseEngineConfigSubscriptions() noexcept {
             g_cloudLookupCallbackId.exchange(0, std::memory_order_relaxed);
         if (id != 0 && CM::HasInstance()) {
             CM::Instance().UnregisterCallback(id);
+        }
+        const uint64_t said =
+            g_scanArchivesCallbackId.exchange(0, std::memory_order_relaxed);
+        if (said != 0 && CM::HasInstance()) {
+            CM::Instance().UnregisterCallback(said);
         }
     } catch (...) {
         // Shutdown path: never propagate.
