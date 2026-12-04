@@ -535,6 +535,18 @@ struct HomeIpcDispatcher::Impl {
         return info;
     }
 
+    // Launches a scan through the SAME tracked path the IPC StartScan uses: a
+    // ScanRecord published in activeScans, progress broadcast over ServiceCommunicator,
+    // and a detached watcher that collects the outcome and records it to
+    // HomeReportsStore. Shared by the IPC handler and the scan scheduler / removable-
+    // media hook, so a scheduled or on-insert scan is tracked and visible exactly like
+    // a manual one. scope is "fast" | "full" | "custom" (custom uses paths). When
+    // onlyIfIdle is true (the automatic callers), it returns "" without launching if a
+    // scan is already running, so background scans never stack. Returns the scanId, or
+    // "" if not launched. Defined out-of-line below, after the helpers it uses.
+    std::string LaunchScan(ServiceCommunicator& svc, const std::string& scope,
+                           std::vector<std::wstring> paths, bool onlyIfIdle);
+
     // ---- Config key allow-list ----------------------------------------------
     //
     // ConfigManager::SetValue accepts arbitrary string keys. Even with the
@@ -579,6 +591,151 @@ HomeIpcDispatcher::HomeIpcDispatcher()
     : m_impl(std::make_unique<Impl>()) {}
 
 HomeIpcDispatcher::~HomeIpcDispatcher() = default;
+
+// ============================================================================
+// LaunchScan - the single tracked scan-launch path
+// ============================================================================
+
+std::string HomeIpcDispatcher::Impl::LaunchScan(
+    ServiceCommunicator& svc, const std::string& scope,
+    std::vector<std::wstring> paths, bool onlyIfIdle) {
+
+    Impl* impl = this;
+
+    // Background callers (the scheduler, the removable-media hook) pass
+    // onlyIfIdle=true so they never stack a scan on top of a running one. The IPC
+    // handler passes false to preserve its behaviour (a user may scan whenever).
+    if (onlyIfIdle && impl->ActiveScanSnapshot().active) {
+        return std::string();
+    }
+
+    auto rec = std::make_shared<ScanRecord>();
+    rec->scanId = impl->NewScanId();
+    const std::string scanId = rec->scanId;
+    rec->scope = scope;
+
+    // Custom targets recorded before the work starts (capped for the poll wire).
+    if (scope == "custom" && !paths.empty()) {
+        std::lock_guard<std::mutex> lk(rec->stateMutex);
+        rec->targetCount = paths.size();
+        rec->targets.clear();
+        for (const auto& w : paths) {
+            if (rec->targets.size() >= kMaxReportedScanTargets) break;
+            rec->targets.push_back(WideToNarrow(w));
+        }
+    }
+
+    // Publish the record before spawning work, so an early progress event or a
+    // fast-completing scan cannot observe an empty map and drop completion.
+    impl->AddScan(rec);
+
+    ScanProgressCallback progressCb =
+        [impl, scanId, &svc](const ScanProgress& p) mutable {
+            auto r = impl->FindScan(scanId);
+            if (!r) return;
+            r->percent.store(p.percentComplete, std::memory_order_relaxed);
+            r->itemsScanned.store(p.filesScanned, std::memory_order_relaxed);
+            r->totalFiles.store(p.totalFiles, std::memory_order_relaxed);
+            r->bytesScanned.store(p.bytesScanned, std::memory_order_relaxed);
+            r->filesPerSecond.store(p.filesPerSecond, std::memory_order_relaxed);
+            r->bytesPerSecond.store(p.bytesPerSecond, std::memory_order_relaxed);
+            r->elapsedMs.store(
+                static_cast<uint64_t>(p.elapsed.count() > 0 ? p.elapsed.count() : 0),
+                std::memory_order_relaxed);
+            r->estimatedRemainingMs.store(
+                static_cast<uint64_t>(p.estimatedRemaining.count() > 0
+                                      ? p.estimatedRemaining.count() : 0),
+                std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(r->stateMutex);
+                r->currentPath = p.currentFile;
+            }
+            const auto ev = Events::BuildScanProgressEvent(
+                scanId,
+                static_cast<int>(p.percentComplete),
+                p.filesScanned,
+                r->threatsFound.load(std::memory_order_relaxed));
+            if (!ev.empty()) {
+                const auto delivered = svc.BroadcastEvent(CommandType::ScanProgressEvent, ev);
+                LogBroadcastResult(L"scan progress", delivered);
+            }
+        };
+
+    if (scope == "full") {
+        rec->future = std::async(std::launch::async,
+            [progressCb = std::move(progressCb)]() mutable {
+                return ScanEngine::Instance().FullScan(std::move(progressCb));
+            });
+    } else if (scope == "custom") {
+        rec->future = std::async(std::launch::async,
+            [p2 = std::move(paths), progressCb = std::move(progressCb)]() mutable {
+                return ScanEngine::Instance().CustomScan(p2, std::move(progressCb));
+            });
+    } else {
+        rec->future = std::async(std::launch::async,
+            [progressCb = std::move(progressCb)]() mutable {
+                return ScanEngine::Instance().QuickScan(std::move(progressCb));
+            });
+    }
+
+    // Detached watcher: collect the outcome once the scan finishes and record it.
+    // Captures the Impl (process-singleton), so it is safe to outlive this call.
+    std::thread([impl, localId = scanId]() mutable {
+        auto r = impl->FindScan(localId);
+        if (!r) return;
+        if (!r->future.valid()) {
+            r->finished.store(true, std::memory_order_release);
+            return;
+        }
+        std::uint64_t infected = 0;
+        bool failed = false;
+        ScanDetections::Collected collected;
+        try {
+            const DirectoryScanResult out = r->future.get();
+            infected = out.statistics.filesInfected;
+            collected = ScanDetections::Collect(out.results);
+        } catch (const std::exception& ex) {
+            failed = true;
+            SS_LOG_ERROR(kLogCat, L"Scan [%hs] failed: %hs", localId.c_str(), ex.what());
+        } catch (...) {
+            failed = true;
+            SS_LOG_ERROR(kLogCat, L"Scan [%hs] failed with a non-standard exception",
+                         localId.c_str());
+        }
+        r->threatsFound.store(infected, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(r->stateMutex);
+            r->detections        = std::move(collected.items);
+            r->detectionsOmitted = collected.omitted;
+            r->stateStr = failed ? "failed" : "completed";
+        }
+        r->percent.store(100.0f, std::memory_order_relaxed);
+        const auto scanned = r->itemsScanned.load(std::memory_order_relaxed);
+        const auto elapsed =
+            static_cast<std::int64_t>(r->elapsedMs.load(std::memory_order_relaxed));
+        if (!failed) {
+            HomeReportsStore::Instance().RecordScanCompleted(localId, scanned, infected, elapsed);
+        } else {
+            ReportEntry entry{};
+            entry.kind          = ReportKind::ScanCompleted;
+            entry.severity      = ReportSeverity::Medium;
+            entry.module        = "ScanEngine";
+            entry.title         = "Scan did not finish";
+            entry.description   =
+                "The scan stopped before completing, so its results cover "
+                "only the files reached up to that point.";
+            entry.action        = "None";
+            entry.scan_id       = localId;
+            entry.files_scanned = scanned;
+            entry.threats_found = infected;
+            entry.duration_ms   = elapsed;
+            HomeReportsStore::Instance().Record(std::move(entry));
+        }
+        r->finished.store(true, std::memory_order_release);
+    }).detach();
+
+    return scanId;
+}
 
 // ============================================================================
 // Install
@@ -1207,91 +1364,16 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         const auto scope = Field<std::string>(j, "scope").value_or("fast");
         SS_LOG_INFO(kLogCat, L"StartScan scope=[%hs] clientId=%llu", scope.c_str(), clientId);
 
-        auto rec = std::make_shared<Impl::ScanRecord>();
-        rec->scanId = impl->NewScanId();
-        const std::string scanId = rec->scanId;
-
-        // Set BEFORE AddScan publishes the record, so no lookup can ever
-        // observe a scan whose scope is still the default. The target list
-        // cannot be set here because it is only parsed inside the custom
-        // branch below, which is why that branch takes the lock.
-        rec->scope = scope;
-
-        // Register the record in the activeScans map *before* spawning the
-        // async task or the watcher thread. The progress callback and the
-        // watcher both look the record up by id via FindScan; if AddScan
-        // raced after std::async, an early progress event or a fast-completing
-        // scan could observe an empty map and silently drop completion.
-        impl->AddScan(rec);
-
-        ScanProgressCallback progressCb =
-            [impl, scanId, &svc](const ScanProgress& p) mutable {
-                auto r = impl->FindScan(scanId);
-                if (!r) return;
-                r->percent.store(p.percentComplete, std::memory_order_relaxed);
-                r->itemsScanned.store(p.filesScanned, std::memory_order_relaxed);
-
-                // Relaxed for the same reason percent and itemsScanned are:
-                // these are independent progress readings polled on a timer,
-                // not a set of values that must be mutually consistent. A
-                // reply that pairs one poll's file count with the next poll's
-                // byte count is indistinguishable to a user from a reply that
-                // arrived a few milliseconds later.
-                r->totalFiles.store(p.totalFiles, std::memory_order_relaxed);
-                r->bytesScanned.store(p.bytesScanned, std::memory_order_relaxed);
-                r->filesPerSecond.store(p.filesPerSecond, std::memory_order_relaxed);
-                r->bytesPerSecond.store(p.bytesPerSecond, std::memory_order_relaxed);
-                r->elapsedMs.store(
-                    static_cast<uint64_t>(p.elapsed.count() > 0 ? p.elapsed.count() : 0),
-                    std::memory_order_relaxed);
-                r->estimatedRemainingMs.store(
-                    static_cast<uint64_t>(p.estimatedRemaining.count() > 0
-                                          ? p.estimatedRemaining.count()
-                                          : 0),
-                    std::memory_order_relaxed);
-
-                {
-                    std::lock_guard<std::mutex> lk(r->stateMutex);
-                    r->currentPath = p.currentFile;
-                }
-                // THE REAL ID, NOT A LITERAL. The UI stores whatever this event
-                // carries as its current scan id, so a 0 here overwrote the id
-                // StartScan had just returned and every later GetScanProgress
-                // asked for a scan that does not exist - which fails, and the
-                // poll then stops updating silently.
-                //
-                // threatsFound is read from the record rather than from p:
-                // ScanProgress carries no verdict information at all, which is
-                // why a literal was there. The engine reports detections per root
-                // in ScanStatistics, and the watcher below folds that in.
-                const auto ev = Events::BuildScanProgressEvent(
-                    scanId,
-                    static_cast<int>(p.percentComplete),
-                    p.filesScanned,
-                    r->threatsFound.load(std::memory_order_relaxed));
-                if (!ev.empty()) {
-                    const auto delivered = svc.BroadcastEvent(CommandType::ScanProgressEvent, ev);
-                    LogBroadcastResult(L"scan progress", delivered);
-                }
-            };
-
-        if (scope == "full") {
-            rec->future = std::async(std::launch::async,
-                [progressCb = std::move(progressCb)]() mutable {
-                    return ScanEngine::Instance().FullScan(std::move(progressCb));
-                });
-        } else if (scope == "custom") {
-            std::vector<std::wstring> paths;
+        std::vector<std::wstring> paths;
+        if (scope == "custom") {
             if (j.contains("paths") && j["paths"].is_array()) {
                 for (const auto& p : j["paths"]) {
                     if (!p.is_string()) continue;
                     const auto s = p.get<std::string>();
                     auto wide = NarrowToWide(s);
                     if (wide.empty()) {
-                        // Reject the whole request rather than silently
-                        // scanning a partial path set on UTF-8 conversion
-                        // failure — that would surprise the user and could be
-                        // exploited to redirect scope.
+                        // Reject the whole request rather than silently scanning a
+                        // partial path set on a UTF-8 conversion failure.
                         svc.SendResponseEnvelope(clientId, CommandType::StartScan, requestId,
                             MakeErrorResponse("invalid_value",
                                 "paths must contain valid UTF-8 strings").dump());
@@ -1306,161 +1388,12 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
                         "paths required for custom scope").dump());
                 return;
             }
-            // WHAT the user asked for, recorded before the work starts so the
-            // first poll can already name it.
-            //
-            // The full count is always exact; the list itself is capped,
-            // because this reply is polled roughly twice a second and a
-            // multi-hundred-file selection would put the entire path set on
-            // the wire on every single poll. A UI needs enough to name the
-            // target, not the whole selection.
-            {
-                std::lock_guard<std::mutex> lk(rec->stateMutex);
-                rec->targetCount = paths.size();
-                rec->targets.clear();
-                for (const auto& w : paths) {
-                    if (rec->targets.size() >= kMaxReportedScanTargets) break;
-                    rec->targets.push_back(WideToNarrow(w));
-                }
-            }
-
-            rec->future = std::async(std::launch::async,
-                [p2 = std::move(paths), progressCb = std::move(progressCb)]() mutable {
-                    return ScanEngine::Instance().CustomScan(p2, std::move(progressCb));
-                });
-        } else {
-            // fast / quick (default)
-            rec->future = std::async(std::launch::async,
-                [progressCb = std::move(progressCb)]() mutable {
-                    return ScanEngine::Instance().QuickScan(std::move(progressCb));
-                });
         }
 
-        // Watcher thread: COLLECT the outcome once the scan finishes.
-        //
-        // THE RESULT MUST BE TAKEN, NOT MERELY WAITED FOR. This called
-        // future.wait() and returned, so the DirectoryScanResult - the only
-        // object carrying what the scan actually found - was destroyed unread.
-        // ScanRecord::threatsFound was declared and written by nothing, so
-        // GetScanProgress reported a field with no producer and every on-demand
-        // scan announced zero detections whatever it had found.
-        //
-        // NO TERMINAL EVENT IS BROADCAST FROM HERE, deliberately. The poll reply
-        // already carries state and threatsFound, and with the id fixed above the
-        // UI polling works, so a push would add nothing while capturing a
-        // reference to the service in a DETACHED thread that may outlive it.
-        std::thread([impl, localId = scanId]() mutable {
-            auto r = impl->FindScan(localId);
-            if (!r) return;
-            if (!r->future.valid()) {
-                // Nothing will ever be collected, so the record is finished now;
-                // otherwise it could never be discarded.
-                r->finished.store(true, std::memory_order_release);
-                return;
-            }
-
-            std::uint64_t infected = 0;
-            bool failed = false;
-            ScanDetections::Collected collected;
-            try {
-                const DirectoryScanResult out = r->future.get();
-                infected = out.statistics.filesInfected;
-                collected = ScanDetections::Collect(out.results);
-            } catch (const std::exception& ex) {
-                // std::async re-throws the task's exception from get(). This
-                // thread is detached, so letting one escape would terminate the
-                // process - and reporting "completed" for a scan that threw is
-                // exactly the over-claimed outcome this change removes.
-                failed = true;
-                SS_LOG_ERROR(kLogCat, L"Scan [%hs] failed: %hs",
-                             localId.c_str(), ex.what());
-            } catch (...) {
-                failed = true;
-                SS_LOG_ERROR(kLogCat, L"Scan [%hs] failed with a non-standard "
-                             L"exception", localId.c_str());
-            }
-
-            // Only CONFIRMED detections are reported as threats. Suspicious is a
-            // deliberately separate class - monitored and counted, never
-            // quarantined - so folding it in here would tell a user that a
-            // heuristic hit is malware. Surfacing it needs its own UI field.
-            r->threatsFound.store(infected, std::memory_order_relaxed);
-            {
-                std::lock_guard<std::mutex> lk(r->stateMutex);
-                // The list first, the state second, under one lock: a poll that
-                // observes "completed" is guaranteed to observe the detections.
-                r->detections        = std::move(collected.items);
-                r->detectionsOmitted = collected.omitted;
-                r->stateStr = failed ? "failed" : "completed";
-            }
-            r->percent.store(100.0f, std::memory_order_relaxed);
-
-            //
-            // THE FIRST PRODUCER HomeReportsStore HAS EVER HAD.
-            //
-            // The store, its bounded ring, its Query filter, IPC command 240,
-            // the view model with CSV export and a 340-line QML page were all
-            // built and none of them had a writer: Record, RecordScanCompleted
-            // and RecordThreatDetected had exactly four matches across the
-            // whole tree - two declarations and two definitions - and ZERO
-            // callers. So the Reports page rendered "No results" permanently,
-            // and RecommendationsEngine rules R4 and R6, which both read this
-            // store, could never fire.
-            //
-            // RecordScanCompleted's own declaration says "Fast-path helper used
-            // by the IPC scan worker". This IS the IPC scan worker, so the
-            // helper is finally called from the site it was written for rather
-            // than a new one being invented beside it.
-            //
-            // WHY THIS SITE IS SAFE, stated because it is the question that
-            // matters most here: this body runs on a DETACHED std::thread after
-            // future.get() has already returned, so it is not on any kernel
-            // callback. AlertSystem::RaiseAlert - the other obvious chokepoint
-            // for a producer - IS reachable from
-            // RealTimeProtection::OnKernelProcessNotify through the ransomware
-            // fan-out, which is the callback the kernel blocks CreateProcess on,
-            // so a producer there needs a non-blocking hand-off and is
-            // deliberately left for its own change.
-            //
-            const auto scanned = r->itemsScanned.load(std::memory_order_relaxed);
-            const auto elapsed =
-                static_cast<std::int64_t>(r->elapsedMs.load(std::memory_order_relaxed));
-
-            if (!failed) {
-                HomeReportsStore::Instance().RecordScanCompleted(
-                    localId, scanned, infected, elapsed);
-            } else {
-                // A SCAN THAT DID NOT FINISH IS RECORDED TOO, because "my scan
-                // stopped" is exactly what a user opens this page to find out,
-                // and an absent entry is indistinguishable from a scan that was
-                // never started.
-                //
-                // RecordScanCompleted is NOT used for it: that helper's name is
-                // its contract, and routing a failure through it would file the
-                // failure as a completion. ReportKind has no failure member, so
-                // the outcome is carried by the severity and the title instead -
-                // an honest use of the vocabulary that exists rather than a new
-                // enumerator added to a wire type as a side effect of this
-                // change. That gap is real and named here rather than papered
-                // over.
-                ReportEntry entry{};
-                entry.kind          = ReportKind::ScanCompleted;
-                entry.severity      = ReportSeverity::Medium;
-                entry.module        = "ScanEngine";
-                entry.title         = "Scan did not finish";
-                entry.description   =
-                    "The scan stopped before completing, so its results cover "
-                    "only the files reached up to that point.";
-                entry.action        = "None";
-                entry.scan_id       = localId;
-                entry.files_scanned = scanned;
-                entry.threats_found = infected;
-                entry.duration_ms   = elapsed;
-                HomeReportsStore::Instance().Record(std::move(entry));
-            }
-
-            r->finished.store(true, std::memory_order_release);
-        }).detach();
+        // A user-initiated scan may start whenever the user asks, so onlyIfIdle is
+        // false; the tracked launch, progress broadcast and result recording all live
+        // in Impl::LaunchScan, shared with the scan scheduler and the USB hook.
+        const std::string scanId = impl->LaunchScan(svc, scope, std::move(paths), false);
 
         nlohmann::json resp{{"ok", true}, {"scanId", scanId}};
         svc.SendResponseEnvelope(clientId, CommandType::StartScan, requestId, resp.dump());
