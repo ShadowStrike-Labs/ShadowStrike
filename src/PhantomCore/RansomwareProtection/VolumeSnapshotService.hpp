@@ -30,7 +30,7 @@
  *
  * INTEGRATION:
  *   - ShadowCopyProtector: notified of every snapshot ID for tamper protection
- *   - RansomwareDetector:  triggers CreateEmergencySnapshot on detection
+ *   - RansomwareDetector:  intended to trigger CreateEmergencySnapshot on detection; callback not yet wired (task 169)
  *   - RansomwareDecryptor: queries GetRecoveryPoints for file restoration
  *   - PhantomSensor:       kernel storage-pressure events trigger pre-snapshots
  *
@@ -412,7 +412,8 @@ public:
         std::vector<std::wstring>& outSnapshotIds,
         SnapshotType type = SnapshotType::Standard);
 
-    /// @brief Emergency snapshot triggered by RansomwareDetector.
+    /// @brief Emergency snapshot. Intended to be driven by RansomwareDetector's
+    /// snapshot callback on detection; that callback is not yet wired (task 169).
     /// Uses reduced timeout, skips writers, notifies ShadowCopyProtector.
     [[nodiscard]] VSSResult CreateEmergencySnapshot(
         const std::wstring& volumeName,

@@ -1058,23 +1058,40 @@ public:
      */
     void SetPreWriteCallback(PreWriteCallback callback);
     
+    // ------------------------------------------------------------------------
+    // Response-escalation callbacks (optional defense-in-depth).
+    //
+    // All four are OPTIONAL and are currently registered by no production
+    // caller. They are not required for enforcement: on a confirmed detection
+    // ExecuteResponsePipeline terminates the offending process tree directly
+    // via ProcessKiller::TerminateTree, and a null callback simply skips the
+    // corresponding escalation. The "intended responder" named on each setter
+    // is the module the escalation is designed to drive; completing that
+    // cross-module wiring is deferred to the ransomware response-ownership work
+    // (task 169), so these are unwired by design, not by oversight.
+    // ------------------------------------------------------------------------
+
     /**
-     * @brief Set emergency backup callback (wired by startup to FileBackupManager)
+     * @brief Set emergency backup callback. Optional; intended responder
+     *        FileBackupManager. Not currently registered.
      */
     void SetEmergencyBackupCallback(EmergencyBackupCallback callback);
 
     /**
-     * @brief Set emergency snapshot callback (wired by startup to VolumeSnapshotService)
+     * @brief Set emergency snapshot callback. Optional; intended responder
+     *        VolumeSnapshotService. Not currently registered.
      */
     void SetEmergencySnapshotCallback(EmergencySnapshotCallback callback);
 
     /**
-     * @brief Set lockdown callback (wired by startup to ShadowCopyProtector)
+     * @brief Set lockdown callback. Optional; intended responder
+     *        ShadowCopyProtector. Not currently registered.
      */
     void SetLockdownCallback(LockdownCallback callback);
 
     /**
-     * @brief Set recovery callback (wired by startup to RansomwareDecryptor)
+     * @brief Set recovery callback. Optional; intended responder
+     *        RansomwareDecryptor. Not currently registered.
      */
     void SetRecoveryCallback(RecoveryCallback callback);
 

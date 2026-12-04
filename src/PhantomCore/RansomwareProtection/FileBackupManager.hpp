@@ -80,7 +80,7 @@
  *
  * INTEGRATION:
  * ============
- * - Ransomware::RansomwareDetector for triggering
+ * - Ransomware::RansomwareDetector for triggering (emergency-backup callback not yet wired - task 169)
  * - Utils::FileUtils for file operations
  * - Security::CryptoManager for encryption
  *
