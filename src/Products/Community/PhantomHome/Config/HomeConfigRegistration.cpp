@@ -1050,6 +1050,28 @@ void ReleaseEngineConfigSubscriptions() noexcept {
 }
 
 // ============================================================================
+// Snapshot rollback helper
+//
+// RestoreSnapshot is [[nodiscard]] because a failed rollback is more dangerous
+// than the error that triggered it: it leaves the configuration partially
+// modified with no return to its pre-operation state. The reset / migration /
+// import paths below all roll back on error, so route every restore through
+// here - the result is checked and a failed rollback is reported at ERROR
+// rather than silently discarded (which also leaves these sites inconsistent
+// and warning-free, C4834).
+// ============================================================================
+void RestoreSnapshotOrReport(uint64_t snapshotId, const char* afterWhat) {
+    if (snapshotId == 0 || !CM::HasInstance()) {
+        return;  // No backup was taken (or no manager): nothing to restore.
+    }
+    if (!CM::Instance().RestoreSnapshot(snapshotId)) {
+        Utils::Logger::Error("[Home Config] Snapshot restore FAILED after {} - configuration "
+                             "may be in an inconsistent state (snapshot {})",
+                             afterWhat, snapshotId);
+    }
+}
+
+// ============================================================================
 // ResetToDefaults
 // ============================================================================
 
@@ -1083,9 +1105,7 @@ void ReleaseEngineConfigSubscriptions() noexcept {
     if (anyFailure) {
         Utils::Logger::Error("[Home Config] Some keys failed to reset — "
                              "attempting snapshot restore");
-        if (snapshotId != 0) {
-            cm.RestoreSnapshot(snapshotId);
-        }
+        RestoreSnapshotOrReport(snapshotId, "a reset-key failure");
         return false;
     }
 
@@ -1093,9 +1113,7 @@ void ReleaseEngineConfigSubscriptions() noexcept {
     if (!errors.empty()) {
         Utils::Logger::Error("[Home Config] Post-reset validation found {} error(s) — "
                              "attempting snapshot restore", errors.size());
-        if (snapshotId != 0) {
-            cm.RestoreSnapshot(snapshotId);
-        }
+        RestoreSnapshotOrReport(snapshotId, "a post-reset validation error");
         return false;
     }
 
@@ -1142,7 +1160,7 @@ void ReleaseEngineConfigSubscriptions() noexcept {
     if (!errors.empty()) {
         Utils::Logger::Error("[Home Config] Post-migration validation failed ({} errors) — "
                              "rolling back", errors.size());
-        cm.RestoreSnapshot(snapshotId);
+        RestoreSnapshotOrReport(snapshotId, "a post-migration validation error");
         return false;
     }
 
@@ -1208,7 +1226,7 @@ void ReleaseEngineConfigSubscriptions() noexcept {
     if (!imported) {
         Utils::Logger::Error("[Home Config] Failed to parse import file '{}' — rolling back",
                              inputPath.string());
-        cm.RestoreSnapshot(snapshotId);
+        RestoreSnapshotOrReport(snapshotId, "an import parse failure");
         return false;
     }
 
@@ -1216,7 +1234,7 @@ void ReleaseEngineConfigSubscriptions() noexcept {
     if (!errors.empty()) {
         Utils::Logger::Error("[Home Config] Imported configuration has {} validation error(s) — "
                              "rolling back", errors.size());
-        cm.RestoreSnapshot(snapshotId);
+        RestoreSnapshotOrReport(snapshotId, "an import validation error");
         return false;
     }
 
