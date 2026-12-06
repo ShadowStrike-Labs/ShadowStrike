@@ -3930,29 +3930,37 @@ StoreError YaraRuleStore::LoadRulesInternal() noexcept {
                 // works if the builder is ever taught to emit it; an array root is still
                 // accepted so a database written to the old expectation keeps loading.
                 //
-                // AND THE SUMMARY EARNS ITS PLACE. It states how many YARA rules the database
-                // claims to carry, and the count that actually compiled is known here, so the
-                // two are compared. A database claiming more rules than compiled is silent
-                // detection loss - coverage gone with no signal - which nothing detected
-                // before. That mismatch is the one thing in this block worth a warning.
+                // THE SUMMARY COUNT IS THE BUILDER'S INPUT TALLY, NOT THE RULE COUNT,
+                // so it is logged for reference and never compared. yaraRules.count
+                // is SerializeMetadata's m_pendingYaraRules.size() (mirrored into
+                // header->totalYaraRules): the number of rule INPUTS the builder was
+                // handed, not the number of individual rules those inputs compile to.
+                // One imported .yar or pre-compiled blob is a single input and
+                // expands to many rules, so the two are incommensurable - the field
+                // run saw 3 inputs and 11116 compiled rules - and the equality test
+                // this replaces raised "detection coverage is missing" on every load
+                // of a correctly built database.
+                //
+                // The real coverage-loss guard is elsewhere and stronger: the empty-
+                // rule-set refusal earlier in this function (indexed == 0 ->
+                // InvalidSignature) rejects a bytecode section that loaded no rules.
+                // A PARTIAL load cannot occur to compare against - yr_rules_load
+                // restores the compiled blob atomically, so the rules are either all
+                // present or the load already failed. No stored field carries the
+                // individual compiled-rule count, so there is nothing commensurable
+                // to check here; a genuine input-vs-output integrity check belongs in
+                // the builder, at build time, where both numbers exist.
                 if (metadataRoot.is_object()) {
                     if (metadataRoot.contains("yaraRules")
                         && metadataRoot["yaraRules"].is_object()
                         && metadataRoot["yaraRules"].contains("count")
                         && metadataRoot["yaraRules"]["count"].is_number_integer()) {
-                        const int64_t claimed =
+                        const int64_t inputs =
                             metadataRoot["yaraRules"]["count"].get<int64_t>();
-                        const size_t compiled = m_ruleMetadata.size();
-                        if (claimed >= 0 && static_cast<uint64_t>(claimed) != compiled) {
-                            SS_LOG_WARN(L"YaraRuleStore",
-                                L"LoadRulesInternal: database claims %lld YARA rule(s) but %zu"
-                                L" compiled - detection coverage is missing",
-                                static_cast<long long>(claimed), compiled);
-                        } else {
-                            SS_LOG_DEBUG(L"YaraRuleStore",
-                                L"LoadRulesInternal: rule count agrees with the database (%zu)",
-                                compiled);
-                        }
+                        SS_LOG_DEBUG(L"YaraRuleStore",
+                            L"LoadRulesInternal: %zu rule(s) compiled from %lld builder "
+                            L"input(s) recorded in the database summary",
+                            m_ruleMetadata.size(), static_cast<long long>(inputs));
                     }
                 } else if (!metadataRoot.is_array()) {
                     SS_LOG_WARN(L"YaraRuleStore",

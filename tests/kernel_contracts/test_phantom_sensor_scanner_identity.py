@@ -25606,52 +25606,59 @@ class YaraMetadataSchemaContractTests(unittest.TestCase):
             "if (metadataRoot.is_object()) {" in block,
             "the reader no longer handles the object schema at all")
 
-    def test_a_rule_count_shortfall_is_reported_as_missing_coverage(self):
-        """THE POINT OF THE CHANGE. Silent rule loss had no signal at all before.
+    def test_the_builder_input_tally_is_logged_not_compared(self):
+        """CORRECTED. The summary count is the builder's INPUT tally, not the rule count.
 
-        A database claiming more YARA rules than actually compiled is detection coverage
-        gone with nothing to show it. The summary states the claim and the loader knows
-        the truth, so the comparison costs nothing.
+        yaraRules.count is SerializeMetadata's m_pendingYaraRules.size(), mirrored into
+        header->totalYaraRules: the number of rule SOURCES the builder was handed, not
+        the individual rules those sources compile to. YaraRuleInput.ruleSource is a
+        whole file's source and ImportYaraRulesFromFile adds ONE input per file, so one
+        input expands to many rules - the field run saw 3 inputs and 11116 compiled
+        rules. An equality test between the two is incommensurable and raised a false
+        "detection coverage is missing" on every load of a correctly built database, so
+        the comparison is removed and the tally is logged for reference instead.
         """
         block = self._metadata_block()
+        self.assertFalse(
+            "!= compiled" in block,
+            "the incommensurable input-tally vs compiled-rule comparison is back")
+        self.assertFalse(
+            "detection coverage is missing" in block,
+            "the false coverage warning is back; it fires on every healthy load")
         self.assertTrue(
             'metadataRoot["yaraRules"]["count"]' in block,
-            "the claimed rule count is no longer read, so the database's own statement "
-            "about its contents is unused")
+            "the builder input tally should still be read, to log it for reference")
         self.assertTrue(
             "m_ruleMetadata.size()" in block,
-            "the compiled rule count is no longer read, so there is nothing to compare "
-            "the claim against")
-        self.assertTrue(
-            "!= compiled" in block,
-            "the claimed and compiled rule counts are no longer compared")
-        # SS_LOG_WARN also appears for the malformed-root case, so an unbounded
-        # check passed with the shortfall downgraded to debug.
-        at = block.find("detection coverage is missing")
-        self.assertNotEqual(
-            -1, at, "the missing-coverage message is gone from the block")
-        self.assertTrue(
-            "SS_LOG_WARN" in block[max(0, at - 240):at],
-            "a rule-count shortfall is no longer reported as missing coverage. This is "
-            "the one condition in this block that deserves a warning; everything else "
-            "here is a normal state.")
+            "the compiled rule count should still be logged alongside the input tally")
 
-    def test_agreement_and_absent_overrides_are_both_quiet(self):
-        """What made the original warning worthless was that it fired on health."""
+    def test_the_real_coverage_guard_is_the_empty_rule_set_refusal(self):
+        """The removal relies on this guard, which catches a load that produced no rules."""
+        source = strip_c_comments(read_source(YARA_RULE_STORE_CPP_PATH))
+        self.assertTrue(
+            "refusing to report ready with an empty rule set" in source,
+            "the empty-rule-set refusal is the real coverage-loss guard a load can hit "
+            "(yr_rules_load is atomic, so a partial load cannot occur), and the removed "
+            "incommensurable comparison relied on it staying")
+
+    def test_the_absent_overrides_state_is_quiet(self):
+        """What made the original warning worthless was that it fired on health.
+
+        The "rule count agrees" DEBUG is gone with the removed comparison; the remaining
+        healthy-state message - the absence of optional per-rule overrides, the normal
+        state for every database the builder produces - must stay at DEBUG.
+        """
         block = self._metadata_block()
-        for quiet, why in (
-                ("rule count agrees with the database",
-                 "a matching rule count is reported loudly again"),
-                ("no per-rule metadata overrides in the database",
-                 "the absence of optional per-rule overrides is reported loudly again, "
-                 "which is the normal state for every database the builder produces")):
-            self.assertTrue(quiet in block, why)
-            at = block.index(quiet)
-            preceding = block[max(0, at - 220):at]
-            self.assertTrue(
-                "SS_LOG_DEBUG" in preceding,
-                "%r is no longer logged at DEBUG. A message that fires on a healthy "
-                "load teaches operators to ignore this module." % quiet)
+        quiet = "no per-rule metadata overrides in the database"
+        self.assertTrue(
+            quiet in block,
+            "the absence of optional per-rule overrides is no longer logged at all")
+        at = block.index(quiet)
+        preceding = block[max(0, at - 220):at]
+        self.assertTrue(
+            "SS_LOG_DEBUG" in preceding,
+            "the absent-overrides message is no longer at DEBUG; a message that fires "
+            "on a healthy load teaches operators to ignore this module")
 
     def test_the_per_rule_override_channel_still_works(self):
         """Kept deliberately: it must work if the builder is ever taught to emit it."""
