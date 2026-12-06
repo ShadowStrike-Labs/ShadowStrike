@@ -1793,31 +1793,35 @@ void ShadowCopyProtector::Shutdown() {
             return ProcessCreationVerdict::Monitor;
         }
 
-        // === Decide BLOCK at the kernel seam (pre-execution) ===
+        // === Decide BLOCK at the kernel seam, then ENFORCE it (task 170) ===
         //
-        // MEASURED, and it is why wasBlocked is false here: this function's
-        // Block verdict is returned to its caller, and its ONLY caller in the
-        // repository is OnKernelProcessNotify, which discards it with (void)
-        // under a comment claiming "the verdict is consumed by the kernel
-        // driver via the IPC return path". There is no such path -
-        // OnKernelProcessNotify returns void. Nothing carries this decision to
-        // PhantomSensor, so the process starts. The detail string here used to
-        // read "KERNEL BLOCKED: Process creation denied by PhantomSensor
-        // callback", which was false in operator-visible text and in the JSON.
+        // The kernel-verdict transport still does not exist: OnKernelProcessNotify
+        // (the only caller) cannot carry a ransomware-module verdict to
+        // PhantomSensor, and the former headerless 0x30 frame was removed (tasks
+        // 158/361). So enforcement is a user-mode terminate here, not a kernel
+        // denial - the same mechanism BackupProtector already ships for this very
+        // event.
         //
-        // No usable process-block transport exists: the kernel has no on-demand
-        // block handler, and the former RequestKernelProcessBlock helper sent a
-        // headerless 0x30 frame the driver refused, so it has been removed (tasks
-        // 158/361). A user-mode terminate of a shadow-copy-deleting process would
-        // need confidence gating to be false-positive safe - vssadmin and wmic are
-        // also legitimate admin tools - so the verdict below is deliberately
-        // unchanged, preserving the decision for that work.
+        // CONFIDENCE GATE: everything above. A known VSS-destruction executable
+        // (not whitelisted) running a SPECIFIC destruction command that
+        // AnalyzeCommandInternal matched - "delete shadows", "resize
+        // shadowstorage", a VSS service stop - never the benign "list shadows",
+        // and the decision callback agreed. A signature check cannot gate this
+        // because vssadmin is Microsoft-signed and the attacker drives the signed
+        // tool, so the command specificity IS the confidence, exactly as it is on
+        // BackupProtector's ProcessKiller terminate for the same commands.
         //
-        // processesBlockedKernel counts BLOCK VERDICTS RETURNED, not kernel
-        // denials. Kept and incremented because the decision is real; the
-        // distance between deciding and enforcing is carried by
-        // blockRequestedNotPerformed.
+        // processesBlockedKernel counts BLOCK DECISIONS; the terminate is what
+        // makes the decision real. blockRequestedNotPerformed still carries the
+        // residual - killAttacker off, or a terminate that failed, including a
+        // process a co-detector (BackupProtector runs first on this event) already
+        // stopped, which this module cannot observe.
         m_impl->m_stats.processesBlockedKernel.fetch_add(1, std::memory_order_relaxed);
+
+        const bool terminationRequested = m_impl->m_config.killAttacker;
+        const bool terminated =
+            terminationRequested &&
+            m_impl->TerminateAttacker(pid, L"VSS destruction attempt (process creation)");
 
         VSSAttackEvent event;
         event.eventId = GenerateEventId();
@@ -1828,7 +1832,7 @@ void ShadowCopyProtector::Shutdown() {
         event.processName = filename;
         event.commandLine = std::wstring(commandLine);
         event.blockRequested = true;
-        event.wasBlocked = false;
+        event.wasBlocked = terminated;
         // The claim is scoped to THIS MODULE on purpose. It used to end "so the
         // process was allowed to start", which asserts a product-wide outcome
         // this module cannot observe - and MEASURED, it is frequently false:
@@ -1845,32 +1849,35 @@ void ShadowCopyProtector::Shutdown() {
         // narrating it. What this module uniquely contributes is the VSS
         // classification (attack TYPE, T1490 attribution, snapshot
         // correlation), so that is what it reports.
-        event.details = L"VSS destruction attempt classified at process creation. "
-                        L"ShadowCopyProtector returned a Block verdict but delivered no "
-                        L"kernel block: this build has no transport that carries a "
-                        L"ransomware-module verdict to PhantomSensor. Whether the process "
-                        L"was stopped depends on another module's response, which this "
-                        L"module cannot observe.";
+        event.details = terminated
+            ? L"VSS destruction attempt stopped: attacking process terminated "
+              L"(user-mode) at process creation."
+            : (terminationRequested
+                ? L"DETECTED, terminate attempted and did not succeed - the process may "
+                  L"already have been stopped by a co-detector such as BackupProtector, "
+                  L"which this module cannot observe."
+                : L"DETECTED, not terminated: this build is configured not to terminate "
+                  L"the attacker (killAttacker=false).");
 
         m_impl->RecordAttackEvent(event);
         m_impl->IncrementAttackStats(attackType.value(), /*blockRequested=*/true,
-                                     /*enforced=*/false);
+                                     /*enforced=*/terminated);
         m_impl->NotifyAttack(event);
 
         // ── Direct AlertSystem wiring ──
         try {
             using namespace Communication;
             if (AlertSystem::HasInstance()) {
-                // Severity stays Critical: a VSS destruction attempt this build
-                // did NOT stop is at least as urgent as one it did.
-                //
-                // The subject names the CLASSIFICATION, not a product-wide
-                // outcome. BackupProtector co-detects this command on the same
-                // event and can terminate the process, so a subject asserting
-                // "NOT BLOCKED" could contradict the alert raised beside it.
-                std::string subject = "VSS destruction attempt classified: " +
-                                      std::string(GetVSSAttackTypeName(attackType.value())) +
-                                      " (PID " + std::to_string(pid) + ")";
+                // Severity stays Critical either way: a VSS destruction attempt
+                // is urgent whether or not this module stopped it. The subject
+                // reflects THIS module's actual outcome - terminated, or detected
+                // without a successful terminate (a co-detector such as
+                // BackupProtector may still have stopped it, unobservable here).
+                std::string subject =
+                    (terminated ? "VSS destruction attempt stopped: "
+                                : "VSS destruction attempt detected: ") +
+                    std::string(GetVSSAttackTypeName(attackType.value())) +
+                    " (PID " + std::to_string(pid) + ")";
                 (void)AlertSystem::Instance().RaiseAlert(
                     AlertSeverity::Critical, AlertType::ThreatDetection,
                     subject, event.ToJson(), "ShadowCopyProtector");
@@ -1886,24 +1893,31 @@ void ShadowCopyProtector::Shutdown() {
                 data["parent_pid"] = std::to_string(parentPid);
                 data["attack_type"] = std::string(GetVSSAttackTypeName(attackType.value()));
                 data["image"] = Utils::StringUtils::ToNarrow(filename);
-                // Neither the key nor this field may name a block. They read
-                // "vss_attack_blocked" and "kernel_blocked" before, which is
-                // the over-claimed-outcome defect in the one channel a SOC
-                // ingests: 9c4daf96 corrected the event flags and the alert but
-                // left the telemetry asserting an enforcement that never
-                // happened, so a pipeline aggregating on this key counted
-                // blocks that do not exist.
-                data["action"] = "classified_no_kernel_block_delivered";
+                // The outcome field reports what THIS module actually did - a
+                // real user-mode terminate, or detect-only - never a fixed claim.
+                // It read "classified_no_kernel_block_delivered" while the path
+                // could not enforce; now that it can, it must tell the SOC the
+                // true result rather than a constant.
+                data["action"] = terminated ? "process_terminated_usermode"
+                                            : "detected_not_terminated";
                 data["mitre_technique"] = "T1490";
                 TelemetryCollector::Instance().RecordCustom("vss_attack_detected", data);
             }
         } catch (...) {}
 
-        Utils::Logger::Fatal(
-            "ShadowCopyProtector: VSS destruction attempt classified, NO kernel block delivered "
-            "[Type={}] [PID={}] [Image={}] [ParentPID={}]",
-            static_cast<int>(attackType.value()), pid,
-            Utils::StringUtils::ToNarrow(filename), parentPid);
+        if (terminated) {
+            Utils::Logger::Fatal(
+                "ShadowCopyProtector: VSS destruction attempt STOPPED (process terminated) "
+                "[Type={}] [PID={}] [Image={}] [ParentPID={}]",
+                static_cast<int>(attackType.value()), pid,
+                Utils::StringUtils::ToNarrow(filename), parentPid);
+        } else {
+            Utils::Logger::Fatal(
+                "ShadowCopyProtector: VSS destruction attempt DETECTED, not terminated by "
+                "this module [Type={}] [PID={}] [Image={}] [ParentPID={}]",
+                static_cast<int>(attackType.value()), pid,
+                Utils::StringUtils::ToNarrow(filename), parentPid);
+        }
 
         return ProcessCreationVerdict::Block;
 
@@ -2427,17 +2441,17 @@ void ShadowCopyProtector::OnKernelProcessNotify(uint32_t processId, uint32_t par
         // statement immediately after that dispatch. No path carries a
         // ransomware-module verdict to PhantomSensor.
         //
-        // What running this DOES deliver, and what was missing entirely while
-        // this function had no caller: the attack is classified by VSSAttackType,
+        // What running this delivers: the attack is classified by VSSAttackType,
         // recorded in the event history, counted, attributed to MITRE T1490,
-        // and raised to AlertSystem and TelemetryCollector. OnProcessCreation
-        // already states "DETECTED BUT NOT BLOCKED" in the event detail and
-        // charges the gap to blockRequestedNotPerformed, so nothing here
-        // claims an outcome it did not produce.
-        //
-        // Closing the enforcement half needs a false-positive-safe, confidence-gated
-        // user-mode terminate; the former RequestKernelProcessBlock send (headerless
-        // 0x30, refused by the driver) was not it and has been removed (tasks 158/361).
+        // raised to AlertSystem and TelemetryCollector - and now ENFORCED.
+        // OnProcessCreation terminates the attacker (user-mode, gated by
+        // killAttacker and the command-specificity confidence; task 170), reports
+        // the real outcome in the event detail and telemetry, and charges
+        // blockRequestedNotPerformed only for the residual (killAttacker off, or a
+        // terminate that failed). The kernel-verdict transport is still absent -
+        // the verdict return is discarded here - but enforcement no longer depends
+        // on it, the same way BackupProtector terminates this event in user mode.
+        // The former headerless 0x30 send was removed (tasks 158/361).
         (void)OnProcessCreation(processId, parentProcessId, imagePath, commandLine);
     } catch (const std::exception& e) {
         Utils::Logger::Error("ShadowCopyProtector: OnKernelProcessNotify error: {}", e.what());
