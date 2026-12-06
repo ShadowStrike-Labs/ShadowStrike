@@ -508,6 +508,12 @@ namespace {
         EXPECT_TRUE(RealTimeProtection::DetectionSourceIdentifiesThreat("SignatureStore"));
         EXPECT_TRUE(RealTimeProtection::DetectionSourceIdentifiesThreat("ThreatIntelStore"));
         EXPECT_TRUE(RealTimeProtection::DetectionSourceIdentifiesThreat("ThreatIntel"));
+
+        // A CA-revoked whole-chain is a definitive, named finding, not a score, so
+        // the revoked-certificate response (task 215) carries the authority to
+        // terminate the running process rather than leave it - it acts in
+        // BLOCK_KNOWN, not behind BLOCK_SUSPICIOUS and the Microsoft-signed withhold.
+        EXPECT_TRUE(RealTimeProtection::DetectionSourceIdentifiesThreat("CertificateRevocation"));
     }
 
     TEST(RemediationPolicyTest, InferentialSourcesDoNotAuthoriseDestroyingASignedFile) {

@@ -483,7 +483,18 @@ public:
     // never recomputed by the worker: it binds the verdict to the content that
     // was actually observed, so if the file changes in between, the entry we
     // publish is keyed to content that no longer exists and can never be served.
-    std::deque<std::pair<std::wstring, std::wstring>> m_sigDetermQueue;
+    //
+    // A pending full-strength signature determination. filePath is verified off
+    // the hot path; identityKey, when set, is the content identity to publish an
+    // Allow verdict under; pid, when non-zero, is a process a responder WITHHELD
+    // action on pending this verdict - if it comes back Revoked the withheld
+    // termination is now justified and is carried out against that pid (task 215).
+    struct SigDetermRequest {
+        std::wstring filePath;
+        std::wstring identityKey;
+        uint32_t     pid = 0;
+    };
+    std::deque<SigDetermRequest>                     m_sigDetermQueue;
     std::unordered_set<std::wstring>                 m_sigDetermSeen;
     std::mutex                                       m_sigDetermMutex;
     std::condition_variable                          m_sigDetermCv;
@@ -2496,7 +2507,7 @@ public:
                                 Security::DigitalSignatureValidator::Instance()
                                     .TryGetCachedMicrosoftSigned(imagePath);
                             if (!msTrust.has_value()) {
-                                QueueSignatureDetermination(imagePath, std::wstring());
+                                QueueSignatureDetermination(imagePath, std::wstring(), pid);
                                 Utils::Logger::Warn(
                                     "RealTimeProtection: behavioural response withheld for "
                                     "PID {} - Microsoft-signed status not yet determined",
@@ -3023,12 +3034,27 @@ public:
     // the image-load and process-notify paths need, because they consult the
     // validator's own cache rather than the file verdict cache. Publishing under
     // a key nobody queries would be dead work dressed up as an optimisation.
+    // The de-dup identity for a pending determination. A pid-carrying request (a
+    // responder's withheld process) keys on image+pid so it is never collapsed
+    // into a pid-less cache-warm entry for the same image, which would silently
+    // discard the termination target; pid-less requests key as before - on the
+    // content identity when there is one, else the path.
+    static std::wstring SigDetermDedupKey(const std::wstring& filePath,
+                                          const std::wstring& identityKey,
+                                          uint32_t pid) {
+        if (pid != 0) {
+            return filePath + L"|#" + std::to_wstring(pid);
+        }
+        return identityKey.empty() ? filePath : identityKey;
+    }
+
     void QueueSignatureDetermination(const std::wstring& filePath,
-                                     const std::wstring& identityKey) {
-        // Dedup on the identity key when there is one, otherwise on the path.
-        // Using the key unconditionally would collapse every keyless request into
-        // a single queue slot and starve all but one of them.
-        const std::wstring& dedupKey = identityKey.empty() ? filePath : identityKey;
+                                     const std::wstring& identityKey,
+                                     uint32_t pid = 0) {
+        // Dedup on the identity key when there is one, otherwise on the path -
+        // except a pid-carrying request keys on image+pid (SigDetermDedupKey) so
+        // its termination target is never collapsed away.
+        const std::wstring dedupKey = SigDetermDedupKey(filePath, identityKey, pid);
         // Smaller than the deep-scan queue on purpose. Each entry is only worth
         // anything until the file is next accessed, and a first access that finds
         // no verdict simply re-queues it, so a deep backlog buys nothing while a
@@ -3054,11 +3080,12 @@ public:
                                 m_sigDetermFullLastWarn, m_sigDetermFullSuppressed,
                                 "the trust fast path will warm more slowly");
                 const auto& front = m_sigDetermQueue.front();
-                m_sigDetermSeen.erase(front.second.empty() ? front.first
-                                                           : front.second);
+                m_sigDetermSeen.erase(SigDetermDedupKey(front.filePath,
+                                                        front.identityKey,
+                                                        front.pid));
                 m_sigDetermQueue.pop_front();
             }
-            m_sigDetermQueue.emplace_back(filePath, identityKey);
+            m_sigDetermQueue.push_back(SigDetermRequest{ filePath, identityKey, pid });
             m_sigDetermSeen.insert(dedupKey);
             if (m_sigDetermQueue.size() > m_sigDetermHighWater) {
                 m_sigDetermHighWater = m_sigDetermQueue.size();
@@ -3080,7 +3107,7 @@ public:
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
         while (!m_sigDetermStop.load(std::memory_order_acquire)) {
-            std::pair<std::wstring, std::wstring> item;
+            SigDetermRequest item;
             {
                 std::unique_lock<std::mutex> lock(m_sigDetermMutex);
                 m_sigDetermCv.wait_for(lock, std::chrono::milliseconds(1000), [this] {
@@ -3091,11 +3118,13 @@ public:
                 if (m_sigDetermQueue.empty()) continue;
                 item = std::move(m_sigDetermQueue.front());
                 m_sigDetermQueue.pop_front();
-                m_sigDetermSeen.erase(item.second.empty() ? item.first
-                                                          : item.second);
+                m_sigDetermSeen.erase(SigDetermDedupKey(item.filePath,
+                                                        item.identityKey,
+                                                        item.pid));
             }
-            const std::wstring& filePath    = item.first;
-            const std::wstring& identityKey = item.second;
+            const std::wstring& filePath    = item.filePath;
+            const std::wstring& identityKey = item.identityKey;
+            const uint32_t      pid         = item.pid;
 
             SS_DIAG_SCOPE("SigDeterm", "determine-microsoft-trust");
 
@@ -3117,7 +3146,29 @@ public:
             }
 
             if (!trusted) {
-                // Nothing to publish. Only trust is cacheable here; an absent
+                // Task 215: the verdict is 16-valued; do not collapse it to the
+                // trusted bool and discard everything else. A Revoked result is
+                // full-strength revocation evidence (WTD_REVOKE_WHOLECHAIN against
+                // the local CRL cache) and is grounds to act. Only a process a
+                // responder already WITHHELD action on (pid != 0) is acted on
+                // here - a pid-less determination is a cache warm-up with nothing
+                // to terminate - and ONLY Revoked acts: Unsigned, UntrustedRoot
+                // and Expired describe most ordinary software and are never
+                // grounds to destroy a running process.
+                if (pid != 0) {
+                    std::optional<Security::SignatureValidationResult> verdict;
+                    try {
+                        verdict = Security::DigitalSignatureValidator::Instance()
+                                      .TryGetCachedSignatureResult(filePath);
+                    } catch (...) {
+                        verdict.reset();
+                    }
+                    if (verdict && *verdict ==
+                            Security::SignatureValidationResult::Revoked) {
+                        RespondToRevokedImageProcess(pid, filePath);
+                    }
+                }
+                // A non-trust verdict is still never cached as Allow; an absent
                 // entry correctly means "not determined to be trusted" and leaves
                 // the file taking the full pipeline on every access.
                 continue;
@@ -3166,6 +3217,50 @@ public:
 
             UpdateFileVerdictCache(identityKey, Communication::KernelVerdict::Allow);
             m_stats.signatureVerdictsCached++;
+        }
+    }
+
+    // The response half of task 215: a determination came back Revoked for a
+    // process a responder had WITHHELD action on. A revoked whole-chain is
+    // definitive known-bad, so the withheld termination is now justified.
+    //
+    // PID-RECYCLING SAFETY, mirroring the deferred sandbox-evasion path: between
+    // the withhold and this verdict the pid may have exited and been reused.
+    // Terminating it without confirming it STILL runs the revoked image could
+    // destroy an innocent, even Microsoft-signed, process - the identification-
+    // class path below does not re-check the signature. So confirm the current
+    // image first and act only on an exact match; a changed image means the
+    // revoked binary is gone and any fresh launch of it is refused in line.
+    void RespondToRevokedImageProcess(uint32_t pid, const std::wstring& revokedImage) {
+        HANDLE hProcess =
+            ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProcess) {
+            m_stats.revokedTerminationStalePid++;
+            return;  // exited or not openable - not evidence of anything.
+        }
+        struct HandleGuard {
+            HANDLE h;
+            ~HandleGuard() { if (h) { ::CloseHandle(h); } }
+        } guard{ hProcess };
+
+        wchar_t actualImage[MAX_PATH] = {};
+        DWORD actualLength = MAX_PATH;
+        if (!::QueryFullProcessImageNameW(hProcess, 0, actualImage, &actualLength)) {
+            m_stats.revokedTerminationStalePid++;
+            return;
+        }
+        if (ToLowerW(std::wstring(actualImage, actualLength)) !=
+            ToLowerW(revokedImage)) {
+            m_stats.revokedTerminationStalePid++;
+            return;
+        }
+
+        // Identification-class: BLOCK_KNOWN is enough and the Microsoft-signed
+        // withhold is overridden (a revoked binary is by definition not validly
+        // signed). BlockProcess still applies the self/system, protection-mode
+        // and own-install-directory guards and does the terminate plus counting.
+        if (BlockProcess(pid, /*terminate=*/true, "CertificateRevocation")) {
+            m_stats.revokedProcessTerminations++;
         }
     }
 
@@ -5895,6 +5990,12 @@ public:
                 const auto msTrust = Security::DigitalSignatureValidator::Instance()
                                          .TryGetCachedMicrosoftSigned(imagePath);
                 if (!msTrust.has_value()) {
+                    // Carry req.processId: if the deferred determination comes
+                    // back Revoked, the worker terminates THIS just-created
+                    // process (task 215), re-checked against pid recycling first,
+                    // rather than only warming the cache for the image's next
+                    // launch. This is the process's own main image; the module-
+                    // load path below stays pid-less on purpose.
                     QueueSignatureDetermination(imagePath, std::wstring());
                 }
                 if (!(msTrust.has_value() && *msTrust)) {
@@ -6387,7 +6488,7 @@ public:
                 const auto msTrust = Security::DigitalSignatureValidator::Instance()
                                          .TryGetCachedMicrosoftSigned(imagePath);
                 if (!msTrust.has_value()) {
-                    QueueSignatureDetermination(imagePath, std::wstring());
+                    QueueSignatureDetermination(imagePath, std::wstring(), req.processId);
                 }
                 if (!(msTrust.has_value() && *msTrust)) {
                     Core::Engine::ScanContext context;
@@ -8243,7 +8344,7 @@ public:
             }
 
             if (!msTrust.has_value()) {
-                QueueSignatureDetermination(imagePath, std::wstring());
+                QueueSignatureDetermination(imagePath, std::wstring(), pid);
                 Utils::Logger::Warn(
                     "RealTimeProtection: BlockProcess withheld for PID {} - "
                     "Microsoft-signed status not yet determined and the evidence "
@@ -8631,6 +8732,10 @@ public:
         const uint64_t cvTot = m_stats.certProcCreateTotalUs.load(std::memory_order_relaxed);
         const uint64_t cvMax = m_stats.certProcCreateMaxUs.load(std::memory_order_relaxed);
         const uint64_t cvAvg = cvN ? (cvTot / cvN) : 0ull;
+        const uint64_t revokedTerminated =
+            m_stats.revokedProcessTerminations.load(std::memory_order_relaxed);
+        const uint64_t revokedStalePid =
+            m_stats.revokedTerminationStalePid.load(std::memory_order_relaxed);
         const auto line = std::format(
             "RealTimeProtection: capacity - {} | deep={} peak={} dropped={} (+{}) "
             "| trust={} peak={} dropped={} (+{}) "
@@ -8641,6 +8746,7 @@ public:
             "lockedAttemptsSuppressed={} lockedPathSetCleared={} "
             "processNotifyBudgetExceeded={} processNotifyReplyHorizonExceeded={} "
             "processBlocksWithheldByMode={} processExitBlockRequestsIgnored={} "
+            "revokedTerminated={} revokedStalePid={} "
             "ownBinaryBlockWithheld={} ownHandleOperationsNotFlagged={} "
             "signedFileRemediationWithheld={} ownBinaryIdentificationWithheld={} "
             "defenderOperationalWritesIgnored={} "
@@ -8653,7 +8759,7 @@ public:
             trustDepth, trustPeak, trustDropped, newTrustDrops,
             procDepth, procPeak, procNotifyDropped, newProcDrops,
             cached, metaTrunc, packerDef, oversize, notLocal, lockedNE, lockedSupp, lockedClear, notifyBudget, replyHorizon, procWithheld,
-            exitBlockIgn, ownBinWithheld, ownHandleOps, signedRemWithheld, ownBinIdWithheld, defenderOpWrites, sandboxCap, vmTrunc, dbgTrunc, pedTrunc, envTrunc, netTrunc,
+            exitBlockIgn, revokedTerminated, revokedStalePid, ownBinWithheld, ownHandleOps, signedRemWithheld, ownBinIdWithheld, defenderOpWrites, sandboxCap, vmTrunc, dbgTrunc, pedTrunc, envTrunc, netTrunc,
             adAvg, adMax, adN, cvAvg, cvMax, cvN,
             kernelPart, ipcRxPart);
 
@@ -9244,6 +9350,8 @@ void RTPStatistics::Reset() noexcept {
     filesDeleted = 0;
     filesCleaned = 0;
     processesTerminated = 0;
+    revokedProcessTerminations = 0;
+    revokedTerminationStalePid = 0;
     signedFileRemediationWithheld = 0;
     ownBinaryIdentificationWithheld = 0;
     defenderOperationalWritesIgnored = 0;
@@ -9618,6 +9726,11 @@ bool RealTimeProtection::DetectionSourceIdentifiesThreat(
     // a threat-intel indicator is the stolen-certificate and supply-chain case,
     // which is exactly when remediation must proceed rather than be withheld.
     //
+    // A certificate the issuing CA has REVOKED - established whole-chain against
+    // the local CRL cache, not inferred - is the same kind of definitive, named
+    // finding rather than a score, so a revoked image's process is terminated by
+    // the trust worker rather than left running (task 215).
+    //
     // Everything else is INFERENCE - a score with no named referent - and
     // includes Heuristic, ExecutableAnalyzer, PolymorphicDetector,
     // SandboxAnalyzer, EmulationEngine, ZeroDayDetector, FuzzyHasher and the
@@ -9629,6 +9742,7 @@ bool RealTimeProtection::DetectionSourceIdentifiesThreat(
         "SignatureStore",
         "ThreatIntelStore",
         "ThreatIntel",
+        "CertificateRevocation",
     };
 
     // Prefix match rather than equality, because some sources are composed at the

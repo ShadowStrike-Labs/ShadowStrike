@@ -1034,6 +1034,19 @@ struct alignas(64) RTPStatistics {
     std::atomic<uint64_t> filesCleaned{ 0 };
     std::atomic<uint64_t> processesTerminated{ 0 };
 
+    /// @brief task 215: a process terminated because the off-hot-path signature
+    ///        worker returned a full-strength Revoked verdict for the image a
+    ///        responder had withheld action on, and the pid still ran that exact
+    ///        image. Counted distinctly from processesTerminated so the revoked-
+    ///        certificate response is visible on its own on the capacity line.
+    std::atomic<uint64_t> revokedProcessTerminations{ 0 };
+
+    /// @brief task 215: a Revoked verdict carried a withheld pid, but by the time
+    ///        the worker reached it the pid had exited or been reused for a
+    ///        different image, so nothing was terminated. A healthy, non-alarming
+    ///        number; its absence would hide the PID-recycling guard never firing.
+    std::atomic<uint64_t> revokedTerminationStalePid{ 0 };
+
     /// @brief Detections on files carrying a valid operating-system signature
     ///        where the DESTRUCTIVE action was withheld because the only
     ///        evidence was inferential (a heuristic, packer, polymorphism,
