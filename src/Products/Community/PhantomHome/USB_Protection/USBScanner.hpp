@@ -551,6 +551,7 @@ struct USBScanStatistics {
     std::atomic<uint64_t> hashMatches{0};
     std::atomic<uint64_t> signatureMatches{0};
     std::atomic<uint64_t> yaraMatches{0};
+    std::atomic<uint64_t> engineMatches{0};   ///< ScanEngine (deep) delegations that convicted (task 237)
     std::atomic<uint64_t> heuristicDetections{0};
     std::array<std::atomic<uint64_t>, 8> byDetectionType{};
     TimePoint startTime = Clock::now();
@@ -574,6 +575,7 @@ struct USBScanStatisticsSnapshot {
     uint64_t hashMatches = 0;
     uint64_t signatureMatches = 0;
     uint64_t yaraMatches = 0;
+    uint64_t engineMatches = 0;
     uint64_t heuristicDetections = 0;
     std::array<uint64_t, 8> byDetectionType{};
     TimePoint startTime;

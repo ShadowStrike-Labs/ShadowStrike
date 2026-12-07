@@ -53,6 +53,7 @@
 #include "PhantomCore/HashStore/HashStore.hpp"
 #include "PhantomCore/PatternStore/PatternStore.hpp"
 #include "PhantomCore/SignatureStore/SignatureStore.hpp"
+#include "PhantomCore/Core/Engine/ScanEngine.hpp"
 #include "PhantomCore/ThreatIntel/ThreatIntelManager.hpp"
 #include "PhantomCore/Utils/ThreadPool.hpp"
 #include "PhantomCore/Core/Engine/QuarantineManager.hpp"
@@ -792,6 +793,65 @@ public:
             }
         }
 
+        // ── Phase 4b (deep engine): delegate to ScanEngine under the TOCTOU lock
+        //    Reaches the engine stages USB scanning otherwise never sees (whitelist,
+        //    heuristic, ML, emulation, packer) - removable media is the thinnest
+        //    detection path in the product, yet the likeliest arrival point for
+        //    unknown content (task 237). Correctness notes that are easy to get wrong:
+        //    * HasInstance(), never Instance(): a USB insertion can precede engine
+        //      initialisation, and forcing construction here would be wrong.
+        //    * The file handle is still OPEN, so the FILE_SHARE_READ lock still holds.
+        //      QuickScanFile re-opens the path exactly as the YARA and pattern phases
+        //      above already do; the lock is what makes that path-based re-open safe
+        //      against a TOCTOU swap.
+        //    * QuickScanFile is bounded (1 s, stop-on-first-match, no archive/packer
+        //      unpack), so the per-file lock stays short on a large stick. A deep /
+        //      archive engine pass for USB is a cost-gated follow-up.
+        //    * ScanFile is detection-only - it returns a verdict and does NOT
+        //      quarantine - so USBScanner's own quarantine stays the single actor on
+        //      the verdict. No double action.
+        if (::ShadowStrike::Core::Engine::ScanEngine::HasInstance()) {
+            using EngineVerdict = ::ShadowStrike::Core::Engine::ScanVerdict;
+            const auto engineResult =
+                ::ShadowStrike::Core::Engine::ScanEngine::Instance().QuickScanFile(widePath);
+            const bool engineMalicious = engineResult.verdict == EngineVerdict::Infected;
+            const bool engineSuspicious =
+                engineResult.verdict == EngineVerdict::Suspicious ||
+                engineResult.verdict == EngineVerdict::PUA ||
+                engineResult.verdict == EngineVerdict::Adware ||
+                engineResult.verdict == EngineVerdict::Riskware;
+            if (engineMalicious || engineSuspicious) {
+                DetectedThreat threat;
+                threat.type        = DetectionType::Heuristic;
+                threat.threatName  = engineResult.threatName.empty()
+                    ? std::string("Engine.Detection")
+                    : engineResult.threatName;
+                threat.threatFamily = engineResult.threatFamily;
+                threat.signatureId = std::to_string(engineResult.threatId);
+                threat.riskScore   = ThreatLevelToRiskScore(engineResult.severity);
+                int engineConfidence = static_cast<int>(engineResult.confidence);
+                if (engineConfidence < 0) engineConfidence = 0;
+                else if (engineConfidence > 100) engineConfidence = 100;
+                threat.confidence  = engineConfidence;
+                threat.details     = engineResult.detectionSource.empty()
+                    ? std::string("ScanEngine")
+                    : ("ScanEngine/" + engineResult.detectionSource);
+                result.threats.push_back(std::move(threat));
+                m_statistics.engineMatches.fetch_add(1, std::memory_order_relaxed);
+
+                if (engineMalicious) {
+                    result.result = FileScanResult::Infected;
+                } else if (result.result != FileScanResult::Infected) {
+                    result.result = FileScanResult::Suspicious;
+                }
+                if (result.primaryThreatName.empty()) {
+                    result.primaryThreatName = engineResult.threatName.empty()
+                        ? std::string("Engine.Detection")
+                        : engineResult.threatName;
+                }
+            }
+        }
+
         // ── Phase 5: Heuristic analysis ─────────────────────────────────────
         if (activeConfig.useHeuristics) {
             PerformHeuristicAnalysis(filePath, result);
@@ -952,6 +1012,7 @@ public:
         snap.hashMatches          = m_statistics.hashMatches.load(std::memory_order_relaxed);
         snap.signatureMatches     = m_statistics.signatureMatches.load(std::memory_order_relaxed);
         snap.yaraMatches          = m_statistics.yaraMatches.load(std::memory_order_relaxed);
+        snap.engineMatches        = m_statistics.engineMatches.load(std::memory_order_relaxed);
         snap.heuristicDetections  = m_statistics.heuristicDetections.load(std::memory_order_relaxed);
 
         for (size_t i = 0; i < m_statistics.byDetectionType.size(); ++i) {
@@ -1879,6 +1940,7 @@ void USBScanStatistics::Reset() noexcept {
     hashMatches.store(0, std::memory_order_relaxed);
     signatureMatches.store(0, std::memory_order_relaxed);
     yaraMatches.store(0, std::memory_order_relaxed);
+    engineMatches.store(0, std::memory_order_relaxed);
     heuristicDetections.store(0, std::memory_order_relaxed);
 
     for (auto& counter : byDetectionType) {
@@ -1906,6 +1968,7 @@ std::string USBScanStatisticsSnapshot::ToJson() const {
     json["hashMatches"]           = hashMatches;
     json["signatureMatches"]      = signatureMatches;
     json["yaraMatches"]           = yaraMatches;
+    json["engineMatches"]         = engineMatches;
     json["heuristicDetections"]   = heuristicDetections;
 
     auto uptimeSeconds = std::chrono::duration_cast<std::chrono::seconds>(
