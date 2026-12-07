@@ -306,7 +306,39 @@ namespace {
                 e.category = VulnerableDriverCategory::None;
                 e.description = std::wstring(L"LOLDrivers known ") + g.category + L" driver";
                 e.canBeExploited = true;
+                e.authentihash = g.authentihash;
                 m.emplace(g.sha256, std::move(e));
+            }
+            return m;
+        }();
+        return db;
+    }
+
+    // Vulnerable drivers keyed by Authenticode hash (authentihash) instead of
+    // file hash. Authentihash matching catches a renamed or re-signed variant of
+    // a known-vulnerable PE whose file SHA-256 therefore differs but whose signed
+    // content is identical -- a common BYOVD evasion. Built once from the same
+    // generated table; entries without an authentihash (12 of 2221) are absent
+    // here, and a hash shared by several samples resolves to the first (emplace).
+    // The four curated CVE seeds have no authentihash in the feed, so they appear
+    // only in the file-hash map above; their file-hash coverage is unchanged.
+    [[nodiscard]] const std::unordered_map<std::string, VulnerableDriverEntry>&
+    VulnerableDriverAuthentihashDatabase() {
+        static const std::unordered_map<std::string, VulnerableDriverEntry> db = [] {
+            std::unordered_map<std::string, VulnerableDriverEntry> m;
+            for (const auto& g : kGeneratedVulnDrivers) {
+                if (g.authentihash == nullptr || g.authentihash[0] == '\0') {
+                    continue;
+                }
+                VulnerableDriverEntry e;
+                e.sha256Hash = g.sha256;
+                e.driverName = g.name;
+                e.category = VulnerableDriverCategory::None;
+                e.description = std::wstring(L"LOLDrivers known ") + g.category +
+                                L" driver (matched by Authenticode hash)";
+                e.canBeExploited = true;
+                e.authentihash = g.authentihash;
+                m.emplace(g.authentihash, std::move(e));
             }
             return m;
         }();
@@ -899,18 +931,17 @@ public:
 
             // Check vulnerable driver database
             if (m_config.checkVulnerableDrivers) {
-                std::string sha256Lower = NarrowToLower(info.sha256Hash);
-                if (VulnerableDriverDatabase().find(sha256Lower) != VulnerableDriverDatabase().end()) {
+                if (const VulnerableDriverEntry* vulnEntry =
+                        FindVulnerableDriver(info.sha256Hash, info.authentihash)) {
                     info.isKnownVulnerable = true;
                     info.threatLevel = DriverThreatLevel::VulnerableDriver;
                     m_stats.vulnerableDriversFound.fetch_add(1, std::memory_order_relaxed);
 
-                    const auto& vulnEntry = VulnerableDriverDatabase().at(sha256Lower);
-                    info.vulnerabilities.push_back(vulnEntry.category);
-                    info.cveIds = vulnEntry.cveIds;
+                    info.vulnerabilities.push_back(vulnEntry->category);
+                    info.cveIds = vulnEntry->cveIds;
 
                     SS_LOG_WARN(LOG_CATEGORY, L"BYOVD: Vulnerable driver detected: %ls (%ls)",
-                        info.driverName.c_str(), vulnEntry.description.c_str());
+                        info.driverName.c_str(), vulnEntry->description.c_str());
                 }
             }
 
@@ -965,6 +996,32 @@ public:
         }
 
         return std::nullopt;
+    }
+
+    // Unified vulnerable-driver match from already-computed hashes: file SHA-256
+    // first (covers every entry plus the curated CVE seeds), then the Authenticode
+    // hash (authentihash), which recognises a renamed or re-signed variant of a
+    // known-vulnerable PE whose file hash therefore differs. Both arms are O(1)
+    // map lookups on hashes the caller computed once (DriverInfo), so no match
+    // site re-reads the file. Returns the matching entry or nullptr; the pointer
+    // is into a process-lifetime static map and stays valid. The authentihash arm
+    // is skipped when it is empty, so it can only ADD matches, never remove the
+    // file-hash ones (task 252).
+    [[nodiscard]] const VulnerableDriverEntry* FindVulnerableDriver(
+        const std::string& sha256Hash, const std::string& authentihash) const {
+        const std::string sha256Lower = NarrowToLower(sha256Hash);
+        const auto& byFile = VulnerableDriverDatabase();
+        if (auto it = byFile.find(sha256Lower); it != byFile.end()) {
+            return &it->second;
+        }
+        if (!authentihash.empty()) {
+            const std::string ahLower = NarrowToLower(authentihash);
+            const auto& byAuth = VulnerableDriverAuthentihashDatabase();
+            if (auto it = byAuth.find(ahLower); it != byAuth.end()) {
+                return &it->second;
+            }
+        }
+        return nullptr;
     }
 
     [[nodiscard]] std::vector<DriverInfo> GetLoadedVulnerableDrivers() const {
@@ -1022,7 +1079,7 @@ public:
 
                 // Vulnerable driver check
                 if (m_config.checkVulnerableDrivers) {
-                    if (IsVulnerableDriver(driver.sha256Hash)) {
+                    if (FindVulnerableDriver(driver.sha256Hash, driver.authentihash) != nullptr) {
                         driver.isKnownVulnerable = true;
                         result.vulnerableDrivers++;
                     }
@@ -1146,6 +1203,47 @@ private:
         }
     }
 
+    // SHA-256 Authenticode hash (authentihash) of a PE as lowercase hex, or empty
+    // on failure. This is the value LOLDrivers records as Authentihash.SHA256 and
+    // the key of the generated authentihash table, so ONLY the SHA-256 context is
+    // used: a SHA-1 fallback would compute a digest that cannot match the table,
+    // so it is deliberately not attempted. Any failure (an OS without the v2
+    // context, an unreadable file, a non-PE) yields empty and the caller matches
+    // by file hash alone. FILE_SHARE_WRITE so a file held open for writing does
+    // not read as a non-match.
+    [[nodiscard]] std::string ComputeAuthentihashHex(const std::wstring& path) const noexcept {
+        HCATADMIN hCatAdmin = nullptr;
+        static const GUID driverActionGuid = DRIVER_ACTION_VERIFY;
+        if (!CryptCATAdminAcquireContext2(&hCatAdmin, &driverActionGuid,
+                                          BCRYPT_SHA256_ALGORITHM, nullptr, 0)) {
+            return {};
+        }
+        HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            CryptCATAdminReleaseContext(hCatAdmin, 0);
+            return {};
+        }
+        BYTE hash[64] = {};
+        DWORD hashLen = sizeof(hash);
+        const BOOL ok = CryptCATAdminCalcHashFromFileHandle2(
+            hCatAdmin, hFile, &hashLen, hash, 0);
+        CloseHandle(hFile);
+        CryptCATAdminReleaseContext(hCatAdmin, 0);
+        if (!ok || hashLen == 0) {
+            return {};
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(static_cast<size_t>(hashLen) * 2);
+        for (DWORD i = 0; i < hashLen; ++i) {
+            out.push_back(kHex[(hash[i] >> 4) & 0xF]);
+            out.push_back(kHex[hash[i] & 0xF]);
+        }
+        return out;
+    }
+
     [[nodiscard]] DriverInfo GetDriverInfoInternal(const std::wstring& driverPath, uint64_t baseAddress) const {
         DriverInfo info;
 
@@ -1185,14 +1283,19 @@ private:
                     info.isWHQL = IsWHQLCertified(driverPath);
                 }
 
-                // Check vulnerable database
+                // Check vulnerable database. Compute the Authenticode hash once
+                // here, where the file hashes are already computed, and store it
+                // on the info so every later match site is a cheap lookup and no
+                // site re-reads the file (task 252).
                 if (m_config.checkVulnerableDrivers) {
-                    std::string sha256Lower = NarrowToLower(info.sha256Hash);
-                    if (VulnerableDriverDatabase().find(sha256Lower) != VulnerableDriverDatabase().end()) {
+                    if (info.authentihash.empty()) {
+                        info.authentihash = ComputeAuthentihashHex(driverPath);
+                    }
+                    if (const VulnerableDriverEntry* vulnEntry =
+                            FindVulnerableDriver(info.sha256Hash, info.authentihash)) {
                         info.isKnownVulnerable = true;
-                        const auto& vulnEntry = VulnerableDriverDatabase().at(sha256Lower);
-                        info.vulnerabilities.push_back(vulnEntry.category);
-                        info.cveIds = vulnEntry.cveIds;
+                        info.vulnerabilities.push_back(vulnEntry->category);
+                        info.cveIds = vulnEntry->cveIds;
                     }
                 }
             }

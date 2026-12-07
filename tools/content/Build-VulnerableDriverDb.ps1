@@ -10,10 +10,11 @@
   SHA-256 - the exact hash DriverAnalyzer computes for a loaded driver - plus a
   representative filename and the LOLDrivers category.
 
-  Matching stays by hash (content-based, defeats renaming). The Authentihash and
-  signing-certificate dimensions are a documented follow-up; this delivers the
-  file-hash coverage, which is what blocks the verbatim signed-driver reuse that
-  is the common BYOVD case.
+  Matching is by file SHA-256 AND by Authenticode hash (authentihash): the
+  authentihash is the SHA-256 of the PE's signed content, so it is stable across
+  re-signing and data appended after the certificate, and it catches
+  renamed/re-signed variants a flat file hash misses. The signing-certificate
+  dimension is a documented follow-up.
 
   Regenerate when LOLDrivers updates:
     .\tools\content\Build-VulnerableDriverDb.ps1 -Download
@@ -59,6 +60,7 @@ function Clean-Name([string]$raw, [string]$sha) {
 
 $seen = [System.Collections.Generic.HashSet[string]]::new()
 $rows = [System.Collections.Generic.List[string]]::new()
+$ahCount = 0
 $hexRe = '^[0-9a-f]{64}$'
 
 foreach ($d in $drivers) {
@@ -81,7 +83,18 @@ foreach ($d in $drivers) {
         elseif ($tagName) { $name = $tagName }
         $name = Clean-Name $name $sha
 
-        $rows.Add("    {`"$sha`", L`"$name`", L`"$cat`"},")
+        # Authenticode hash (authentihash): SHA-256 of the PE's signed content,
+        # stable across re-signing and data appended after the certificate, so
+        # it catches renamed/re-signed variants a file hash misses. "" when the
+        # feed carries none for this sample.
+        $ah = ''
+        if ($s.Authentihash -and $s.Authentihash.SHA256) {
+            $ah = ([string]$s.Authentihash.SHA256).ToLowerInvariant().Trim()
+            if ($ah -notmatch $hexRe) { $ah = '' }
+        }
+        if ($ah) { $ahCount++ }
+
+        $rows.Add("    {`"$sha`", L`"$name`", L`"$cat`", `"$ah`"},")
     }
 }
 
@@ -94,16 +107,18 @@ $header = @"
 // Generator:  tools/content/Build-VulnerableDriverDb.ps1
 // Generated:  $stamp (UTC)
 // Entries:    $($rows.Count) unique file SHA-256 hashes of known vulnerable and
-//             malicious drivers (BYOVD). Matching is by file hash - the same
-//             SHA-256 DriverAnalyzer computes for a loaded driver.
+//             malicious drivers (BYOVD), $ahCount of them also carrying the
+//             SHA-256 Authenticode hash (authentihash). DriverAnalyzer matches a
+//             loaded driver by file SHA-256 and by authentihash.
 // Task:       252. Regenerate with -Download when LOLDrivers updates.
 // ============================================================================
 
 namespace {
 struct GeneratedVulnDriver {
-    const char*    sha256;    // lowercase hex, 64 chars - file SHA-256
-    const wchar_t* name;      // representative sample/driver filename
-    const wchar_t* category;  // LOLDrivers category: "vulnerable" or "malicious"
+    const char*    sha256;       // lowercase hex, 64 chars - file SHA-256
+    const wchar_t* name;         // representative sample/driver filename
+    const wchar_t* category;     // LOLDrivers category: "vulnerable" or "malicious"
+    const char*    authentihash; // lowercase hex SHA-256 Authenticode hash, "" if absent
 };
 
 static constexpr GeneratedVulnDriver kGeneratedVulnDrivers[] = {

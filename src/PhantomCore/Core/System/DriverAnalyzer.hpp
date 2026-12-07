@@ -225,6 +225,10 @@ struct alignas(256) DriverInfo {
     std::string sha256Hash;
     std::string sha1Hash;
     std::string md5Hash;
+    // SHA-256 Authenticode hash (authentihash), lowercase hex, empty when it
+    // could not be computed. Populated only when vulnerable-driver checking is
+    // enabled; used to match re-signed/renamed BYOVD variants (task 252).
+    std::string authentihash;
     
     // Security assessment
     DriverThreatLevel threatLevel{ DriverThreatLevel::Unknown };
@@ -321,6 +325,10 @@ struct VulnerableDriverEntry {
     VulnerableDriverCategory category{ VulnerableDriverCategory::None };
     std::wstring description;
     bool canBeExploited{ true };
+    // SHA-256 Authenticode hash (authentihash) of the signed content, lowercase
+    // hex, empty when unknown. Matched in addition to sha256Hash so a renamed or
+    // re-signed variant of the same PE is still recognised. See task 252.
+    std::string authentihash;
 };
 
 /**
