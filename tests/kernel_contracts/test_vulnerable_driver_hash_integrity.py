@@ -79,37 +79,43 @@ _DB_ENTRY = re.compile(r'\{\s*"([0-9A-Fa-f]{64})"\s*,\s*\{\s*"([0-9A-Fa-f]{64})"
 
 
 class VulnerableDriverDatabaseConsistencyContractTests(unittest.TestCase):
-    """DriverAnalyzer's VULNERABLE_DRIVER_DATABASE keys each entry by a SHA-256 and
-    repeats that hash in the entry's own sha256Hash field. The gdrv.sys entry shipped
-    an inner field that was a placeholder (a7c452bb...f3b3f3b3...) disagreeing with its
-    key, so GetVulnerableDriverInfo returned a fabricated hash for a real detection.
-    Pin that every entry's inner hash equals its key, and that none is a placeholder."""
+    """DriverAnalyzer's vulnerable-driver database must ship only real SHA-256 hashes.
+
+    The database is built (task 252) from four curated seeds in DriverAnalyzer.cpp plus
+    the generated LOLDrivers table (VulnerableDriverData.generated.inc). The old nested
+    literal form - a map key plus a repeated inner sha256Hash that could disagree, as
+    the removed gdrv placeholder did - is gone: each entry derives both its key and its
+    sha256Hash field from a single value (seed(sha, ...) / g.sha256), so key and inner
+    cannot diverge by construction. Pin that the fragile form stays gone and that no
+    fabricated-looking hash is present in the seeds or the generated table."""
 
     @classmethod
     def setUpClass(cls):
         cls.code = _strip_c_comments(
             DRIVER_ANALYZER.read_text(encoding="utf-8", errors="surrogateescape"))
+        cls.inc = (ROOT / "src/PhantomCore/Core/System/VulnerableDriverData.generated.inc"
+                   ).read_text(encoding="utf-8", errors="surrogateescape")
 
-    def test_every_entry_inner_hash_equals_its_key(self):
-        pairs = _DB_ENTRY.findall(self.code)
-        self.assertGreaterEqual(
-            len(pairs), 4, "VULNERABLE_DRIVER_DATABASE entries were not found to check")
-        mismatched = [(k, inner) for (k, inner) in pairs if k.lower() != inner.lower()]
+    def test_no_nested_divergent_hash_form_remains(self):
+        # The {"key", {"inner", ...}} form let a placeholder inner hash disagree with
+        # its key. Each entry must now carry one hash used as both key and sha256Hash.
+        nested = _DB_ENTRY.findall(self.code)
         self.assertEqual(
-            mismatched,
-            [],
-            "a VULNERABLE_DRIVER_DATABASE entry's inner sha256Hash disagrees with its map "
-            "key - a placeholder/fabricated hash shipped in a live detection table. "
-            "Offender(s): " + str(mismatched),
-        )
+            nested, [],
+            "the nested key+inner-hash form is back in DriverAnalyzer; it allowed a "
+            "placeholder inner hash to disagree with its key (the removed gdrv "
+            "fabrication). Offender(s): " + str(nested))
 
     def test_no_fabricated_run_in_database_hashes(self):
         offenders = [
-            h for h in re.findall(r'"([0-9A-Fa-f]{64})"', self.code)
+            h for h in (re.findall(r'"([0-9A-Fa-f]{64})"', self.code)
+                        + re.findall(r'"([0-9A-Fa-f]{64})"', self.inc))
             if _FABRICATED_RUN.search(h)
         ]
         self.assertEqual(
-            offenders, [], "fabricated-pattern hash in DriverAnalyzer: " + str(offenders))
+            offenders, [],
+            "fabricated-pattern hash in the vulnerable-driver database (curated seed or "
+            "generated table): " + str(offenders))
 
 
 if __name__ == "__main__":

@@ -108,6 +108,11 @@
 
 namespace fs = std::filesystem;
 
+// Build-time BYOVD ingestion (task 252): the known vulnerable/malicious driver
+// file SHA-256 hashes from LOLDrivers (Apache-2.0), generated into a compiled-in
+// table by tools/content/Build-VulnerableDriverDb.ps1. Provides kGeneratedVulnDrivers.
+#include "VulnerableDriverData.generated.inc"
+
 namespace ShadowStrike {
 namespace Core {
 namespace System {
@@ -245,62 +250,68 @@ namespace {
     /// @brief Maximum expected driver count for validation
     constexpr uint32_t MAX_EXPECTED_DRIVERS = 4096;
 
-    // Known vulnerable drivers (LOLDrivers - Living Off the Land Drivers)
-    // These are legitimate drivers with known vulnerabilities exploited for BYOVD attacks
-    const std::unordered_map<std::string, VulnerableDriverEntry> VULNERABLE_DRIVER_DATABASE = {
-        // Capcom.sys - Arbitrary kernel code execution
-        {
-            "c1d5cf8c43e7679b782630e93f5e6420ca1749a7663159a581b87a8fa3a429c0",
-            {
-                "c1d5cf8c43e7679b782630e93f5e6420ca1749a7663159a581b87a8fa3a429c0",
-                L"Capcom.sys",
-                L"Capcom",
-                { L"CVE-2016-9892" },
-                VulnerableDriverCategory::CodeExecution,
-                L"Arbitrary kernel code execution via IOCTL",
-                true
+    // Known vulnerable/malicious drivers (BYOVD), keyed by file SHA-256.
+    //
+    // Four curated entries below carry full CVE/primitive metadata; the bulk is
+    // ingested from LOLDrivers at build time (task 252,
+    // tools/content/Build-VulnerableDriverDb.ps1 -> VulnerableDriverData.generated.inc).
+    // Built once and shared. emplace() does not overwrite, so a curated entry wins
+    // on any hash collision; and because LOLDrivers may list a different sample hash
+    // for a curated driver, the curated hashes are seeded explicitly and never dropped.
+    [[nodiscard]] const std::unordered_map<std::string, VulnerableDriverEntry>&
+    VulnerableDriverDatabase() {
+        static const std::unordered_map<std::string, VulnerableDriverEntry> db = [] {
+            constexpr size_t kGenCount =
+                sizeof(kGeneratedVulnDrivers) / sizeof(kGeneratedVulnDrivers[0]);
+            std::unordered_map<std::string, VulnerableDriverEntry> m;
+            m.reserve(kGenCount + 8);
+
+            auto seed = [&m](const char* sha, const wchar_t* name, const wchar_t* vendor,
+                             std::vector<std::wstring> cves, VulnerableDriverCategory cat,
+                             const wchar_t* desc) {
+                VulnerableDriverEntry e;
+                e.sha256Hash = sha;
+                e.driverName = name;
+                e.vendor = vendor;
+                e.cveIds = std::move(cves);
+                e.category = cat;
+                e.description = desc;
+                e.canBeExploited = true;
+                m.emplace(sha, std::move(e));
+            };
+            seed("c1d5cf8c43e7679b782630e93f5e6420ca1749a7663159a581b87a8fa3a429c0",
+                 L"Capcom.sys", L"Capcom", { L"CVE-2016-9892" },
+                 VulnerableDriverCategory::CodeExecution,
+                 L"Arbitrary kernel code execution via IOCTL");
+            seed("01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd",
+                 L"RTCore64.sys", L"MSI", { L"CVE-2019-16098" },
+                 VulnerableDriverCategory::ArbitraryWrite,
+                 L"Arbitrary kernel memory read/write");
+            seed("0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5",
+                 L"DBUtil_2_3.sys", L"Dell", { L"CVE-2021-21551" },
+                 VulnerableDriverCategory::ArbitraryWrite,
+                 L"Kernel memory corruption vulnerability");
+            seed("31f4cfb4c71da44120752721103a16512e1c0c2b04108e285a14ff3a1b90e2e0",
+                 L"gdrv.sys", L"Gigabyte", { L"CVE-2018-19320" },
+                 VulnerableDriverCategory::ArbitraryWrite,
+                 L"Read/write kernel memory");
+
+            // LOLDrivers ingestion (task 252). The sub-category primitive is not in
+            // the feed per-driver, so category stays None; detection is by hash and
+            // the threat level is VulnerableDriver regardless.
+            for (const auto& g : kGeneratedVulnDrivers) {
+                VulnerableDriverEntry e;
+                e.sha256Hash = g.sha256;
+                e.driverName = g.name;
+                e.category = VulnerableDriverCategory::None;
+                e.description = std::wstring(L"LOLDrivers known ") + g.category + L" driver";
+                e.canBeExploited = true;
+                m.emplace(g.sha256, std::move(e));
             }
-        },
-        // RTCore64.sys - MSI Afterburner
-        {
-            "01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd",
-            {
-                "01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd",
-                L"RTCore64.sys",
-                L"MSI",
-                { L"CVE-2019-16098" },
-                VulnerableDriverCategory::ArbitraryWrite,
-                L"Arbitrary kernel memory read/write",
-                true
-            }
-        },
-        // DBUtil_2_3.sys - Dell BIOS utility
-        {
-            "0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5",
-            {
-                "0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5",
-                L"DBUtil_2_3.sys",
-                L"Dell",
-                { L"CVE-2021-21551" },
-                VulnerableDriverCategory::ArbitraryWrite,
-                L"Kernel memory corruption vulnerability",
-                true
-            }
-        },
-        // gdrv.sys - Gigabyte driver
-        {
-            "31f4cfb4c71da44120752721103a16512e1c0c2b04108e285a14ff3a1b90e2e0",
-            {
-                "31f4cfb4c71da44120752721103a16512e1c0c2b04108e285a14ff3a1b90e2e0",
-                L"gdrv.sys",
-                L"Gigabyte",
-                { L"CVE-2018-19320" },
-                VulnerableDriverCategory::ArbitraryWrite,
-                L"Read/write kernel memory",
-                true
-            }
-        }
-    };
+            return m;
+        }();
+        return db;
+    }
 
     // Microsoft-signed driver thumbprints (SHA1 of certificate)
     const std::unordered_set<std::wstring> MICROSOFT_CERT_THUMBPRINTS = {
@@ -889,12 +900,12 @@ public:
             // Check vulnerable driver database
             if (m_config.checkVulnerableDrivers) {
                 std::string sha256Lower = NarrowToLower(info.sha256Hash);
-                if (VULNERABLE_DRIVER_DATABASE.find(sha256Lower) != VULNERABLE_DRIVER_DATABASE.end()) {
+                if (VulnerableDriverDatabase().find(sha256Lower) != VulnerableDriverDatabase().end()) {
                     info.isKnownVulnerable = true;
                     info.threatLevel = DriverThreatLevel::VulnerableDriver;
                     m_stats.vulnerableDriversFound.fetch_add(1, std::memory_order_relaxed);
 
-                    const auto& vulnEntry = VULNERABLE_DRIVER_DATABASE.at(sha256Lower);
+                    const auto& vulnEntry = VulnerableDriverDatabase().at(sha256Lower);
                     info.vulnerabilities.push_back(vulnEntry.category);
                     info.cveIds = vulnEntry.cveIds;
 
@@ -940,16 +951,16 @@ public:
 
     [[nodiscard]] bool IsVulnerableDriver(const std::string& sha256Hash) const {
         std::string sha256Lower = NarrowToLower(sha256Hash);
-        return VULNERABLE_DRIVER_DATABASE.find(sha256Lower) != VULNERABLE_DRIVER_DATABASE.end();
+        return VulnerableDriverDatabase().find(sha256Lower) != VulnerableDriverDatabase().end();
     }
 
     [[nodiscard]] std::optional<VulnerableDriverEntry> GetVulnerableDriverInfo(
         const std::string& sha256Hash) const {
 
         std::string sha256Lower = NarrowToLower(sha256Hash);
-        auto it = VULNERABLE_DRIVER_DATABASE.find(sha256Lower);
+        auto it = VulnerableDriverDatabase().find(sha256Lower);
 
-        if (it != VULNERABLE_DRIVER_DATABASE.end()) {
+        if (it != VulnerableDriverDatabase().end()) {
             return it->second;
         }
 
@@ -1177,9 +1188,9 @@ private:
                 // Check vulnerable database
                 if (m_config.checkVulnerableDrivers) {
                     std::string sha256Lower = NarrowToLower(info.sha256Hash);
-                    if (VULNERABLE_DRIVER_DATABASE.find(sha256Lower) != VULNERABLE_DRIVER_DATABASE.end()) {
+                    if (VulnerableDriverDatabase().find(sha256Lower) != VulnerableDriverDatabase().end()) {
                         info.isKnownVulnerable = true;
-                        const auto& vulnEntry = VULNERABLE_DRIVER_DATABASE.at(sha256Lower);
+                        const auto& vulnEntry = VulnerableDriverDatabase().at(sha256Lower);
                         info.vulnerabilities.push_back(vulnEntry.category);
                         info.cveIds = vulnEntry.cveIds;
                     }
