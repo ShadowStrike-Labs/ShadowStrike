@@ -1,4 +1,4 @@
-﻿/*
+/*
  * ShadowStrike - Enterprise NGAV/EDR Platform
  * Copyright (C) 2026 ShadowStrike Security
  *
@@ -27,6 +27,7 @@
 #include "ThreatIntelDatabase.hpp"
 #include "ThreatIntelIOCManager.hpp"
 #include "ThreatIntelFormat.hpp"  // For Format:: utilities
+#include "NetworkWarninglist.hpp" // Known-good infrastructure (task 253)
 #include "../Utils/StringUtils.hpp"
 #include "../Utils/HashUtils.hpp"
 #include "../Utils/Base64Utils.hpp"
@@ -4930,6 +4931,26 @@ bool ThreatIntelImporter::ValidateEntry(IOCEntry& entry, const ImportOptions& op
     if (options.validationLevel == ValidationLevel::None) return true;
     
     if (entry.type == IOCType::Reserved) return false;
+
+    // Known-good network infrastructure is not an actionable IOC (task 253). A
+    // feed that lists a private/reserved IP or a public DNS resolver as malicious
+    // is a data-quality error, and matching it would fire on benign traffic that
+    // every endpoint generates (its own LAN, 8.8.8.8), so drop it at ingestion
+    // before it can reach the match path. This narrows IOC input to what is
+    // actionable; it does not weaken behavioural detection, and it does not touch
+    // cloud/CDN ranges (where real C2 lives). Gated by validationLevel above, so a
+    // caller may opt out with ValidationLevel::None.
+    if (entry.type == IOCType::IPv4) {
+        const auto& ip = entry.value.ipv4;
+        if (Warninglist::ClassifyIpv4Octets(ip.octets[0], ip.octets[1],
+                                            ip.octets[2], ip.octets[3]) != nullptr) {
+            return false;
+        }
+    } else if (entry.type == IOCType::IPv6) {
+        if (Warninglist::ClassifyIpv6(entry.value.ipv6.address.data()) != nullptr) {
+            return false;
+        }
+    }
     
     // Check allowed types
     if (!options.allowedIOCTypes.empty()) {
