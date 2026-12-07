@@ -2237,8 +2237,17 @@ private:
             // and trust consumers fail closed on it (task 373).
             m_stats.catalogLookupFailed++;
             m_stats.catalogLookupLastError.store(lookupError, std::memory_order_relaxed);
-            SS_LOG_INFO(LOG_CATEGORY, L"Catalog lookup failed at %hs (Win32 %lu), no verdict: %ls",
+            // The failing call reports its code through GetLastError OR as an HRESULT
+            // (CalcHashFromFileHandle2 refusing a non-PE gives 0x800700C1,
+            // HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT)), so this value is not always a
+            // Win32 code. Log it as a generic code in decimal AND hex so an HRESULT
+            // (high bit set) is legible rather than a meaningless large decimal -- the
+            // 1.0.127 run's unexplained 2388525566 was 0x8E5E01FE read as "Win32"
+            // (task 373).
+            SS_LOG_INFO(LOG_CATEGORY,
+                        L"Catalog lookup failed at %hs (code %lu / 0x%08lX), no verdict: %ls",
                         CatalogLookupStepName(failedStep),
+                        static_cast<unsigned long>(lookupError),
                         static_cast<unsigned long>(lookupError), filePath.c_str());
             result.result = SignatureValidationResult::Error;
             result.errorMessage = "Catalog lookup failed";

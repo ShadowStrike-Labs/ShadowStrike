@@ -66,16 +66,29 @@ class CatalogLookupStepAttributionContractTests(unittest.TestCase):
             r"failedAt\(CatalogLookupStep::EnumCatalog\);",
             "an enumeration miss must record a step only when it is a failure")
 
-    def test_the_failure_line_names_the_step(self):
+    def test_the_failure_line_names_the_step_and_prints_a_hex_code(self):
         # assertTrue, not assertIn: a failing assertIn against this ~200 KB source
         # prints all of it.
         self.assertTrue(
-            'L"Catalog lookup failed at %hs (Win32 %lu), no verdict: %ls"' in self.src,
+            'L"Catalog lookup failed at %hs (code %lu / 0x%08lX), no verdict: %ls"' in self.src,
             "the catalog failure line does not name the failing step")
+        # The code is printed in hex as well as decimal, because it is not always a
+        # Win32 code: CryptCATAdminCalcHashFromFileHandle2 refusing a non-PE returns an
+        # HRESULT (0x800700C1), and the 1.0.127 run's unexplained 2388525566 was the
+        # HRESULT 0x8E5E01FE read as a "Win32" decimal (task 373).
+        self.assertIn(
+            "0x%08lX", self.src,
+            "the catalog failure code is not printed in hex, so an HRESULT value "
+            "stays an unreadable large decimal")
+        self.assertNotIn(
+            'L"Catalog lookup failed at %hs (Win32 %lu),', self.src,
+            "the catalog failure line still mislabels the code as a Win32 decimal only")
         self.assertTrue(
             re.search(r"CatalogLookupStepName\(failedStep\),\s*"
+                      r"static_cast<unsigned long>\(lookupError\),\s*"
                       r"static_cast<unsigned long>\(lookupError\)", self.src),
-            "the step name is not passed in the position the format expects")
+            "the step name and the decimal+hex code are not passed in the positions "
+            "the format expects")
 
 
 if __name__ == "__main__":
