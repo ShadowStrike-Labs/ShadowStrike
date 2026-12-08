@@ -594,7 +594,10 @@ TEST(ThreatIntelImporterStrings, AStringImportDetectsTheFormatAndStoresTheEntrie
     ThreatIntelDatabase db;
     ASSERT_TRUE(db.Open((dir.path / "memory.tidb").wstring()));
     ThreatIntelImporter importer;
-    const auto result = importer.ImportFromString(db, "evil-seven.example\n192.0.2.44\n", ImportOptions{});
+    // Routable IP, deliberately NOT an RFC5737 TEST-NET address: the IOC
+    // warninglist (task 253) drops documentation/reserved ranges at import, so a
+    // reserved placeholder here would be skipped and the count would be 1.
+    const auto result = importer.ImportFromString(db, "evil-seven.example\n45.33.32.156\n", ImportOptions{});
     ASSERT_TRUE(result.success) << result.errorMessage;
     EXPECT_EQ(result.totalImported, 2u);
     EXPECT_TRUE(db.FindString("evil-seven.example").has_value());
@@ -624,7 +627,9 @@ TEST(ThreatIntelImporterStrings, AnImportedDomainIsFoundByTheManagerAfterAReopen
         ThreatIntelImporter importer;
         ImportOptions options;
         options.format = ImportFormat::PlainText;
-        std::istringstream input("WWW.Evil-Five.example\n198.51.100.9\n");
+        // Routable IP, not an RFC5737 TEST-NET address: the IOC warninglist
+        // (task 253) drops reserved/documentation ranges at import.
+        std::istringstream input("WWW.Evil-Five.example\n45.33.32.44\n");
         const auto result = importer.ImportFromStream(db, input, options, nullptr);
         ASSERT_TRUE(result.success) << result.errorMessage;
         EXPECT_EQ(result.totalImported, 2u) << "the domain was skipped";
