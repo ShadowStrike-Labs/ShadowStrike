@@ -89,6 +89,7 @@
 #include <objbase.h>
 #include <iphlpapi.h>
 #include <atomic>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "iphlpapi.lib")
@@ -2234,7 +2235,7 @@ std::string WiFiConnectionInfo::ToJson() const {
     j["bytesSent"] = bytesSent;
     j["bytesReceived"] = bytesReceived;
     if (isConnected) {
-        j["network"] = nlohmann::json::parse(network.ToJson(), nullptr, false);
+        j["network"] = Utils::JSON::ParseObjectOrError(network.ToJson(), "network");
     }
     return j.dump();
 }

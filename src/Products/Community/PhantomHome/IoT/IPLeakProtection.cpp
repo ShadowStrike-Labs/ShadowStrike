@@ -65,6 +65,7 @@
 #include <cmath>
 #include <unordered_set>
 #include <atomic>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Iphlpapi.lib")
@@ -554,7 +555,7 @@ std::string IPLeakDetectionResult::ToJson() const {
 
     json dnsArray = json::array();
     for (const auto& dns : dnsServers) {
-        dnsArray.push_back(json::parse(dns.ToJson()));
+        dnsArray.push_back(Utils::JSON::ParseObjectOrError(dns.ToJson(), "dns"));
     }
     j["dnsServers"] = dnsArray;
 

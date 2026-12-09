@@ -549,9 +549,9 @@ std::string ProfileDefinition::ToJson() const
         j["profileType"] = std::string(GetSystemProfileName(profileType));
         j["customName"] = customName;
         j["description"] = description;
-        j["resources"] = Json::parse(resources.ToJson());
-        j["scan"] = Json::parse(scan.ToJson());
-        j["notifications"] = Json::parse(notifications.ToJson());
+        j["resources"] = Utils::JSON::ParseObjectOrError(resources.ToJson(), "resources");
+        j["scan"] = Utils::JSON::ParseObjectOrError(scan.ToJson(), "scan");
+        j["notifications"] = Utils::JSON::ParseObjectOrError(notifications.ToJson(), "notifications");
         j["isBuiltIn"] = isBuiltIn;
         j["isReadOnly"] = isReadOnly;
 

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * ShadowStrike - Enterprise NGAV/EDR Platform
  * Copyright (C) 2026 ShadowStrike Security
  *
@@ -2238,7 +2238,7 @@ void DNSLeakProtection::ResetStatistics() {
 
     j["eventId"] = eventId;
     j["leakType"] = static_cast<int>(leakType);
-    j["query"] = Json::parse(query.ToJson());
+    j["query"] = Utils::JSON::ParseObjectOrError(query.ToJson(), "query");
     j["expectedServer"] = expectedServer;
     j["actualServer"] = actualServer;
     j["vpnActive"] = vpnActive;

@@ -98,6 +98,7 @@
 // ============================================================================
 #include <nlohmann/json.hpp>
 #include <atomic>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 namespace ShadowStrike {
 namespace IoT {
@@ -531,7 +532,7 @@ std::string WirelessNetworkInfo::ToJson() const {
 std::string UPnPInfo::ToJson() const {
     std::vector<nlohmann::json> mappingsJson;
     for (const auto& mapping : portMappings) {
-        mappingsJson.push_back(nlohmann::json::parse(mapping.ToJson()));
+        mappingsJson.push_back(Utils::JSON::ParseObjectOrError(mapping.ToJson(), "mapping"));
     }
 
     nlohmann::json j = {
@@ -551,17 +552,17 @@ std::string UPnPInfo::ToJson() const {
 std::string RouterSecurityReport::ToJson() const {
     std::vector<nlohmann::json> issuesJson;
     for (const auto& issue : securityIssues) {
-        issuesJson.push_back(nlohmann::json::parse(issue.ToJson()));
+        issuesJson.push_back(Utils::JSON::ParseObjectOrError(issue.ToJson(), "issue"));
     }
 
     std::vector<nlohmann::json> wirelessJson;
     for (const auto& net : wirelessNetworks) {
-        wirelessJson.push_back(nlohmann::json::parse(net.ToJson()));
+        wirelessJson.push_back(Utils::JSON::ParseObjectOrError(net.ToJson(), "net"));
     }
 
     std::vector<nlohmann::json> rulesJson;
     for (const auto& rule : portForwardRules) {
-        rulesJson.push_back(nlohmann::json::parse(rule.ToJson()));
+        rulesJson.push_back(Utils::JSON::ParseObjectOrError(rule.ToJson(), "rule"));
     }
 
     nlohmann::json j = {
@@ -574,7 +575,7 @@ std::string RouterSecurityReport::ToJson() const {
         {"securityScore", securityScore},
         {"overallRisk", GetSecurityRiskLevelName(overallRisk).data()},
         {"defaultCredsFound", defaultCredsFound},
-        {"upnpInfo", nlohmann::json::parse(upnpInfo.ToJson())},
+        {"upnpInfo", Utils::JSON::ParseObjectOrError(upnpInfo.ToJson(), "upnpInfo")},
         {"wanAdminAccess", wanAdminAccess},
         {"telnetEnabled", telnetEnabled},
         {"httpAdminOnly", httpAdminOnly},

@@ -1014,8 +1014,8 @@ void ExtractMimeContent(
     nlohmann::json j;
     j["eventId"] = eventId;
     j["eventType"] = std::string(GetMessageEventName(eventType));
-    j["folder"] = nlohmann::json::parse(folder.ToJson());
-    j["message"] = nlohmann::json::parse(message.ToJson());
+    j["folder"] = Utils::JSON::ParseObjectOrError(folder.ToJson(), "folder");
+    j["message"] = Utils::JSON::ParseObjectOrError(message.ToJson(), "message");
     j["actionTaken"] = std::string(GetThunderbirdScanActionName(actionTaken));
     j["timestamp"] = system_clock::to_time_t(timestamp);
     return j.dump();

@@ -31,6 +31,7 @@
 #include <sstream>
 #include <iomanip>
 #include <nlohmann/json.hpp>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 // Link with Psapi.lib
 #pragma comment(lib, "Psapi.lib")
@@ -202,7 +203,7 @@ namespace ShadowStrike {
 
             try {
                 nlohmann::json j;
-                j["stats"] = nlohmann::json::parse(m_currentStats.ToJson());
+                j["stats"] = Utils::JSON::ParseObjectOrError(m_currentStats.ToJson(), "m_currentStats");
 
                 auto now = std::chrono::steady_clock::now();
                 auto heartbeatAge = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastHeartbeat).count();

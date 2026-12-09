@@ -364,7 +364,7 @@ using Json = Utils::JSON::Json;
 
     Json artifactsArray = Json::array();
     for (const auto& artifact : this->artifacts) {
-        artifactsArray.push_back(Json::parse(artifact.ToJson()));
+        artifactsArray.push_back(Utils::JSON::ParseObjectOrError(artifact.ToJson(), "artifact"));
     }
     j["artifacts"] = artifactsArray;
 

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * ShadowStrike - Enterprise NGAV/EDR Platform
  * Copyright (C) 2026 ShadowStrike Security
  *
@@ -52,6 +52,7 @@
 #include <cmath>
 #include <thread>
 #include <vector>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -248,12 +249,12 @@ std::string GeofenceRegion::ToJson() const {
     j["name"] = name;
     j["description"] = description;
     j["shape"] = static_cast<int>(shape);
-    j["center"] = json::parse(center.ToJson());
+    j["center"] = Utils::JSON::ParseObjectOrError(center.ToJson(), "center");
     j["radiusMeters"] = radiusMeters;
 
     json boundariesArray = json::array();
     for (const auto& boundary : boundaries) {
-        boundariesArray.push_back(json::parse(boundary.ToJson()));
+        boundariesArray.push_back(Utils::JSON::ParseObjectOrError(boundary.ToJson(), "boundary"));
     }
     j["boundaries"] = boundariesArray;
 
@@ -318,7 +319,7 @@ std::string MockRoute::ToJson() const {
 
     json waypointsArray = json::array();
     for (const auto& waypoint : waypoints) {
-        waypointsArray.push_back(json::parse(waypoint.ToJson()));
+        waypointsArray.push_back(Utils::JSON::ParseObjectOrError(waypoint.ToJson(), "waypoint"));
     }
     j["waypoints"] = waypointsArray;
 

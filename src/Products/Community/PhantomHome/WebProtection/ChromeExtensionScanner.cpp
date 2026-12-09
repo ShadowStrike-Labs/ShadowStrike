@@ -49,6 +49,7 @@
 #include <iomanip>
 #include <numeric>
 #include <shlobj.h>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 #pragma comment(lib, "Shell32.lib")
 
@@ -1613,7 +1614,7 @@ std::string ManifestInfo::ToJson() const {
 
     json csArray = json::array();
     for (const auto& cs : contentScripts) {
-        csArray.push_back(json::parse(cs.ToJson()));
+        csArray.push_back(Utils::JSON::ParseObjectOrError(cs.ToJson(), "cs"));
     }
     j["contentScripts"] = csArray;
 
@@ -1653,7 +1654,7 @@ std::string ExtensionInfo::ToJson() const {
     j["isMalicious"] = isMalicious;
     j["isEnabled"] = isEnabled;
     j["webStoreUrl"] = webStoreUrl;
-    j["manifest"] = json::parse(manifest.ToJson());
+    j["manifest"] = Utils::JSON::ParseObjectOrError(manifest.ToJson(), "manifest");
 
     json hashesObj = json::object();
     for (const auto& [file, hash] : fileHashes) {
@@ -1669,11 +1670,11 @@ bool ExtensionScanResult::IsClean() const noexcept {
 
 std::string ExtensionScanResult::ToJson() const {
     json j;
-    j["info"] = json::parse(info.ToJson());
+    j["info"] = Utils::JSON::ParseObjectOrError(info.ToJson(), "info");
     j["verdict"] = std::string(GetExtensionVerdictName(verdict));
     j["riskLevel"] = std::string(GetExtensionRiskLevelName(riskLevel));
     j["riskScore"] = riskScore;
-    j["codeAnalysis"] = json::parse(codeAnalysis.ToJson());
+    j["codeAnalysis"] = Utils::JSON::ParseObjectOrError(codeAnalysis.ToJson(), "codeAnalysis");
     j["dangerousPermissionsCount"] = dangerousPermissionsCount;
     j["criticalPermissionsCount"] = criticalPermissionsCount;
     j["issues"] = issues;

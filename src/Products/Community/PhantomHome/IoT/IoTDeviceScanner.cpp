@@ -2464,13 +2464,13 @@ void IoTScanStatistics::Reset() noexcept {
 
     Json servicesArray = Json::array();
     for (const auto& svc : services) {
-        servicesArray.push_back(Json::parse(svc.ToJson()));
+        servicesArray.push_back(Utils::JSON::ParseObjectOrError(svc.ToJson(), "svc"));
     }
     j["services"] = servicesArray;
 
     Json cvesArray = Json::array();
     for (const auto& cve : cves) {
-        cvesArray.push_back(Json::parse(cve.ToJson()));
+        cvesArray.push_back(Utils::JSON::ParseObjectOrError(cve.ToJson(), "cve"));
     }
     j["cves"] = cvesArray;
 

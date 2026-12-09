@@ -61,6 +61,7 @@
 
 // JSON library
 #include <nlohmann/json.hpp>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 namespace ShadowStrike {
 namespace WebBrowser {
@@ -1264,7 +1265,7 @@ public:
 
     [[nodiscard]] std::string ExportReport() const {
         json report;
-        report["statistics"] = json::parse(GetStatistics().ToJson());
+        report["statistics"] = Utils::JSON::ParseObjectOrError(GetStatistics().ToJson(), "GetStatistics()");
         {
             std::shared_lock lock(m_mutex);
             report["ruleCount"] = m_rules.size();

@@ -57,6 +57,7 @@
 
 // JSON library
 #include <nlohmann/json.hpp>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 namespace ShadowStrike {
 namespace WebBrowser {
@@ -243,7 +244,7 @@ std::string BatchLookupResult::ToJson() const {
 
     json resultsArray = json::array();
     for (const auto& r : results) {
-        resultsArray.push_back(json::parse(r.ToJson()));
+        resultsArray.push_back(Utils::JSON::ParseObjectOrError(r.ToJson(), "r"));
     }
     j["results"] = resultsArray;
 

@@ -34,6 +34,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 #pragma comment(lib, "Psapi.lib")
 #pragma comment(lib, "wintrust.lib")
@@ -3506,7 +3507,7 @@ std::string BrowserMinerInfo::ToJson() const {
     json["coresUsed"] = coresUsed;
     json["throttlePercent"] = throttlePercent;
     json["minerLibrary"] = minerLibrary;
-    json["poolConnection"] = nlohmann::json::parse(poolConnection.ToJson());
+    json["poolConnection"] = Utils::JSON::ParseObjectOrError(poolConnection.ToJson(), "poolConnection");
     return json.dump(2);
 }
 
@@ -3528,11 +3529,11 @@ std::string MinerDetectionResult::ToJson() const {
     json["severity"] = static_cast<int>(severity);
     json["confidenceScore"] = confidenceScore;
     json["threatScore"] = threatScore;
-    json["processInfo"] = nlohmann::json::parse(processInfo.ToJson());
+    json["processInfo"] = Utils::JSON::ParseObjectOrError(processInfo.ToJson(), "processInfo");
     if (browserInfo.has_value()) {
         json["browserInfo"] = nlohmann::json::parse(browserInfo->ToJson());
     }
-    json["resourceStats"] = nlohmann::json::parse(resourceStats.ToJson());
+    json["resourceStats"] = Utils::JSON::ParseObjectOrError(resourceStats.ToJson(), "resourceStats");
     json["poolAddresses"] = poolAddresses;
     // Redact wallet addresses — may constitute financial PII in enterprise environments
     {

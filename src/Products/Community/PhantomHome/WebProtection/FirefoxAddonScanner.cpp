@@ -49,6 +49,7 @@
 #include <cmath>
 #include <iomanip>
 #include <shlobj.h>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 #pragma comment(lib, "Shell32.lib")
 
@@ -2090,7 +2091,7 @@ std::string FirefoxManifest::ToJson() const {
 
     json csArray = json::array();
     for (const auto& cs : contentScripts) {
-        csArray.push_back(json::parse(cs.ToJson()));
+        csArray.push_back(Utils::JSON::ParseObjectOrError(cs.ToJson(), "cs"));
     }
     j["contentScripts"] = csArray;
     j["backgroundScripts"] = backgroundScripts;
@@ -2142,8 +2143,8 @@ std::string FirefoxAddonInfo::ToJson() const {
     j["isBuiltIn"] = isBuiltIn;
     j["xpiHash"] = xpiHash;
     j["amoUrl"] = amoUrl;
-    j["manifest"] = json::parse(manifest.ToJson());
-    j["signature"] = json::parse(signature.ToJson());
+    j["manifest"] = Utils::JSON::ParseObjectOrError(manifest.ToJson(), "manifest");
+    j["signature"] = Utils::JSON::ParseObjectOrError(signature.ToJson(), "signature");
     return j.dump();
 }
 
@@ -2153,11 +2154,11 @@ bool AddonScanResult::IsClean() const noexcept {
 
 std::string AddonScanResult::ToJson() const {
     json j;
-    j["info"] = json::parse(info.ToJson());
+    j["info"] = Utils::JSON::ParseObjectOrError(info.ToJson(), "info");
     j["verdict"] = std::string(GetAddonVerdictName(verdict));
     j["riskLevel"] = std::string(GetAddonRiskLevelName(riskLevel));
     j["riskScore"] = riskScore;
-    j["codeAnalysis"] = json::parse(codeAnalysis.ToJson());
+    j["codeAnalysis"] = Utils::JSON::ParseObjectOrError(codeAnalysis.ToJson(), "codeAnalysis");
     j["dangerousPermissionsCount"] = dangerousPermissionsCount;
     j["issues"] = issues;
     j["recommendations"] = recommendations;

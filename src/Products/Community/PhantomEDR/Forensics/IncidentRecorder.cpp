@@ -1569,7 +1569,7 @@ void IncidentRecorder::UpdateProcessEnd(uint32_t processId, uint64_t endTime) {
     Json j = Json::array();
 
     for (const auto& incident : result.incidents) {
-        j.push_back(Json::parse(incident.ToJson()));
+        j.push_back(Utils::JSON::ParseObjectOrError(incident.ToJson(), "incident"));
     }
 
     return j.dump(2);
@@ -1626,7 +1626,7 @@ void IncidentRecorder::UpdateProcessEnd(uint32_t processId, uint64_t endTime) {
     report["events"] = Json::array();
 
     for (const auto& evt : events) {
-        report["events"].push_back(Json::parse(evt.ToJson()));
+        report["events"].push_back(Utils::JSON::ParseObjectOrError(evt.ToJson(), "evt"));
     }
 
     report["generated_at"] = std::chrono::system_clock::now().time_since_epoch().count();

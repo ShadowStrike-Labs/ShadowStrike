@@ -1,4 +1,4 @@
-﻿/*
+/*
  * ShadowStrike - Enterprise NGAV/EDR Platform
  * Copyright (C) 2026 ShadowStrike Security
  *
@@ -2446,7 +2446,7 @@ void IPLeakProtection::ResetStatistics() {
 
     j["eventId"] = eventId;
     j["leakType"] = static_cast<int>(leakType);
-    j["leakedIP"] = Json::parse(leakedIP.ToJson());
+    j["leakedIP"] = Utils::JSON::ParseObjectOrError(leakedIP.ToJson(), "leakedIP");
     j["expectedIP"] = expectedIP;
     j["detectionMethod"] = detectionMethod;
     j["processId"] = processId;

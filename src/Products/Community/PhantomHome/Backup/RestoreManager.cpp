@@ -2068,7 +2068,7 @@ std::string RestoreResult::ToJson() const {
 
     Utils::JSON::Json jConflicts = Utils::JSON::Json::array();
     for (const auto& c : conflicts) {
-        jConflicts.push_back(Utils::JSON::Json::parse(c.ToJson()));
+        jConflicts.push_back(Utils::JSON::ParseObjectOrError(c.ToJson(), "c"));
     }
     j["conflicts"] = jConflicts;
     return j.dump();

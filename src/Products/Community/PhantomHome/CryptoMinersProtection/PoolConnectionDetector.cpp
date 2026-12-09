@@ -51,6 +51,7 @@
 #include <vector>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include "PhantomCore/Utils/JSONUtils.hpp"
 
 namespace ShadowStrike::CryptoMiners {
 
@@ -2566,10 +2567,10 @@ std::string StratumMessage::ToJson() const {
 }
 
 std::string PoolDetectionResult::ToJson() const {
-    Json connectionJson = Json::parse(connectionInfo.ToJson(), nullptr, false);
-    if (connectionJson.is_discarded()) {
-        connectionJson = Json::object();
-    }
+    // ParseObjectOrError never yields a discarded value - on a malformed
+    // sub-object it returns a visible {"__jsonError"} marker - so the embedded
+    // connection object records the failure rather than silently becoming empty.
+    Json connectionJson = Utils::JSON::ParseObjectOrError(connectionInfo.ToJson(), "connectionInfo");
 
     Json json = {
         {"detectionId", detectionId},
