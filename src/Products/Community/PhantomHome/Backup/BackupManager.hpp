@@ -836,6 +836,17 @@ private:
 /// @brief Format bytes to human readable
 [[nodiscard]] std::string FormatBytes(uint64_t bytes);
 
+/// @brief Space a new backup may use, in bytes (task 304). Pure, so the
+/// pre-flight capacity decision is unit-testable without a live vault.
+/// @param volumeFreeBytes Free space on the vault's volume.
+/// @param maxSize Configured logical cap for the vault (0 = unlimited).
+/// @param usedSize Bytes the vault already holds against that cap.
+/// @return The smaller of the volume free space and the remaining logical cap;
+///         just the volume free space when uncapped. Never underflows.
+[[nodiscard]] uint64_t VaultAvailableBytes(uint64_t volumeFreeBytes,
+                                           uint64_t maxSize,
+                                           uint64_t usedSize) noexcept;
+
 }  // namespace Backup
 }  // namespace ShadowStrike
 

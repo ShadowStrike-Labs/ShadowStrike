@@ -47,6 +47,7 @@
 namespace {
 
 using ShadowStrike::Backup::FormatBytes;
+using ShadowStrike::Backup::VaultAvailableBytes;
 
 // ============================================================================
 // FormatBytes - shown to the user, so its unit boundaries are a contract
@@ -70,6 +71,34 @@ TEST(BackupFormatBytes, RoundsToTwoPlacesAndDoesNotOverflowAtTheTop) {
     const std::string top = FormatBytes(UINT64_MAX);
     EXPECT_NE(std::string::npos, top.find(" TB"));
     EXPECT_LT(top.size(), 32u);
+}
+
+// ============================================================================
+// VaultAvailableBytes - the pre-flight capacity decision behind the Full state
+// (task 304). A backup is launched only when its estimate fits this number.
+// ============================================================================
+
+TEST(BackupVaultCapacity, NoLogicalCapMeansTheVolumeDecides) {
+    // maxSize 0 = unlimited: the volume's free space is the only limit and the
+    // vault's current usage is irrelevant.
+    EXPECT_EQ(1000u, VaultAvailableBytes(1000u, 0u, 0u));
+    EXPECT_EQ(1000u, VaultAvailableBytes(1000u, 0u, 500u));
+}
+
+TEST(BackupVaultCapacity, ALogicalCapNarrowsTheAvailableSpace) {
+    // cap 800, used 300 -> 500 of logical room, below the volume's 1000.
+    EXPECT_EQ(500u, VaultAvailableBytes(1000u, 800u, 300u));
+    // When the volume is the tighter bound it wins.
+    EXPECT_EQ(400u, VaultAvailableBytes(400u, 800u, 300u));
+}
+
+TEST(BackupVaultCapacity, AFullOrOverCapLeavesNothingAndDoesNotUnderflow) {
+    // used == cap: no logical room.
+    EXPECT_EQ(0u, VaultAvailableBytes(1000u, 800u, 800u));
+    // used > cap must clamp to zero, not wrap through unsigned underflow to a
+    // value that would wrongly report gigabytes of room.
+    EXPECT_EQ(0u, VaultAvailableBytes(1000u, 800u, 900u));
+    EXPECT_EQ(0u, VaultAvailableBytes(1000u, 1u, UINT64_MAX));
 }
 
 // ============================================================================

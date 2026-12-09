@@ -804,6 +804,7 @@ public:
 
         fs::path vaultPath;
         bool vaultEncrypted = false;
+        VaultStatus entryStatus = VaultStatus::NotInitialized;
         Utils::CryptoUtils::SecureByteBuffer threadKey;
         {
             std::shared_lock lock(m_mutex);
@@ -811,7 +812,11 @@ public:
                 NotifyError("BackupManager is not running", 102);
                 return {};
             }
-            if (m_vaultInfo.status != VaultStatus::Ready) {
+            entryStatus = m_vaultInfo.status;
+            // Ready is the normal precondition. Full is also allowed through so the
+            // pre-flight capacity check below can re-evaluate it and clear it once
+            // the volume has room again (task 304). Every other state is a stop.
+            if (entryStatus != VaultStatus::Ready && entryStatus != VaultStatus::Full) {
                 NotifyError("Vault is not ready (status=" +
                             std::string(GetVaultStatusName(m_vaultInfo.status)) + ")", 103);
                 return {};
@@ -856,6 +861,58 @@ public:
                 NotifyError("Source path is inside vault (recursive backup prevented): " +
                             source.path.string(), 105);
                 return {};
+            }
+        }
+
+        // Pre-flight capacity check (task 304). A backup that will not fit must
+        // leave the vault in the Full state - which the UI can explain - rather
+        // than surfacing a raw write error partway through PerformBackup.
+        // EstimateBackupSize is the uncompressed source total, so this is a
+        // conservative floor on the space required: it never launches a backup
+        // that plainly cannot fit, at the cost of an occasional early Full for
+        // highly compressible data. Done outside the lock because it walks the
+        // whole source tree.
+        {
+            const uint64_t estimated = EstimateBackupSize(sources);
+            std::error_code spaceEc;
+            const auto spaceInfo = fs::space(vaultPath, spaceEc);
+            if (spaceEc) {
+                // Free space is indeterminable; do not falsely report Full. A
+                // write that genuinely cannot fit still fails cleanly in
+                // PerformBackup, which is the pre-existing behaviour.
+                SS_LOG_WARN(L"BackupManager",
+                            L"Could not query free space for the vault volume; "
+                            L"skipping the pre-flight capacity check");
+            } else {
+                uint64_t maxSize = 0;
+                uint64_t usedSize = 0;
+                {
+                    std::shared_lock lock(m_mutex);
+                    maxSize = m_config.defaultVault.maxSize;
+                    usedSize = m_vaultInfo.usedSize;
+                }
+                const uint64_t available =
+                    VaultAvailableBytes(spaceInfo.available, maxSize, usedSize);
+                if (estimated > available) {
+                    {
+                        std::unique_lock lock(m_mutex);
+                        m_vaultInfo.status = VaultStatus::Full;
+                    }
+                    NotifyError("Vault is full: this backup needs " +
+                                FormatBytes(estimated) + " but only " +
+                                FormatBytes(available) +
+                                " is available on the vault volume", 111);
+                    return {};
+                }
+                if (entryStatus == VaultStatus::Full) {
+                    // The volume has room again; clear Full so the reported status
+                    // reflects reality. Re-check under the write lock, and only
+                    // clear it if nothing else moved the vault to a worse state.
+                    std::unique_lock lock(m_mutex);
+                    if (m_vaultInfo.status == VaultStatus::Full) {
+                        m_vaultInfo.status = VaultStatus::Ready;
+                    }
+                }
             }
         }
 
@@ -2433,6 +2490,19 @@ std::string FormatBytes(uint64_t bytes) {
         oss << bytes << " B";
     }
     return oss.str();
+}
+
+uint64_t VaultAvailableBytes(uint64_t volumeFreeBytes,
+                             uint64_t maxSize,
+                             uint64_t usedSize) noexcept {
+    // No logical cap: the volume's free space is the only limit.
+    if (maxSize == 0) {
+        return volumeFreeBytes;
+    }
+    // Guard the subtraction: a vault already at or over its cap has no logical
+    // room, and usedSize > maxSize must not underflow to a huge value.
+    const uint64_t logicalFree = (usedSize < maxSize) ? (maxSize - usedSize) : 0;
+    return (std::min)(volumeFreeBytes, logicalFree);
 }
 
 }  // namespace Backup
