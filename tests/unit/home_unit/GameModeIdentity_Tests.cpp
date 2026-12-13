@@ -195,23 +195,6 @@ TEST_F(PerformanceProfileTest, NormalImposesNoCpuCeiling) {
         << "the Normal profile defers background work, so protection is reduced by default";
 }
 
-TEST_F(PerformanceProfileTest, EveryProfileAllowsAtLeastOneScanPerSecond) {
-    // ShouldThrottleScan throttles when the count REACHES the limit, so a limit of zero would defer
-    // every scan for as long as throttling is active. No profile may configure that.
-    //
-    // Nothing calls ShouldThrottleScan today, so this cannot bite yet; the filing records that. The
-    // assertion is here so the value is safe if and when the throttle is wired up.
-    auto& opt = PerformanceOptimizer::Instance();
-    for (const auto profile : {OptimizationProfile::Normal, OptimizationProfile::Balanced,
-                               OptimizationProfile::Performance, OptimizationProfile::PowerSaver,
-                               OptimizationProfile::Silent}) {
-        const auto settings = opt.GetProfileSettings(profile);
-        EXPECT_GT(settings.throttle.scanRateLimit, 0u)
-            << "profile " << settings.name
-            << " permits zero scans per second, which stops scanning entirely while throttling is on";
-    }
-}
-
 TEST_F(PerformanceProfileTest, AnUnknownProfileFallsBackToSomethingUsable) {
     // A profile value outside the enum must not yield a zeroed settings block, which would read as the
     // most restrictive possible configuration.
@@ -220,24 +203,6 @@ TEST_F(PerformanceProfileTest, AnUnknownProfileFallsBackToSomethingUsable) {
     EXPECT_FALSE(bogus.name.empty()) << "an unknown profile produced a nameless settings block";
     EXPECT_GT(bogus.throttle.cpuUsageLimit, 0)
         << "an unknown profile produced a zero CPU ceiling, which would halt the product";
-    EXPECT_GT(bogus.throttle.scanRateLimit, 0u);
-}
-
-TEST_F(PerformanceProfileTest, AZeroScanRateLimitMeansUnlimitedNotThrottleEverything) {
-    // The defensive half of EveryProfileAllowsAtLeastOneScanPerSecond: no profile sets
-    // zero, but scanRateLimit is a uint32_t taken from configuration. ShouldThrottleScan
-    // throttles when the count REACHES the limit, so a limit of zero would defer the very
-    // first scan and stop scanning entirely while throttling is active. Zero must read as
-    // unlimited (task 287).
-    auto& opt = PerformanceOptimizer::Instance();
-    ThrottleSettings settings;
-    settings.scanRateLimit = 0;
-    opt.EnableThrottling(settings);
-    EXPECT_FALSE(opt.ShouldThrottleScan())
-        << "a zero scan-rate limit throttled scanning instead of meaning unlimited";
-    EXPECT_FALSE(opt.ShouldThrottleScan())
-        << "the second call throttled too, so zero is still treated as a hard limit";
-    opt.DisableThrottling();  // restore state for sibling tests on the shared singleton
 }
 
 TEST(GameWindowClass, OnlyAnEngineClassItselfMatches) {

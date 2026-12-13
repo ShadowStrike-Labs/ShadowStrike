@@ -145,9 +145,6 @@ namespace OptimizerConstants {
     
     /// @brief Minimum working set (MB)
     inline constexpr size_t MIN_WORKING_SET_MB = 50;
-    
-    /// @brief Default scan rate limit (files/sec)
-    inline constexpr uint32_t DEFAULT_SCAN_RATE_LIMIT = 10;
 
 }  // namespace OptimizerConstants
 
@@ -331,9 +328,6 @@ struct ThrottleSettings {
     /// @brief IOPS limit
     /// Advisory limit communicated to orchestrator; local enforcement requires scan pipeline integration
     uint32_t iopsLimit = 100;
-    
-    /// @brief Scan rate limit (files/sec)
-    uint32_t scanRateLimit = OptimizerConstants::DEFAULT_SCAN_RATE_LIMIT;
     
     /// @brief Network bandwidth limit (Mbps)
     /// Advisory limit communicated to orchestrator; local enforcement requires scan pipeline integration
@@ -596,9 +590,6 @@ public:
     
     /// @brief Is throttling active
     [[nodiscard]] bool IsThrottlingActive() const noexcept;
-
-    /// @brief Should scan be throttled (rate-limiting check)
-    [[nodiscard]] bool ShouldThrottleScan() const;
 
     /// @brief Get throttle settings
     [[nodiscard]] ThrottleSettings GetThrottleSettings() const;

@@ -490,14 +490,6 @@ public:
     // Fix #10: Job object for CPU throttling
     HANDLE m_throttleJobHandle = nullptr;
 
-    // Fix #10: Scan rate limiting state
-    mutable std::mutex m_scanRateMutex;
-    uint32_t m_scanRateLimit = OptimizerConstants::DEFAULT_SCAN_RATE_LIMIT;
-    mutable TimePoint m_lastScanTime = Clock::now();
-    // PO-L3: Plain uint32_t since all access is under m_scanRateMutex
-    mutable uint32_t m_scansThisSecond = 0;
-    mutable TimePoint m_scanWindowStart = Clock::now();
-
     // PO-H4: Cached DXGI objects to avoid per-tick recreation
 #if SS_HAS_DXGI
     IDXGIFactory1* m_cachedDxgiFactory = nullptr;
@@ -1156,21 +1148,12 @@ public:
 
     /**
      * @brief Enable throttling (no lock). Caller must hold m_mutex.
-     * Fix #10: Creates a Job Object for CPU rate control and stores the
-     * scan rate limit for ShouldThrottleScan().
+     * Fix #10: Creates a Job Object for CPU rate control.
      */
     void EnableThrottlingInternal(const ThrottleSettings& settings) {
         m_throttleSettings = settings;
         m_throttlingActive.store(true, std::memory_order_release);
         m_stats.throttleActivations++;
-
-        // Store scan rate limit for ShouldThrottleScan()
-        {
-            std::lock_guard scanLock(m_scanRateMutex);
-            m_scanRateLimit = settings.scanRateLimit;
-            m_scansThisSecond = 0;
-            m_scanWindowStart = Clock::now();
-        }
 
         // Create or update Job Object for CPU rate control
         if (settings.cpuUsageLimit > 0 && settings.cpuUsageLimit < 100) {
@@ -1212,24 +1195,17 @@ public:
             }
         }
 
-        Utils::Logger::Info("Throttling enabled: {} MB/s disk, {}% CPU, {} scans/sec",
-                           settings.diskThroughputMBps, settings.cpuUsageLimit,
-                           settings.scanRateLimit);
+        Utils::Logger::Info("Throttling enabled: {} MB/s disk, {}% CPU",
+                           settings.diskThroughputMBps, settings.cpuUsageLimit);
     }
 
     /**
      * @brief Disable throttling (no lock). Caller must hold m_mutex.
-     * Fix #10: Closes the Job Object and resets scan rate state.
+     * Fix #10: Closes the Job Object.
      */
     void DisableThrottlingInternal() {
         m_throttlingActive.store(false, std::memory_order_release);
         CloseThrottleJobObject();
-
-        {
-            std::lock_guard scanLock(m_scanRateMutex);
-            m_scanRateLimit = OptimizerConstants::DEFAULT_SCAN_RATE_LIMIT;
-            m_scansThisSecond = 0;
-        }
 
         Utils::Logger::Info("Throttling disabled");
     }
@@ -2223,47 +2199,6 @@ void PerformanceOptimizer::DisableThrottling() {
     return m_impl->m_throttlingActive.load(std::memory_order_acquire);
 }
 
-/**
- * Fix #10: ShouldThrottleScan implementation.
- * Uses a sliding-window token-bucket approach. Returns true if the scan
- * should be deferred (i.e., rate limit exceeded). Returns false if scanning
- * is permitted.
- */
-[[nodiscard]] bool PerformanceOptimizer::ShouldThrottleScan() const {
-    if (!m_impl->m_throttlingActive.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    std::lock_guard lock(m_impl->m_scanRateMutex);
-
-    // A rate limit of zero reads as "no limit" to anyone configuring it, but the
-    // comparison below treats it as "throttle everything": with the limit at 0 the
-    // very first scan satisfies current >= 0 and every scan is deferred, so scanning
-    // stops entirely while throttling is active. Treat zero as unlimited (task 287).
-    // No profile sets zero today, but the value is a uint32_t taken from configuration.
-    if (m_impl->m_scanRateLimit == 0) {
-        return false;
-    }
-
-    auto now = Clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-        now - m_impl->m_scanWindowStart).count();
-
-    // Reset window every second
-    if (elapsed >= 1) {
-        m_impl->m_scanWindowStart = now;
-        m_impl->m_scansThisSecond = 0;
-    }
-
-    uint32_t current = m_impl->m_scansThisSecond;
-    if (current >= m_impl->m_scanRateLimit) {
-        return true; // Throttle: rate exceeded
-    }
-
-    m_impl->m_scansThisSecond = current + 1;
-    return false; // Scan permitted
-}
-
 [[nodiscard]] ThrottleSettings PerformanceOptimizer::GetThrottleSettings() const {
     std::shared_lock lock(m_impl->m_mutex);
     return m_impl->m_throttleSettings;
@@ -2378,7 +2313,6 @@ void PerformanceOptimizer::StopResourceMonitoring() {
             settings.memoryPriority = MemoryPriority::VeryLow;
             settings.throttle.diskThroughputMBps = 50;
             settings.throttle.cpuUsageLimit = 25;
-            settings.throttle.scanRateLimit = 5;
             settings.trimWorkingSet = true;
             settings.useEfficiencyCoresOnly = true;
             settings.deferBackgroundWork = true;
@@ -2392,7 +2326,6 @@ void PerformanceOptimizer::StopResourceMonitoring() {
             settings.memoryPriority = MemoryPriority::Lowest;
             settings.throttle.diskThroughputMBps = 25;
             settings.throttle.cpuUsageLimit = 15;
-            settings.throttle.scanRateLimit = 3;
             settings.trimWorkingSet = true;
             settings.flushCaches = true;
             settings.useEfficiencyCoresOnly = true;
@@ -2407,7 +2340,6 @@ void PerformanceOptimizer::StopResourceMonitoring() {
             settings.memoryPriority = MemoryPriority::Lowest;
             settings.throttle.diskThroughputMBps = 10;
             settings.throttle.cpuUsageLimit = 10;
-            settings.throttle.scanRateLimit = 1;
             settings.trimWorkingSet = true;
             settings.flushCaches = true;
             settings.useEfficiencyCoresOnly = true;
@@ -2668,7 +2600,6 @@ void OptimizerStatistics::Reset() noexcept {
 
     j["diskThroughputMBps"] = diskThroughputMBps;
     j["iopsLimit"] = iopsLimit;
-    j["scanRateLimit"] = scanRateLimit;
     j["networkBandwidthMbps"] = networkBandwidthMbps;
     j["cpuUsageLimit"] = cpuUsageLimit;
 
@@ -2688,7 +2619,6 @@ void OptimizerStatistics::Reset() noexcept {
     j["throttle"] = Json::object();
     j["throttle"]["diskThroughputMBps"] = throttle.diskThroughputMBps;
     j["throttle"]["iopsLimit"] = throttle.iopsLimit;
-    j["throttle"]["scanRateLimit"] = throttle.scanRateLimit;
     j["throttle"]["networkBandwidthMbps"] = throttle.networkBandwidthMbps;
     j["throttle"]["cpuUsageLimit"] = throttle.cpuUsageLimit;
     j["trimWorkingSet"] = trimWorkingSet;
