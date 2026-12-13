@@ -675,7 +675,17 @@ public:
         AlertType type,
         const std::string& subject,
         const std::string& details,
-        const std::string& source = "");
+        const std::string& source = "",
+        const std::string& correlationId = "");
+
+    /// @brief Build a per-process correlation id for dedup: "<category>:pid=<pid>".
+    /// Two modules that co-detect the same process event share a category so
+    /// their duplicate alerts collapse into one incident within the dedup window
+    /// (AlertSystem suppresses a second alert carrying an equal correlationId).
+    /// The detection, classification and counters of each module still run; only
+    /// the redundant user-facing alert is withheld.
+    [[nodiscard]] static std::string CorrelationIdForProcess(
+        std::string_view category, uint32_t pid);
     
     /// @brief Acknowledge alert
     [[nodiscard]] bool AcknowledgeAlert(

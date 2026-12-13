@@ -1878,9 +1878,18 @@ void ShadowCopyProtector::Shutdown() {
                                 : "VSS destruction attempt detected: ") +
                     std::string(GetVSSAttackTypeName(attackType.value())) +
                     " (PID " + std::to_string(pid) + ")";
+                // Co-detected with BackupProtector (T1490). The shared
+                // correlation id collapses the duplicate alert: this module's
+                // classification, counters and event history above still run,
+                // but this now-redundant alert is deduped when BackupProtector
+                // (dispatched first) already raised one for the same process.
+                // The category literal is pinned equal across both modules by
+                // tests/kernel_contracts/test_vss_alert_dedup.py.
+                const std::string correlationId = AlertSystem::CorrelationIdForProcess(
+                    "ransomware-backup-shadow-destruction", pid);
                 (void)AlertSystem::Instance().RaiseAlert(
                     AlertSeverity::Critical, AlertType::ThreatDetection,
-                    subject, event.ToJson(), "ShadowCopyProtector");
+                    subject, event.ToJson(), "ShadowCopyProtector", correlationId);
             }
         } catch (...) {}
 

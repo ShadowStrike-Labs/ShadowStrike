@@ -1126,9 +1126,19 @@ void BackupProtectorImpl::NotifyBlock(const BlockedAttempt& attempt) {
         using namespace Communication;
         if (AlertSystem::HasInstance()) {
             std::string subject = "Backup threat blocked (PID " + std::to_string(attempt.pid) + ")";
+            // Shadow-copy/backup destruction (T1490) is co-detected by
+            // ShadowCopyProtector; both stamp this shared correlation id so the
+            // two alerts for one command collapse into a single incident within
+            // the dedup window. This module is dispatched first and owns the
+            // surviving alert (it also enforces); the co-detector's
+            // classification and counters still run - only its duplicate alert
+            // is withheld. The category literal is pinned equal across both by
+            // tests/kernel_contracts/test_vss_alert_dedup.py.
+            const std::string correlationId = AlertSystem::CorrelationIdForProcess(
+                "ransomware-backup-shadow-destruction", attempt.pid);
             (void)AlertSystem::Instance().RaiseAlert(
                 AlertSeverity::Critical, AlertType::ThreatDetection,
-                subject, attempt.ToJson(), "BackupProtector");
+                subject, attempt.ToJson(), "BackupProtector", correlationId);
         }
     } catch (...) {}
 

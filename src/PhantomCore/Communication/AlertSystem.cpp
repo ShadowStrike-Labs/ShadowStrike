@@ -2074,14 +2074,21 @@ std::string AlertSystem::RaiseAlert(const Alert& alert) {
 std::string AlertSystem::RaiseAlert(AlertSeverity severity, AlertType type,
                                      const std::string& subject,
                                      const std::string& details,
-                                     const std::string& source) {
+                                     const std::string& source,
+                                     const std::string& correlationId) {
     Alert alert;
     alert.severity = severity;
     alert.type = type;
     alert.subject = subject;
     alert.details = details;
     alert.source = source;
+    alert.correlationId = correlationId;
     return m_impl->RaiseAlert(std::move(alert));
+}
+
+std::string AlertSystem::CorrelationIdForProcess(std::string_view category,
+                                                 uint32_t pid) {
+    return std::string(category) + ":pid=" + std::to_string(pid);
 }
 
 bool AlertSystem::AcknowledgeAlert(const std::string& alertId, const std::string& by) {
