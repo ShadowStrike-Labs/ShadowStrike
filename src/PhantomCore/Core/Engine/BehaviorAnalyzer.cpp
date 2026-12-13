@@ -611,6 +611,14 @@ std::optional<BehaviorVerdict> BehaviorAnalyzer::ProcessEvent(const BehaviorEven
                      verdict->action >= RecommendedAction::Suspend) {
                 PerformAction(*verdict);
             }
+            else if (config.dryRunAutoResponse &&
+                     verdict->action >= RecommendedAction::Suspend) {
+                // Measurement only (task 142): record what a fully-enabled
+                // auto-response would do to this process, without touching it, so
+                // the engine's false-positive rate is known before real
+                // termination is ever switched on. This never enters PerformAction.
+                LogIntendedResponse(*verdict);
+            }
         }
 
         // Periodic cleanup. CAS the timestamp so only ONE thread crossing the
@@ -1818,6 +1826,23 @@ void BehaviorAnalyzer::CorrelateWithAttackChains(
 // ============================================================================
 // Internal: Actions
 // ============================================================================
+
+void BehaviorAnalyzer::LogIntendedResponse(const BehaviorVerdict& verdict) {
+    // Detection is complete and already reported; this only records what an
+    // enabled auto-response WOULD have done to the process. It must never touch
+    // the process, so it performs no responder lookup and no action - just the
+    // counter and a line an operator can read to find a false positive.
+    m_impl->m_stats.intendedResponsesInDryRun.fetch_add(1, std::memory_order_relaxed);
+    SS_LOG_WARN(L"BehaviorAnalyzer",
+                L"DRY-RUN (task 142): auto-response is OFF, but a fully-enabled "
+                L"engine WOULD have acted (action=%u) on PID %u: %ls (score %.1f). "
+                L"If this process is legitimate it is a false positive to fix in "
+                L"the heuristics, not a process to terminate.",
+                static_cast<uint32_t>(verdict.action),
+                verdict.processId,
+                verdict.threatName.c_str(),
+                verdict.maliceScore);
+}
 
 void BehaviorAnalyzer::PerformAction(const BehaviorVerdict& verdict) {
     // Detection is already complete and already reported by the time control

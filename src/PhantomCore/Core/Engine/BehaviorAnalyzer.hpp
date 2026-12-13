@@ -1613,6 +1613,16 @@ struct BehaviorAnalyzerConfig {
     /// @brief Auto-suspend on block threshold
     bool autoSuspendOnBlock = false;
     
+    /// @brief Dry-run the auto-response (task 142). While true, a verdict that a
+    /// fully-enabled auto-response WOULD suspend or terminate is logged and
+    /// counted (intendedResponsesInDryRun) but the process is never touched -
+    /// PerformAction is not called on this path. This is the temporary
+    /// measurement that surfaces the behavioural engine's false-positive rate on
+    /// real desktops before automatic termination is ever switched on; it stays
+    /// on until those false positives are driven down, then real auto-response
+    /// replaces it. Inert by construction: the action path is never entered.
+    bool dryRunAutoResponse = true;
+    
     /// @brief Response delay (ms) - grace period before action
     uint32_t responseDelayMs = 0;
     
@@ -1743,6 +1753,13 @@ struct BehaviorAnalyzerStats {
     /// listening" and "the owner's policy refused" are different states, and a
     /// single number cannot tell an operator which one occurred.
     std::atomic<uint64_t> responseActionsNotCarriedOut{ 0 };
+
+    /// @brief Suspend/terminate actions a fully-enabled auto-response WOULD have
+    /// taken, counted while dryRunAutoResponse is on without touching the
+    /// process (task 142). The measurement that must precede enabling real
+    /// termination: read this with the per-event dry-run log lines to learn the
+    /// false-positive rate before anything is switched on.
+    std::atomic<uint64_t> intendedResponsesInDryRun{ 0 };
     
     /// @brief Average processing time (microseconds)
     std::atomic<uint64_t> avgProcessingTimeUs{ 0 };
@@ -1770,6 +1787,7 @@ struct BehaviorAnalyzerStats {
         processesTerminated.store(o.processesTerminated.load(std::memory_order_relaxed), std::memory_order_relaxed);
         responseActionsWithheldByTrust.store(o.responseActionsWithheldByTrust.load(std::memory_order_relaxed), std::memory_order_relaxed);
         responseActionsNotCarriedOut.store(o.responseActionsNotCarriedOut.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        intendedResponsesInDryRun.store(o.intendedResponsesInDryRun.load(std::memory_order_relaxed), std::memory_order_relaxed);
         avgProcessingTimeUs.store(o.avgProcessingTimeUs.load(std::memory_order_relaxed), std::memory_order_relaxed);
         eventsDropped.store(o.eventsDropped.load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
@@ -1792,6 +1810,7 @@ struct BehaviorAnalyzerStats {
             processesTerminated.store(o.processesTerminated.load(std::memory_order_relaxed), std::memory_order_relaxed);
             responseActionsWithheldByTrust.store(o.responseActionsWithheldByTrust.load(std::memory_order_relaxed), std::memory_order_relaxed);
             responseActionsNotCarriedOut.store(o.responseActionsNotCarriedOut.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            intendedResponsesInDryRun.store(o.intendedResponsesInDryRun.load(std::memory_order_relaxed), std::memory_order_relaxed);
             avgProcessingTimeUs.store(o.avgProcessingTimeUs.load(std::memory_order_relaxed), std::memory_order_relaxed);
             eventsDropped.store(o.eventsDropped.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
@@ -1816,6 +1835,7 @@ struct BehaviorAnalyzerStats {
         processesTerminated.store(0, std::memory_order_relaxed);
         responseActionsWithheldByTrust.store(0, std::memory_order_relaxed);
         responseActionsNotCarriedOut.store(0, std::memory_order_relaxed);
+        intendedResponsesInDryRun.store(0, std::memory_order_relaxed);
         avgProcessingTimeUs.store(0, std::memory_order_relaxed);
         eventsDropped.store(0, std::memory_order_relaxed);
     }
@@ -2336,6 +2356,14 @@ private:
      * @brief Perform recommended action.
      */
     void PerformAction(const BehaviorVerdict& verdict);
+
+    /**
+     * @brief Record, without acting, a suspend/terminate a fully-enabled
+     * auto-response would have taken (task 142, dryRunAutoResponse). Logs the
+     * process, action, threat and score and increments intendedResponsesInDryRun;
+     * never touches the process and never calls PerformAction.
+     */
+    void LogIntendedResponse(const BehaviorVerdict& verdict);
 
     /**
      * @brief Add MITRE ATT&CK mapping for pattern.

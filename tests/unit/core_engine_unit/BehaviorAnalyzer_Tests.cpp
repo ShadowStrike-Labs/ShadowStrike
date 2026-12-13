@@ -211,4 +211,36 @@ TEST(BehaviorAnalyzerTest, ConfigurationFactoriesShiftSensitivityAndStatsResetCl
     EXPECT_EQ(stats.eventsDropped.load(std::memory_order_relaxed), 0u);
 }
 
+TEST(BehaviorAnalyzerTest, DryRunAutoResponseIsOnByDefaultAndRealActionIsOff) {
+    // Task 142: the dry-run measurement must be on so a field run surfaces what a
+    // fully-enabled auto-response WOULD suspend or terminate, while real action
+    // stays off until that false-positive rate has been measured and driven down.
+    for (const auto& config : {Engine::BehaviorAnalyzerConfig::CreateDefault(),
+                               Engine::BehaviorAnalyzerConfig::CreateHighSensitivity(),
+                               Engine::BehaviorAnalyzerConfig::CreateLowSensitivity()}) {
+        EXPECT_TRUE(config.dryRunAutoResponse)
+            << "the dry-run measurement is off, so the engine's false-positive rate "
+               "cannot be measured before enabling termination";
+        EXPECT_FALSE(config.autoTerminateOnCritical)
+            << "auto-terminate is enabled before the false-positive rate was measured";
+        EXPECT_FALSE(config.autoSuspendOnBlock)
+            << "auto-suspend is enabled before the false-positive rate was measured";
+    }
+}
+
+TEST(BehaviorAnalyzerTest, IntendedDryRunResponsesCounterCopiesAndResets) {
+    Engine::BehaviorAnalyzerStats stats;
+    stats.intendedResponsesInDryRun.store(7, std::memory_order_relaxed);
+
+    // Stats are returned by value from GetStatistics, so the counter must survive
+    // the explicit copy (std::atomic is not copyable by default).
+    Engine::BehaviorAnalyzerStats copy = stats;
+    EXPECT_EQ(copy.intendedResponsesInDryRun.load(std::memory_order_relaxed), 7u)
+        << "the dry-run counter was dropped by the stats copy, so GetStatistics "
+           "would always report zero intended responses";
+
+    stats.Reset();
+    EXPECT_EQ(stats.intendedResponsesInDryRun.load(std::memory_order_relaxed), 0u);
+}
+
 }  // namespace ShadowStrike::Core::Engine::Test
