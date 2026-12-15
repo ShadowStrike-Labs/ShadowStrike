@@ -181,7 +181,6 @@
 // ============================================================================
 #include "../Utils/FileUtils.hpp"             // File operations
 #include "../Utils/CacheManager.hpp"          // Scan caching
-#include "../Utils/ThreadPool.hpp"            // Parallel processing
 #include "../Whitelist/WhiteListStore.hpp"    // Path exclusions
 #include "../HashStore/HashStore.hpp"         // Hash lookups
 
@@ -221,7 +220,6 @@
 // Forward declarations
 namespace ShadowStrike {
     namespace Utils {
-        class ThreadPool;
         class CacheManager;
     }
     namespace Whitelist {
@@ -1181,7 +1179,7 @@ using ThreatDetectedCallback = std::function<void(const FileAccessEvent&, const 
  * 
  * // Initialize
  * FileSystemFilterConfig config = FileSystemFilterConfig::CreateDefault();
- * filter.Initialize(threadPool, config);
+ * filter.Initialize(config);
  * 
  * // Set scan engine
  * filter.SetScanEngine(&ScanEngine::Instance());
@@ -1248,17 +1246,12 @@ public:
     [[nodiscard]] bool Initialize();
 
     /**
-     * @brief Initialize with thread pool.
-     */
-    [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
-
-    /**
      * @brief Initialize with configuration.
+     *
+     * Takes no thread pool. The filter runs its own messageThreadCount reader
+     * threads; each one scans its kernel request inline and replies.
      */
-    [[nodiscard]] bool Initialize(
-        std::shared_ptr<Utils::ThreadPool> threadPool,
-        const FileSystemFilterConfig& config
-    );
+    [[nodiscard]] bool Initialize(const FileSystemFilterConfig& config);
 
     /**
      * @brief Shutdown the filter.

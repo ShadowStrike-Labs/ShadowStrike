@@ -30,7 +30,6 @@
 #include "../Utils/HashUtils.hpp"
 #include "../Utils/FileUtils.hpp"
 #include "../Utils/SystemUtils.hpp"
-#include "../Utils/ThreadPool.hpp"
 #include "../Utils/PE_sig_verf.hpp"
 
 #include <aclapi.h>
@@ -506,7 +505,6 @@ struct FileIntegrityMonitor::Impl {
     // ---- State ----
     enum class State { Uninitialized, Ready, Monitoring, ShuttingDown };
     std::atomic<State>               state{State::Uninitialized};
-    std::shared_ptr<Utils::ThreadPool> threadPool;
     FIMConfig                        config;
     InternalStats                    stats;
 
@@ -543,7 +541,9 @@ struct FileIntegrityMonitor::Impl {
     Database::DatabaseManager*       databaseManager{nullptr};
     Backup::FileBackupManager*       backupManager{nullptr};
 
-    // Threads
+    // Threads: the module's whole concurrency model, all three owned here and
+    // started by DoStart(). There is no pool; each is a blocking or timed loop
+    // that would hold a pool worker for its lifetime.
     std::thread                      dirMonitorThread;
     std::thread                      verifyThread;
     std::thread                      changeQueueThread;
@@ -564,13 +564,11 @@ struct FileIntegrityMonitor::Impl {
     // LIFECYCLE
     // ================================================================
 
-    bool DoInitialize(std::shared_ptr<Utils::ThreadPool> tp,
-                      const FIMConfig& cfg) noexcept {
+    bool DoInitialize(const FIMConfig& cfg) noexcept {
         auto expected = State::Uninitialized;
         if (!state.compare_exchange_strong(expected, State::Ready))
             return false;
 
-        threadPool = std::move(tp);
         {
             std::unique_lock lk(configMutex);
             config = cfg;
@@ -605,7 +603,6 @@ struct FileIntegrityMonitor::Impl {
             std::unique_lock lk(violationMutex);
             violationList.clear();
         }
-        threadPool.reset();
         state.store(State::Uninitialized, std::memory_order_release);
         SS_LOG_INFO(L"FIM", L"FileIntegrityMonitor shutdown complete");
     }
@@ -1712,16 +1709,11 @@ FileIntegrityMonitor& FileIntegrityMonitor::Instance() noexcept {
 // ---- Lifecycle ----
 
 bool FileIntegrityMonitor::Initialize() {
-    return m_impl->DoInitialize(nullptr, FIMConfig::CreateDefault());
+    return m_impl->DoInitialize(FIMConfig::CreateDefault());
 }
 
-bool FileIntegrityMonitor::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-    return m_impl->DoInitialize(std::move(threadPool), FIMConfig::CreateDefault());
-}
-
-bool FileIntegrityMonitor::Initialize(
-    std::shared_ptr<Utils::ThreadPool> threadPool, const FIMConfig& config) {
-    return m_impl->DoInitialize(std::move(threadPool), config);
+bool FileIntegrityMonitor::Initialize(const FIMConfig& config) {
+    return m_impl->DoInitialize(config);
 }
 
 void FileIntegrityMonitor::Shutdown() noexcept {

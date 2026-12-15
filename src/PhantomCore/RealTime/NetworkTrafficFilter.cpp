@@ -144,9 +144,9 @@ struct NetworkTrafficFilter::Impl {
     HANDLE m_hCompletionPort{ nullptr };
 
     // -------------------------------------------------------------------------
-    // Threading
+    // Threading: two owned threads and no pool - the WFP message loop and a
+    // once-a-minute stale-connection sweep, both started by Start().
     // -------------------------------------------------------------------------
-    std::shared_ptr<Utils::ThreadPool> m_threadPool;
     std::unique_ptr<std::thread>       m_wfpThread;
     std::unique_ptr<std::thread>       m_cleanupThread;
 
@@ -747,17 +747,12 @@ NetworkTrafficFilter::~NetworkTrafficFilter() {
 }
 
 bool NetworkTrafficFilter::Initialize() {
-    return Initialize(nullptr, NetworkFilterConfig::CreateDefault());
+    return Initialize(NetworkFilterConfig::CreateDefault());
 }
 
-bool NetworkTrafficFilter::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-    return Initialize(threadPool, NetworkFilterConfig::CreateDefault());
-}
-
-bool NetworkTrafficFilter::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool, const NetworkFilterConfig& config) {
+bool NetworkTrafficFilter::Initialize(const NetworkFilterConfig& config) {
     if (m_impl->m_initialized.exchange(true)) return true;
 
-    m_impl->m_threadPool = threadPool;
     {
         std::unique_lock lock(m_impl->m_configMutex);
         m_impl->m_config = config;

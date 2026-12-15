@@ -229,9 +229,6 @@
 
 // Forward declarations
 namespace ShadowStrike {
-    namespace Utils {
-        class ThreadPool;
-    }
     namespace Core {
         namespace Engine {
             class BehaviorAnalyzer;
@@ -1184,7 +1181,7 @@ using ExfiltrationCallback = std::function<FilterAction(uint32_t pid, const Netw
  * 
  * // Initialize
  * NetworkFilterConfig config = NetworkFilterConfig::CreateDefault();
- * filter.Initialize(threadPool, config);
+ * filter.Initialize(config);
  * 
  * // Set integrations
  * filter.SetThreatIntelIndex(&ThreatIntelIndex::Instance());
@@ -1247,17 +1244,12 @@ public:
     [[nodiscard]] bool Initialize();
 
     /**
-     * @brief Initialize with thread pool.
-     */
-    [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
-
-    /**
      * @brief Initialize with configuration.
+     *
+     * Takes no thread pool. Start() runs two owned threads: the WFP message
+     * loop and a once-a-minute stale-connection sweep.
      */
-    [[nodiscard]] bool Initialize(
-        std::shared_ptr<Utils::ThreadPool> threadPool,
-        const NetworkFilterConfig& config
-    );
+    [[nodiscard]] bool Initialize(const NetworkFilterConfig& config);
 
     /**
      * @brief Shutdown the filter.

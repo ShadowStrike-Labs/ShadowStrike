@@ -160,8 +160,10 @@ struct FileSystemFilter::Impl {
     HANDLE m_hCompletionPort{ nullptr };
     std::wstring m_portName;
 
-    // Threading
-    std::shared_ptr<Utils::ThreadPool> m_threadPool;
+    // Threading. The reader threads are the whole concurrency model: each one
+    // takes one kernel request, scans it inline and replies, so in-line scan
+    // concurrency is bounded by messageThreadCount. There is no pool here; a
+    // blocking FilterGetMessage loop would hold a pool worker for its lifetime.
     std::vector<std::unique_ptr<std::thread>> m_messageThreads;
     std::atomic<bool> m_stopMessageLoop{ false };
 
@@ -280,8 +282,7 @@ struct FileSystemFilter::Impl {
     // LIFECYCLE METHODS
     // =========================================================================
 
-    bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool,
-                    const FileSystemFilterConfig& config) {
+    bool Initialize(const FileSystemFilterConfig& config) {
         if (m_initialized.exchange(true)) {
             Utils::Logger::Warn("FileSystemFilter: Already initialized");
             return true;
@@ -290,7 +291,6 @@ struct FileSystemFilter::Impl {
         Utils::Logger::Info("FileSystemFilter: Initializing...");
         SetStatus(FilterStatus::Initializing);
 
-        m_threadPool = threadPool;
         m_config = config;
         m_portName = config.portName;
 
@@ -1647,16 +1647,11 @@ FileSystemFilter::~FileSystemFilter() {
 // ============================================================================
 
 bool FileSystemFilter::Initialize() {
-    return Initialize(nullptr, FileSystemFilterConfig::CreateDefault());
+    return Initialize(FileSystemFilterConfig::CreateDefault());
 }
 
-bool FileSystemFilter::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-    return Initialize(threadPool, FileSystemFilterConfig::CreateDefault());
-}
-
-bool FileSystemFilter::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool,
-                                   const FileSystemFilterConfig& config) {
-    return m_impl->Initialize(threadPool, config);
+bool FileSystemFilter::Initialize(const FileSystemFilterConfig& config) {
+    return m_impl->Initialize(config);
 }
 
 void FileSystemFilter::Shutdown() {

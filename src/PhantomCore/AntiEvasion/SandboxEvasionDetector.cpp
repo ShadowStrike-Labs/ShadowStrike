@@ -47,7 +47,6 @@
 #include "../Utils/RegistryUtils.hpp"
 #include "../Utils/FileUtils.hpp"
 #include "../Utils/StringUtils.hpp"
-#include "../Utils/ThreadPool.hpp"
 #include "../Utils/MemoryUtils.hpp"
 #include "../PEParser/PEParser.hpp"
 
@@ -649,35 +648,9 @@ namespace ShadowStrike {
             SandboxDetectorConfig config;
             mutable std::shared_mutex configMutex;
 
-            // -------------------------------------------------------------------------
-            // Thread Pool
-            // -------------------------------------------------------------------------
-            // DESIGN: writes (Initialize/Shutdown) and reads (ScanSystemAsync workers)
-            // race on the shared_ptr instance itself, which is UB. Guard with a
-            // dedicated shared_mutex and always return a *copy* to callers so they
-            // hold their own strong reference for the duration of the work.
-            std::shared_ptr<Utils::ThreadPool> threadPool;
-            mutable std::shared_mutex threadPoolMutex;
-
-            [[nodiscard]] std::shared_ptr<Utils::ThreadPool> GetThreadPool() const {
-                std::shared_lock lock(threadPoolMutex);
-                return threadPool;
-            }
-
-            void SetThreadPool(std::shared_ptr<Utils::ThreadPool> pool) {
-                std::unique_lock lock(threadPoolMutex);
-                threadPool = std::move(pool);
-            }
-
-            void ResetThreadPool() {
-                std::shared_ptr<Utils::ThreadPool> doomed;
-                {
-                    std::unique_lock lock(threadPoolMutex);
-                    doomed.swap(threadPool);
-                }
-                // Last reference released outside the lock so destructor side-effects
-                // (worker join) cannot deadlock against another caller waiting on us.
-            }
+            // No thread pool. Every analysis runs on the calling thread; the
+            // asynchronous system scan that once used a pool was removed (see
+            // the "Removed:" note in the header).
 
             // -------------------------------------------------------------------------
             // Cache
@@ -882,25 +855,15 @@ namespace ShadowStrike {
         // LIFECYCLE MANAGEMENT
         // ============================================================================
 
-        bool SandboxEvasionDetector::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-            return Initialize(std::move(threadPool), SandboxDetectorConfig::CreateDefault());
+        bool SandboxEvasionDetector::Initialize() {
+            return Initialize(SandboxDetectorConfig::CreateDefault());
         }
 
-        bool SandboxEvasionDetector::Initialize(
-            std::shared_ptr<Utils::ThreadPool> threadPool,
-            const SandboxDetectorConfig& config
-        ) {
+        bool SandboxEvasionDetector::Initialize(const SandboxDetectorConfig& config) {
             if (m_impl->initialized.load(std::memory_order_acquire)) {
                 SS_LOG_WARN(LOG_CATEGORY, L"SandboxEvasionDetector already initialized");
                 return true;
             }
-
-            if (!threadPool) {
-                SS_LOG_ERROR(LOG_CATEGORY, L"ThreadPool is null, cannot initialize");
-                return false;
-            }
-
-            m_impl->SetThreadPool(std::move(threadPool));
 
             {
                 std::unique_lock lock(m_impl->configMutex);
@@ -945,7 +908,6 @@ namespace ShadowStrike {
             }
 
             m_impl->UninitializeCOM();
-            m_impl->ResetThreadPool();
             m_impl->initialized.store(false, std::memory_order_release);
 
             SS_LOG_INFO(LOG_CATEGORY, L"SandboxEvasionDetector shutdown complete");

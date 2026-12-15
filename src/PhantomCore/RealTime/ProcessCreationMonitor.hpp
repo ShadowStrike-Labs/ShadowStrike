@@ -222,9 +222,6 @@
 
 // Forward declarations
 namespace ShadowStrike {
-    namespace Utils {
-        class ThreadPool;
-    }
     namespace Core {
         namespace Engine {
             class ScanEngine;
@@ -1301,7 +1298,7 @@ using ProcessTreeCallback = std::function<void(const ProcessTreeNode&)>;
  * 
  * // Initialize
  * ProcessMonitorConfig config = ProcessMonitorConfig::CreateDefault();
- * monitor.Initialize(threadPool, config);
+ * monitor.Initialize(config);
  * 
  * // Set integrations
  * monitor.SetScanEngine(&ScanEngine::Instance());
@@ -1366,17 +1363,12 @@ public:
     [[nodiscard]] bool Initialize();
 
     /**
-     * @brief Initialize with thread pool.
-     */
-    [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
-
-    /**
      * @brief Initialize with configuration.
+     *
+     * Takes no thread pool. The monitor owns no threads; its handlers run on
+     * the thread that delivers each process event.
      */
-    [[nodiscard]] bool Initialize(
-        std::shared_ptr<Utils::ThreadPool> threadPool,
-        const ProcessMonitorConfig& config
-    );
+    [[nodiscard]] bool Initialize(const ProcessMonitorConfig& config);
 
     /**
      * @brief Shutdown the monitor.

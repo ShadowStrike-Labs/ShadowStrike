@@ -260,7 +260,6 @@ uint32_t DetectRDTSCEmulation(void);
 
 // Forward declarations to avoid header pollution
 namespace ShadowStrike::Utils {
-    class ThreadPool;
     class TimerManager;
     namespace ProcessUtils {
         struct ProcessInfo;
@@ -2125,7 +2124,7 @@ namespace ShadowStrike {
          *
          * // Initialize with custom configuration
          * SandboxDetectorConfig config = SandboxDetectorConfig::CreateHighSensitivity();
-         * detector.Initialize(threadPool, config);
+         * detector.Initialize(config);
          *
          * // Perform full system scan
          * auto result = detector.ScanSystem();
@@ -2169,21 +2168,18 @@ namespace ShadowStrike {
 
             /**
              * @brief Initialize the detector with default configuration.
-             * @param threadPool Shared pointer to thread pool for async operations.
              * @return true on success, false on failure.
+             *
+             * Takes no thread pool: every analysis runs on the calling thread.
              */
-            [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
+            [[nodiscard]] bool Initialize();
 
             /**
              * @brief Initialize the detector with custom configuration.
-             * @param threadPool Shared pointer to thread pool.
              * @param config Detection configuration.
              * @return true on success, false on failure.
              */
-            [[nodiscard]] bool Initialize(
-                std::shared_ptr<Utils::ThreadPool> threadPool,
-                const SandboxDetectorConfig& config
-            );
+            [[nodiscard]] bool Initialize(const SandboxDetectorConfig& config);
 
             /**
              * @brief Shutdown the detector and release resources.

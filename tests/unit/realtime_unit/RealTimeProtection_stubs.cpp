@@ -258,9 +258,6 @@ INST(FileSystemFilter)  // no noexcept on Instance()
 
 bool FileSystemFilter::Initialize()                                   { return false; }
 bool FileSystemFilter::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/)                  { return false; }
-bool FileSystemFilter::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/,
         const FileSystemFilterConfig& /*cfg*/)                        { return false; }
 void FileSystemFilter::Shutdown()          {}
 bool FileSystemFilter::Start()             { return false; }
@@ -277,9 +274,6 @@ INST(NetworkTrafficFilter)  // no noexcept on Instance()
 
 bool     NetworkTrafficFilter::Initialize()                                   { return false; }
 bool     NetworkTrafficFilter::Initialize(
-             std::shared_ptr<Utils::ThreadPool> /*pool*/)                     { return false; }
-bool     NetworkTrafficFilter::Initialize(
-             std::shared_ptr<Utils::ThreadPool> /*pool*/,
              const NetworkFilterConfig& /*cfg*/)                              { return false; }
 void     NetworkTrafficFilter::Shutdown()                 {}
 void     NetworkTrafficFilter::Start()                    {}
@@ -342,9 +336,6 @@ INST_NE(FileIntegrityMonitor)  // noexcept on Instance()
 
 bool   FileIntegrityMonitor::Initialize()                                { return false; }
 bool   FileIntegrityMonitor::Initialize(
-           std::shared_ptr<Utils::ThreadPool> /*pool*/)                  { return false; }
-bool   FileIntegrityMonitor::Initialize(
-           std::shared_ptr<Utils::ThreadPool> /*pool*/,
            const FIMConfig& /*cfg*/)                                     { return false; }
 void   FileIntegrityMonitor::Shutdown() noexcept {}
 void   FileIntegrityMonitor::StartMonitoring()   {}
@@ -389,9 +380,6 @@ INST(ProcessCreationMonitor)  // no noexcept on Instance()
 
 bool ProcessCreationMonitor::Initialize()                                { return false; }
 bool ProcessCreationMonitor::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/)                     { return false; }
-bool ProcessCreationMonitor::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/,
         const ProcessMonitorConfig& /*cfg*/)                             { return false; }
 void ProcessCreationMonitor::Start()   {}
 void ProcessCreationMonitor::Stop()    {}
@@ -816,8 +804,7 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
 // --- SandboxEvasionDetector --------------------------------------------------
 INST(SandboxEvasionDetector)  // no noexcept on Instance()
 
-bool SandboxEvasionDetector::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/) { return false; }
+bool SandboxEvasionDetector::Initialize() { return false; }
 void SandboxEvasionDetector::Shutdown() {}
 
 HardwareProfile     SandboxEvasionDetector::AnalyzeHardware()    { return {}; }
@@ -872,8 +859,7 @@ void MetamorphicDetector::SetPatternStore(
 // --- TimeBasedEvasionDetector ------------------------------------------------
 INST(TimeBasedEvasionDetector)  // no noexcept on Instance()
 
-bool TimeBasedEvasionDetector::Initialize(
-        std::shared_ptr<Utils::ThreadPool> /*pool*/) { return false; }
+bool TimeBasedEvasionDetector::Initialize() { return false; }
 void TimeBasedEvasionDetector::Shutdown() {}
 
 TimingEvasionResult TimeBasedEvasionDetector::AnalyzeProcess(

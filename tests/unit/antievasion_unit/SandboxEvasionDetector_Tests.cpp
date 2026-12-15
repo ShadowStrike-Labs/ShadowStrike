@@ -8,7 +8,6 @@
 #include <gtest/gtest.h>
 
 #include "../../../src/PhantomCore/AntiEvasion/SandboxEvasionDetector.hpp"
-#include "../../../src/PhantomCore/Utils/ThreadPool.hpp"
 
 namespace ShadowStrike::AntiEvasion::Tests {
 
@@ -163,18 +162,10 @@ TEST(SandboxEvasionDetector_TargetAnalysis, IsReachableAndReportsItsOwnCost) {
     //
     // Imports only, deliberately: the full default configuration measured about
     // 367 ms per call against a live process, and this suite must not pay that.
-    // The pool is CONSTRUCTED BUT NOT STARTED, and that is deliberate rather than
-    // sloppy. Initialize only requires a non-null pool, and the target analysis
-    // never submits to it - it opens the process and reads it on the calling
-    // thread. Starting one costs several seconds in worker creation and join for a
-    // dependency this code path does not use, and this suite already has runtime
-    // problems worth not adding to. If the analysis ever does submit work, the
-    // pool will refuse it loudly rather than silently dropping it, which is the
-    // behaviour a started-but-unused pool would hide.
-    auto pool = std::make_shared<::ShadowStrike::Utils::ThreadPool>();
-
+    // The analysis opens the process and reads it on the calling thread, which is
+    // why the detector takes no thread pool.
     auto& detector = SandboxEvasionDetector::Instance();
-    ASSERT_TRUE(detector.Initialize(pool));
+    ASSERT_TRUE(detector.Initialize());
 
     SandboxEvasionDetector::ProcessSandboxConfig config{};
     config.checkMemoryStrings = false;

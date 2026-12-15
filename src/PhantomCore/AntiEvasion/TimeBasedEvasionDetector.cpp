@@ -526,8 +526,6 @@ uint64_t Fallback_TimingMeasureHypervisor(void) {
 
 } // extern "C"
 
-#include "../Utils/ThreadPool.hpp"
-
 namespace ShadowStrike {
 namespace AntiEvasion {
 
@@ -709,11 +707,6 @@ struct TimeBasedEvasionDetector::Impl {
     // ========================================================================
 
     std::atomic<bool> m_initialized{ false };
-    // CONCURRENCY: tracks in-flight async analyses so Shutdown can drain
-    // before tearing down the thread pool. Without this the lambda body
-    // (which captures `this`) can run against a destroyed Impl when the
-    // owning detector goes out of scope shortly after Shutdown returns.
-    std::atomic<size_t> m_pendingAsync{ 0 };
     mutable std::shared_mutex m_mutex;
     mutable std::shared_mutex m_monitorMutex;
     mutable std::shared_mutex m_callbackMutex;
@@ -721,8 +714,6 @@ struct TimeBasedEvasionDetector::Impl {
 
     TimingDetectorConfig m_config;
     TimingDetectorStats m_stats;
-
-    std::shared_ptr<Utils::ThreadPool> m_threadPool;
 
     // PhantomDisassembler contexts
     Phantom::Disasm::Decoder m_decoder32{};
@@ -806,24 +797,20 @@ struct TimeBasedEvasionDetector::Impl {
     // INITIALIZATION
     // ========================================================================
 
-    [[nodiscard]] bool Initialize(
-        std::shared_ptr<Utils::ThreadPool> threadPool,
-        const TimingDetectorConfig& config)
+    [[nodiscard]] bool Initialize(const TimingDetectorConfig& config)
     {
         std::unique_lock lock(m_mutex);
 
         if (m_initialized.load(std::memory_order_acquire)) {
-            // Re-init request: caller's pool/config are silently *not* adopted
-            // because doing so mid-flight would race with worker tasks already
-            // queued against the previous pool. Log loudly so a host that
-            // expects to swap pools knows to call Shutdown() first.
+            // Re-init is a no-op and the caller's config is not adopted.
+            // UpdateConfig() is the runtime path for a configuration change;
+            // a full re-initialization needs Shutdown() first.
             SS_LOG_WARN(LOG_CATEGORY,
                 L"TimeBasedEvasionDetector::Initialize called while already initialized; "
-                L"new ThreadPool/config discarded. Caller must Shutdown() first to swap.");
+                L"new config discarded. Caller must Shutdown() first to swap.");
             return true;
         }
 
-        m_threadPool = std::move(threadPool);
         m_config = config;
 
         // Validate configuration
@@ -848,32 +835,6 @@ struct TimeBasedEvasionDetector::Impl {
 
         // Stop monitoring thread
         StopAllMonitoring();
-
-        // CONCURRENCY FIX (#2): drain in-flight async submissions before we
-        // release the pool. Bounded wait — if a worker is wedged on a long
-        // ReadProcessMemory we still proceed after the deadline rather than
-        // hang Shutdown forever. The pool's own destructor will then join the
-        // worker threads, which provides the final barrier for those tasks.
-        {
-            const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::seconds(5);
-            while (m_pendingAsync.load(std::memory_order_acquire) > 0 &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            const auto leaked = m_pendingAsync.load(std::memory_order_acquire);
-            if (leaked > 0) {
-                SS_LOG_WARN(LOG_CATEGORY,
-                    L"TimeBasedEvasionDetector::Shutdown drain timed out with %zu pending async tasks",
-                    leaked);
-            }
-        }
-
-        // Clear state
-        {
-            std::unique_lock lock(m_mutex);
-            m_threadPool.reset();
-        }
 
         {
             std::unique_lock lock(m_monitorMutex);
@@ -1077,70 +1038,6 @@ struct TimeBasedEvasionDetector::Impl {
         }
 
         return result;
-    }
-
-    [[nodiscard]] bool AnalyzeProcessAsync(
-        uint32_t processId,
-        std::function<void(TimingEvasionResult)> callback)
-    {
-        // CONCURRENCY FIX: read m_threadPool under m_mutex so a concurrent
-        // Shutdown() cannot race the null-check against the deref. Take a copy
-        // of the shared_ptr; the local strong reference keeps the pool alive
-        // for the duration of Submit() even if Shutdown completes immediately
-        // afterwards.
-        std::shared_ptr<Utils::ThreadPool> pool;
-        {
-            std::shared_lock lock(m_mutex);
-            pool = m_threadPool;
-        }
-
-        if (!pool) {
-            // Run synchronously if no thread pool
-            callback(AnalyzeProcess(processId));
-            return true;
-        }
-
-        // FIX (Issue #3): Use thread pool instead of detached thread
-        // Detached threads capture 'this' and cause use-after-free on shutdown
-        // ThreadPool properly manages thread lifetime and allows graceful shutdown
-        try {
-            // Use Submit with TaskContext parameter as required by ThreadPool API
-            m_pendingAsync.fetch_add(1, std::memory_order_acq_rel);
-            (void)pool->Submit([this, processId, callback = std::move(callback)](const Utils::TaskContext& /*ctx*/) {
-                // RAII guard: always decrement on exit so Shutdown's drain
-                // makes forward progress even on exceptions thrown out of
-                // AnalyzeProcess or the user's callback.
-                struct PendingGuard {
-                    std::atomic<size_t>& counter;
-                    ~PendingGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
-                } pendingGuard{ m_pendingAsync };
-
-                // Check if detector is still active before proceeding
-                if (!m_initialized.load(std::memory_order_acquire)) {
-                    SS_LOG_WARN(LOG_CATEGORY, L"Async analysis cancelled - detector shutdown");
-                    return;
-                }
-                
-                try {
-                    auto result = AnalyzeProcess(processId);
-                    callback(std::move(result));
-                } catch (const std::exception& e) {
-                    SS_LOG_ERROR(LOG_CATEGORY, L"Async analysis failed: %hs", e.what());
-                    // Create error result to notify caller
-                    TimingEvasionResult errorResult;
-                    errorResult.processId = processId;
-                    errorResult.isEvasive = false;
-                    callback(std::move(errorResult));
-                }
-            });
-            return true;
-        } catch (const std::exception& e) {
-            // Submit threw before the task was queued — undo the increment
-            // we made above to avoid wedging Shutdown's drain forever.
-            m_pendingAsync.fetch_sub(1, std::memory_order_acq_rel);
-            SS_LOG_ERROR(LOG_CATEGORY, L"Failed to queue async analysis: %hs", e.what());
-            return false;
-        }
     }
 
     [[nodiscard]] bool QuickScanProcess(uint32_t processId) {
@@ -2758,19 +2655,17 @@ TimeBasedEvasionDetector::TimeBasedEvasionDetector()
 
 TimeBasedEvasionDetector::~TimeBasedEvasionDetector() = default;
 
-bool TimeBasedEvasionDetector::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-    // Delegates to the two-argument overload rather than duplicating the call to the impl,
+bool TimeBasedEvasionDetector::Initialize() {
+    // Delegates to the configured overload rather than duplicating the call to the impl,
     // so that anything added after initialisation applies to BOTH entry points. Previously
     // each overload called the impl directly, which is how a post-init step added to one
     // would silently not run for callers of the other.
-    return Initialize(std::move(threadPool), TimingDetectorConfig::CreateDefault());
+    return Initialize(TimingDetectorConfig::CreateDefault());
 }
 
-bool TimeBasedEvasionDetector::Initialize(
-    std::shared_ptr<Utils::ThreadPool> threadPool,
-    const TimingDetectorConfig& config)
+bool TimeBasedEvasionDetector::Initialize(const TimingDetectorConfig& config)
 {
-    if (!m_impl->Initialize(std::move(threadPool), config)) {
+    if (!m_impl->Initialize(config)) {
         return false;
     }
 
@@ -2857,13 +2752,6 @@ TimingDetectorConfig TimeBasedEvasionDetector::GetConfig() const {
 
 TimingEvasionResult TimeBasedEvasionDetector::AnalyzeProcess(uint32_t processId) {
     return m_impl->AnalyzeProcess(processId);
-}
-
-bool TimeBasedEvasionDetector::AnalyzeProcessAsync(
-    uint32_t processId,
-    std::function<void(TimingEvasionResult)> callback)
-{
-    return m_impl->AnalyzeProcessAsync(processId, std::move(callback));
 }
 
 bool TimeBasedEvasionDetector::QuickScanProcess(uint32_t processId) {

@@ -275,7 +275,6 @@ uint64_t TimingMeasureHypervisor(void);
 
 // Forward declarations to avoid header pollution
 namespace ShadowStrike::Utils {
-    class ThreadPool;
     namespace ProcessUtils {
         struct ProcessBasicInfo;
     }
@@ -1533,7 +1532,7 @@ namespace ShadowStrike {
          *
          * // Initialize with custom configuration
          * TimingDetectorConfig config = TimingDetectorConfig::CreateHighSensitivity();
-         * detector.Initialize(threadPool, config);
+         * detector.Initialize(config);
          *
          * // Analyze a specific process
          * auto result = detector.AnalyzeProcess(targetPid);
@@ -1650,27 +1649,24 @@ namespace ShadowStrike {
 
             /**
              * @brief Initialize the detector with default configuration.
-             * @param threadPool Shared pointer to thread pool for async operations.
              * @return true on success, false on failure.
              * @note Must be called before any detection operations.
              * @note Safe to call multiple times (subsequent calls are no-ops).
+             * @note Takes no thread pool. Analyses run on the calling thread and
+             *       continuous monitoring runs on the detector's own thread.
              */
-            [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
+            [[nodiscard]] bool Initialize();
 
             /**
              * @brief Initialize the detector with custom configuration.
-             * @param threadPool Shared pointer to thread pool for async operations.
              * @param config Detection configuration.
              * @return true on success, false on failure.
              */
-            [[nodiscard]] bool Initialize(
-                std::shared_ptr<Utils::ThreadPool> threadPool,
-                const TimingDetectorConfig& config
-            );
+            [[nodiscard]] bool Initialize(const TimingDetectorConfig& config);
 
             /**
              * @brief Shutdown the detector and release resources.
-             * @note Stops all monitoring, clears caches, and waits for pending operations.
+             * @note Stops all monitoring and clears caches.
              * @note Safe to call multiple times.
              */
             void Shutdown();
@@ -1704,17 +1700,6 @@ namespace ShadowStrike {
              * @note Requires PROCESS_QUERY_INFORMATION and PROCESS_VM_READ access.
              */
             [[nodiscard]] TimingEvasionResult AnalyzeProcess(uint32_t processId);
-
-            /**
-             * @brief Analyze a process asynchronously.
-             * @param processId Target process ID.
-             * @param callback Callback invoked when analysis completes.
-             * @return true if analysis was started, false on error.
-             */
-            [[nodiscard]] bool AnalyzeProcessAsync(
-                uint32_t processId,
-                std::function<void(TimingEvasionResult)> callback
-            );
 
             /**
              * @brief Quick check if a process exhibits obvious timing evasion.

@@ -453,8 +453,9 @@ struct ProcessCreationMonitor::Impl {
     bool processHandlingEnabled = false;
     bool terminateHandlingEnabled = false;
 
-    // Resources
-    std::shared_ptr<Utils::ThreadPool> threadPool;
+    // Threading: this module owns no threads and takes no pool. Its handlers
+    // run on whichever thread delivers the process event, and inFlightHandlers
+    // above is what Stop() drains.
 
     // Data Storage
     mutable std::shared_mutex processMutex;
@@ -654,14 +655,13 @@ struct ProcessCreationMonitor::Impl {
         stats.trackedProcesses.store(activeProcesses.size(), std::memory_order_relaxed);
     }
 
-    bool Initialize(std::shared_ptr<Utils::ThreadPool> tp, const ProcessMonitorConfig& cfg) {
+    bool Initialize(const ProcessMonitorConfig& cfg) {
         std::lock_guard lifecycleLock(lifecycleMutex);
         if (isInitialized.load(std::memory_order_acquire)) {
             Utils::Logger::Warn("ProcessCreationMonitor already initialized");
             return true;
         }
 
-        threadPool = tp;
         {
             std::unique_lock cfgLock(configMutex);
             config = cfg;
@@ -1572,15 +1572,11 @@ ProcessCreationMonitor::ProcessCreationMonitor() : m_impl(std::make_unique<Impl>
 ProcessCreationMonitor::~ProcessCreationMonitor() = default;
 
 bool ProcessCreationMonitor::Initialize() {
-    return m_impl->Initialize(nullptr, ProcessMonitorConfig::CreateDefault());
+    return m_impl->Initialize(ProcessMonitorConfig::CreateDefault());
 }
 
-bool ProcessCreationMonitor::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool) {
-    return m_impl->Initialize(threadPool, ProcessMonitorConfig::CreateDefault());
-}
-
-bool ProcessCreationMonitor::Initialize(std::shared_ptr<Utils::ThreadPool> threadPool, const ProcessMonitorConfig& config) {
-    return m_impl->Initialize(threadPool, config);
+bool ProcessCreationMonitor::Initialize(const ProcessMonitorConfig& config) {
+    return m_impl->Initialize(config);
 }
 
 void ProcessCreationMonitor::Shutdown() {

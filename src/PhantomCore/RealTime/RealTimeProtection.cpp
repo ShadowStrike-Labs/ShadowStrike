@@ -400,6 +400,18 @@ public:
     std::atomic<bool> m_initialized{ false };
 
     // Threading
+    //
+    // m_threadPool is for short background jobs, and only modules that submit to
+    // it receive it: ExploitPrevention (its verification task) and
+    // BehaviorAnalyzer (periodic cleanup, and MemoryProtection's async events).
+    // Modules that run their own reader or monitor loops - FileSystemFilter,
+    // NetworkTrafficFilter, FileIntegrityMonitor, TimeBasedEvasionDetector - and
+    // the ones that work on the caller's thread take no pool; passing it to them
+    // implied central governance of their concurrency that did not exist. Scan
+    // concurrency is bounded where the scans run: FileSystemFilter's reader
+    // threads for in-line scans, ScanEngine's own pool for scan jobs (sampled
+    // for saturation in the capacity report), and the bounded deferred,
+    // signature and process-notify queues below.
     std::shared_ptr<Utils::ThreadPool> m_threadPool;
     std::unique_ptr<std::thread> m_healthCheckThread;
     std::unique_ptr<std::thread> m_statsUpdateThread;
@@ -1781,7 +1793,7 @@ public:
         // Singleton detectors: Initialize via Instance()
         try {
             auto& sandbox = ShadowStrike::AntiEvasion::SandboxEvasionDetector::Instance();
-            if (sandbox.Initialize(m_threadPool)) {
+            if (sandbox.Initialize()) {
                 m_sandboxDetectorInitialized = true;
 
                 // NO DETECTION CALLBACK IS REGISTERED HERE, AND THAT IS DELIBERATE.
@@ -1847,7 +1859,7 @@ public:
 
         try {
             auto& timeBased = ShadowStrike::AntiEvasion::TimeBasedEvasionDetector::Instance();
-            if (timeBased.Initialize(m_threadPool)) {
+            if (timeBased.Initialize()) {
                 m_timeBasedDetectorInitialized = true;
 
                 // Wire detection callback for SOC/SIEM telemetry.
@@ -1988,7 +2000,7 @@ public:
         // FileSystemFilter
         try {
             auto& fsf = FileSystemFilter::Instance();
-            if (fsf.Initialize(m_threadPool)) {
+            if (fsf.Initialize()) {
                 if (!fsf.Start()) {
                     Utils::Logger::Error(
                         "RealTimeProtection: FileSystemFilter::Start failed - "
@@ -2027,7 +2039,7 @@ public:
             pcmCfg.blockOnTimeout = false;
             pcmCfg.blockThreshold = 80.0;
             pcmCfg.alertThreshold = 40.0;
-            if (!pcm.Initialize(m_threadPool, pcmCfg)) {
+            if (!pcm.Initialize(pcmCfg)) {
                 Utils::Logger::Error("RealTimeProtection: ProcessCreationMonitor::Initialize failed");
                 SetComponentState(ComponentType::PROCESS_MONITOR, ProtectionComponentState::ERROR);
             } else {
@@ -2126,7 +2138,7 @@ public:
         if (m_config.filterNetworkTraffic) {
             try {
                 auto& ntf = NetworkTrafficFilter::Instance();
-                if (!ntf.Initialize(m_threadPool, NetworkFilterConfig::CreateDefault())) {
+                if (!ntf.Initialize(NetworkFilterConfig::CreateDefault())) {
                     Utils::Logger::Error("RealTimeProtection: NetworkTrafficFilter::Initialize failed");
                     SetComponentState(ComponentType::NETWORK_FILTER, ProtectionComponentState::ERROR);
                 } else {
@@ -2375,7 +2387,7 @@ public:
             try {
                 auto& fim = FileIntegrityMonitor::Instance();
                 auto fimConfig = FIMConfig::CreateDefault();
-                if (!fim.Initialize(m_threadPool, fimConfig)) {
+                if (!fim.Initialize(fimConfig)) {
                     Utils::Logger::Error("RealTimeProtection: FileIntegrityMonitor::Initialize failed");
                     SetComponentState(ComponentType::FILE_INTEGRITY, ProtectionComponentState::ERROR);
                 } else {

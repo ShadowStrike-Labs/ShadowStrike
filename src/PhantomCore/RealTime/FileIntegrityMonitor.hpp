@@ -233,9 +233,6 @@
 
 // Forward declarations
 namespace ShadowStrike {
-    namespace Utils {
-        class ThreadPool;
-    }
     namespace HashStore {
         class HashStore;
     }
@@ -1181,7 +1178,7 @@ using RestoreCallback = std::function<void(const std::wstring& path, bool succes
  * 
  * // Initialize
  * FIMConfig config = FIMConfig::CreateDefault();
- * fim.Initialize(threadPool, config);
+ * fim.Initialize(config);
  * 
  * // Register callbacks
  * fim.RegisterViolationCallback([](const IntegrityViolation& violation) {
@@ -1245,17 +1242,12 @@ public:
     [[nodiscard]] bool Initialize();
 
     /**
-     * @brief Initialize with thread pool.
-     */
-    [[nodiscard]] bool Initialize(std::shared_ptr<Utils::ThreadPool> threadPool);
-
-    /**
      * @brief Initialize with configuration.
+     *
+     * Takes no thread pool. StartMonitoring() runs three owned threads:
+     * directory watch, scheduled verification and the debounced change queue.
      */
-    [[nodiscard]] bool Initialize(
-        std::shared_ptr<Utils::ThreadPool> threadPool,
-        const FIMConfig& config
-    );
+    [[nodiscard]] bool Initialize(const FIMConfig& config);
 
     /**
      * @brief Shutdown the monitor.
