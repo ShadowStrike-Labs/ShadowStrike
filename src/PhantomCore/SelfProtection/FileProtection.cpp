@@ -382,12 +382,6 @@ public:
     [[nodiscard]] bool UnprotectPattern(std::wstring_view pattern,
                                         std::string_view authorizationToken);
 
-    // Operation filtering
-    [[nodiscard]] bool IsOperationAllowed(const std::wstring& path, uint32_t desiredAccess);
-    [[nodiscard]] FileOperationDecisionResult FilterOperation(const FileOperationRequest& request);
-    void SetDecisionCallback(FileOperationDecisionCallback callback);
-    void ClearDecisionCallback();
-
     // Signature validation
     [[nodiscard]] SignatureStatus VerifyFileSignature(std::wstring_view path) const;
     [[nodiscard]] bool HasShadowStrikeSignature(std::wstring_view path);
@@ -455,9 +449,6 @@ private:
 
     [[nodiscard]] bool VerifyAuthorizationToken(std::string_view token) const;
     [[nodiscard]] std::string GenerateFileId(std::wstring_view path) const;
-    [[nodiscard]] FileOperation DesiredAccessToFileOperation(uint32_t desiredAccess) const;
-    [[nodiscard]] bool IsOperationBlocked(FileOperation operation,
-                                          FileOperation blockedOps) const;
 
     void NotifyEvent(const FileProtectionEvent& event);
     void NotifyIntegrityViolation(const ProtectedFile& file);
@@ -585,7 +576,6 @@ private:
     // Callbacks
     std::unordered_map<uint64_t, FileProtectionEventCallback> m_eventCallbacks;
     std::unordered_map<uint64_t, FileIntegrityCallback> m_integrityCallbacks;
-    FileOperationDecisionCallback m_decisionCallback;
     RansomwareCallback m_ransomwareCallback;
     std::atomic<uint64_t> m_nextCallbackId{1};
 
@@ -664,7 +654,7 @@ FileProtectionImpl::~FileProtectionImpl() {
     }
 
     // Apply whitelisted processes from config (lower-cased for canonical
-    // comparison with the lookup paths in FilterOperation / IsWhitelisted).
+    // comparison with the lookup in IsWhitelisted).
     for (const auto& proc : config.whitelistedProcesses) {
         std::wstring lower(proc);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
@@ -800,7 +790,6 @@ void FileProtectionImpl::Shutdown(std::string_view authorizationToken) {
         std::unique_lock lock(m_mutex);
         m_eventCallbacks.clear();
         m_integrityCallbacks.clear();
-        m_decisionCallback = nullptr;
         m_ransomwareCallback = nullptr;
     }
 
@@ -856,7 +845,6 @@ void FileProtectionImpl::Shutdown(std::string_view authorizationToken) {
             protDir.type = ProtectionType::Full;
             protDir.includeSubdirectories = true;
             protDir.protectedSince = Clock::now();
-            protDir.blockedOperations = FileOperation::AllWrite;
             m_protectedDirectories.emplace(std::move(key), std::move(protDir));
             m_stats.totalProtectedDirectories.fetch_add(1, std::memory_order_relaxed);
         }
@@ -945,29 +933,6 @@ void FileProtectionImpl::ProtectDirectory(const std::wstring& path) {
     protDir.type = type;
     protDir.includeSubdirectories = includeSubdirs;
     protDir.protectedSince = Clock::now();
-
-    // Determine blocked operations based on type
-    switch (type) {
-        case ProtectionType::ReadOnly:
-            protDir.blockedOperations = FileOperation::AllWrite;
-            break;
-        case ProtectionType::NoDelete:
-            protDir.blockedOperations = FileOperation::Delete | FileOperation::Rename;
-            break;
-        case ProtectionType::NoModify:
-            protDir.blockedOperations = FileOperation::Write | FileOperation::Delete |
-                                         FileOperation::Rename | FileOperation::SetAttributes;
-            break;
-        case ProtectionType::Full:
-            protDir.blockedOperations = FileOperation::AllWrite;
-            break;
-        case ProtectionType::WriteOnly:
-            protDir.blockedOperations = FileOperation::Delete | FileOperation::Rename;
-            break;
-        default:
-            protDir.blockedOperations = FileOperation::AllWrite;
-            break;
-    }
 
     m_protectedDirectories[normalizedPath] = protDir;
     m_stats.totalProtectedDirectories.fetch_add(1, std::memory_order_relaxed);
@@ -1140,29 +1105,6 @@ void FileProtectionImpl::ProtectDirectory(const std::wstring& path) {
     protFile.protectedSince = Clock::now();
     protFile.isDirectory = false;
 
-    // Determine blocked operations based on type
-    switch (type) {
-        case ProtectionType::ReadOnly:
-            protFile.blockedOperations = FileOperation::AllWrite;
-            break;
-        case ProtectionType::NoDelete:
-            protFile.blockedOperations = FileOperation::Delete | FileOperation::Rename;
-            break;
-        case ProtectionType::NoModify:
-            protFile.blockedOperations = FileOperation::Write | FileOperation::Delete |
-                                          FileOperation::Rename | FileOperation::SetAttributes;
-            break;
-        case ProtectionType::Full:
-            protFile.blockedOperations = FileOperation::AllWrite;
-            break;
-        case ProtectionType::WriteOnly:
-            protFile.blockedOperations = FileOperation::Delete | FileOperation::Rename;
-            break;
-        default:
-            protFile.blockedOperations = FileOperation::AllWrite;
-            break;
-    }
-
     protFile.fileSize = fileSize;
     protFile.expectedHash = hash;
     protFile.currentHash = hash;
@@ -1303,168 +1245,6 @@ void FileProtectionImpl::ProtectDirectory(const std::wstring& path) {
     }
 
     return false;
-}
-
-[[nodiscard]] bool FileProtectionImpl::IsOperationAllowed(const std::wstring& path,
-                                                           uint32_t desiredAccess) {
-    FileOperationRequest request;
-    request.filePath = path;
-    request.desiredAccess = desiredAccess;
-    request.operation = DesiredAccessToFileOperation(desiredAccess);
-    request.processId = GetCurrentProcessId();
-    request.threadId = GetCurrentThreadId();
-    request.timestamp = Clock::now();
-
-    auto result = FilterOperation(request);
-    return (result.decision == FileOperationDecision::Allow ||
-            result.decision == FileOperationDecision::AllowLogged);
-}
-
-[[nodiscard]] FileOperationDecisionResult FileProtectionImpl::FilterOperation(
-    const FileOperationRequest& request) {
-
-    FileOperationDecisionResult result;
-    result.decision = FileOperationDecision::Allow;
-    m_stats.totalOperations.fetch_add(1, std::memory_order_relaxed);
-
-    std::wstring normalizedPath = NormalizePath(request.filePath);
-
-    // Snapshot all shared state under a single lock acquisition to avoid
-    // multiple lock cycles and data-race on m_config / m_decisionCallback.
-    FileProtectionMode currentMode;
-    FileOperationDecisionCallback callbackCopy;
-    bool isWhitelisted = false;
-    bool isProtected = false;
-    FileOperation blockedOps = FileOperation::None;
-
-    {
-        std::shared_lock lock(m_mutex);
-
-        currentMode = m_config.mode;
-        if (currentMode == FileProtectionMode::Disabled) {
-            return result;
-        }
-
-        // Whitelist check — inline to avoid recursive lock.
-        // SECURITY: `request.hasShadowStrikeSignature` is caller-asserted and
-        // therefore untrusted (an external caller can simply set the flag to
-        // bypass protection). We rely exclusively on the in-process whitelist
-        // (pids/names) and the kernel-driver signature check (IsWhitelisted(pid)).
-        if (m_whitelistedPids.count(request.processId) > 0) {
-            isWhitelisted = true;
-        } else if (!request.processName.empty()) {
-            std::wstring nameLower(request.processName);
-            std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), ::towlower);
-            if (m_whitelistedProcesses.count(nameLower) > 0) {
-                isWhitelisted = true;
-            }
-        }
-
-        if (isWhitelisted) {
-            result.reason = "Whitelisted process";
-            return result;
-        }
-
-        // Snapshot callback
-        callbackCopy = m_decisionCallback;
-
-        // Check direct file protection
-        auto fileIt = m_protectedFiles.find(normalizedPath);
-        if (fileIt != m_protectedFiles.end()) {
-            isProtected = true;
-            blockedOps = fileIt->second.blockedOperations;
-        }
-
-        // Check directory protection
-        if (!isProtected) {
-            for (const auto& [dirPath, dir] : m_protectedDirectories) {
-                if (IsPathUnderDirectory(normalizedPath, dirPath)) {
-                    isProtected = true;
-                    blockedOps = dir.blockedOperations;
-                    break;
-                }
-            }
-        }
-
-        // Check pattern protection
-        if (!isProtected) {
-            for (const auto& [pattern, type] : m_protectedPatterns) {
-                if (MatchesPattern(normalizedPath, pattern)) {
-                    isProtected = true;
-                    blockedOps = FileOperation::AllWrite;
-                    break;
-                }
-            }
-        }
-    } // shared_lock released
-
-    // Custom decision callback invoked outside lock to avoid holding lock
-    // during potentially long user callback.
-    if (callbackCopy) {
-        try {
-            auto customResult = callbackCopy(request);
-            if (customResult.has_value()) {
-                return *customResult;
-            }
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileProtection",
-                         L"Decision callback threw exception: %hs", e.what());
-        }
-    }
-
-    if (!isProtected) {
-        return result;
-    }
-
-    // Check if operation is blocked
-    if (IsOperationBlocked(request.operation, blockedOps)) {
-        if (currentMode == FileProtectionMode::Monitor) {
-            result.decision = FileOperationDecision::AllowLogged;
-            result.shouldLog = true;
-            result.reason = "Operation logged (monitor mode)";
-        } else {
-            result.decision = FileOperationDecision::Block;
-            result.shouldLog = true;
-            result.shouldAlert = true;
-            result.reason = "Protected file operation blocked";
-
-            m_stats.totalBlocked.fetch_add(1, std::memory_order_relaxed);
-
-            // Record event
-            FileProtectionEvent event;
-            event.eventId = m_nextEventId++;
-            event.type = FileProtectionEventType::OperationBlocked;
-            event.timestamp = Clock::now();
-            event.filePath = normalizedPath;
-            event.operation = request.operation;
-            event.decision = FileOperationDecision::Block;
-            event.sourceProcessId = request.processId;
-            event.sourceProcessName = request.processName;
-            event.sourceProcessPath = request.processPath;
-            event.wasBlocked = true;
-            event.description = result.reason;
-
-            RecordEvent(event);
-            NotifyEvent(event);
-
-            // Track for ransomware detection
-            if (m_ransomwareProtectionEnabled.load()) {
-                TrackFileModification(normalizedPath, request.processId);
-            }
-        }
-    }
-
-    return result;
-}
-
-void FileProtectionImpl::SetDecisionCallback(FileOperationDecisionCallback callback) {
-    std::unique_lock lock(m_mutex);
-    m_decisionCallback = std::move(callback);
-}
-
-void FileProtectionImpl::ClearDecisionCallback() {
-    std::unique_lock lock(m_mutex);
-    m_decisionCallback = nullptr;
 }
 
 [[nodiscard]] SignatureStatus FileProtectionImpl::VerifyFileSignature(std::wstring_view path) const {
@@ -2550,30 +2330,6 @@ void FileProtectionImpl::ClearEventHistory(std::string_view authorizationToken) 
     return oss.str();
 }
 
-[[nodiscard]] FileOperation FileProtectionImpl::DesiredAccessToFileOperation(
-    uint32_t desiredAccess) const {
-
-    uint32_t result = 0;
-
-    if (desiredAccess & GENERIC_READ) result |= static_cast<uint32_t>(FileOperation::Read);
-    if (desiredAccess & GENERIC_WRITE) result |= static_cast<uint32_t>(FileOperation::Write);
-    if (desiredAccess & DELETE) result |= static_cast<uint32_t>(FileOperation::Delete);
-    if (desiredAccess & GENERIC_EXECUTE) result |= static_cast<uint32_t>(FileOperation::Execute);
-    if (desiredAccess & FILE_WRITE_ATTRIBUTES)
-        result |= static_cast<uint32_t>(FileOperation::SetAttributes);
-    if (desiredAccess & WRITE_DAC)
-        result |= static_cast<uint32_t>(FileOperation::SetSecurity);
-    if (desiredAccess & WRITE_OWNER)
-        result |= static_cast<uint32_t>(FileOperation::SetOwner);
-
-    return static_cast<FileOperation>(result);
-}
-
-[[nodiscard]] bool FileProtectionImpl::IsOperationBlocked(FileOperation operation,
-                                                           FileOperation blockedOps) const {
-    return (static_cast<uint32_t>(operation) & static_cast<uint32_t>(blockedOps)) != 0;
-}
-
 void FileProtectionImpl::NotifyEvent(const FileProtectionEvent& event) {
     std::shared_lock lock(m_mutex);
 
@@ -3036,24 +2792,6 @@ void FileProtection::ProtectDirectory(const std::wstring& path) {
 [[nodiscard]] bool FileProtection::UnprotectPattern(std::wstring_view pattern,
                                                      std::string_view authorizationToken) {
     return m_impl->UnprotectPattern(pattern, authorizationToken);
-}
-
-[[nodiscard]] bool FileProtection::IsOperationAllowed(const std::wstring& path,
-                                                       uint32_t desiredAccess) {
-    return m_impl->IsOperationAllowed(path, desiredAccess);
-}
-
-[[nodiscard]] FileOperationDecisionResult FileProtection::FilterOperation(
-    const FileOperationRequest& request) {
-    return m_impl->FilterOperation(request);
-}
-
-void FileProtection::SetDecisionCallback(FileOperationDecisionCallback callback) {
-    m_impl->SetDecisionCallback(std::move(callback));
-}
-
-void FileProtection::ClearDecisionCallback() {
-    m_impl->ClearDecisionCallback();
 }
 
 [[nodiscard]] SignatureStatus FileProtection::VerifyFileSignature(std::wstring_view path) {

@@ -266,15 +266,6 @@ protected:
         ASSERT_TRUE(s_validatorReady) << "DigitalSignatureValidator did not initialise";
     }
 
-    static RegistryOperationDecisionResult SetValueFrom(uint32_t pid, const std::wstring& keyPath) {
-        RegistryOperationRequest request;
-        request.operation = RegistryOperation::SetValue;
-        request.keyPath = keyPath;
-        request.valueName = L"Start";
-        request.processId = pid;
-        return Module().FilterOperation(request);
-    }
-
     static inline bool s_initialized = false;
     static inline bool s_validatorReady = false;
 };
@@ -292,9 +283,6 @@ TEST_F(RegistryProtectionLiveTest, EveryInstalledExecutableHasItsImageExecutionO
 }
 
 TEST_F(RegistryProtectionLiveTest, ARenamedSignedBinaryOutsideTheInstallDirectoryIsNotWhitelisted) {
-    ScratchKey key;
-    key.SetString(L"Start", L"2");
-    ASSERT_TRUE(Module().ProtectKey(key.Path(), KeyProtectionType::Full, true));
     RunningCopy impostor(std::filesystem::temp_directory_path() /
                              (L"ss_regprot_" + std::to_wstring(::GetCurrentProcessId())),
                          L"ShadowStrikePhantomService.exe");
@@ -305,14 +293,9 @@ TEST_F(RegistryProtectionLiveTest, ARenamedSignedBinaryOutsideTheInstallDirector
         << "a copy of waitfor.exe no longer verifies, so this case no longer tests the bypass";
 
     EXPECT_FALSE(Module().IsWhitelisted(impostor.Pid()));
-    const auto decision = SetValueFrom(impostor.Pid(), key.Path());
-    EXPECT_EQ(decision.decision, RegistryOperationDecision::Block) << decision.reason;
 }
 
 TEST_F(RegistryProtectionLiveTest, TheSameImageInsideTheInstallDirectoryIsWhitelisted) {
-    ScratchKey key;
-    key.SetString(L"Start", L"2");
-    ASSERT_TRUE(Module().ProtectKey(key.Path(), KeyProtectionType::Full, true));
     ASSERT_FALSE(ProductExecutables::InstallDirectory().empty());
     RunningCopy component(std::filesystem::path(ProductExecutables::InstallDirectory()) /
                               (L"ss_regprot_" + std::to_wstring(::GetCurrentProcessId())),
@@ -320,8 +303,6 @@ TEST_F(RegistryProtectionLiveTest, TheSameImageInsideTheInstallDirectoryIsWhitel
     ASSERT_TRUE(component.Running());
 
     EXPECT_TRUE(Module().IsWhitelisted(component.Pid()));
-    const auto decision = SetValueFrom(component.Pid(), key.Path());
-    EXPECT_EQ(decision.decision, RegistryOperationDecision::AllowLogged) << decision.reason;
 }
 
 // Task 347: abbreviating the root moved the separator, and the subkey was folded from the
@@ -342,8 +323,6 @@ TEST_F(RegistryProtectionLiveTest, AProtectedKeyIsRecognisedUnderTheLongRootName
     std::wstring upper = L"HKEY_CURRENT_USER\\" + key.subKey;
     std::transform(upper.begin(), upper.end(), upper.begin(), ::towupper);
     EXPECT_TRUE(Module().IsKeyProtected(upper));
-    const auto decision = SetValueFrom(::GetCurrentProcessId(), upper);
-    EXPECT_EQ(decision.decision, RegistryOperationDecision::Block) << decision.reason;
 }
 
 TEST(ProductExecutablesTests, DirectoryContainmentRequiresTheSeparator) {

@@ -500,9 +500,6 @@ struct ProtectedKey {
     /// @brief Protection type
     KeyProtectionType type = KeyProtectionType::Full;
     
-    /// @brief Blocked operations mask
-    RegistryOperation blockedOperations = RegistryOperation::AllWrite;
-    
     /// @brief Include subkeys
     bool includeSubkeys = true;
     
@@ -614,76 +611,6 @@ struct KeySnapshot {
 };
 
 /**
- * @brief Registry operation request
- */
-struct RegistryOperationRequest {
-    /// @brief Operation type
-    RegistryOperation operation = RegistryOperation::None;
-    
-    /// @brief Key path
-    std::wstring keyPath;
-    
-    /// @brief Value name (for value operations)
-    std::wstring valueName;
-    
-    /// @brief New value data (for set operations)
-    std::vector<uint8_t> newData;
-    
-    /// @brief Value type (for set operations)
-    RegistryValueType valueType = RegistryValueType::None;
-    
-    /// @brief Requesting process ID
-    uint32_t processId = 0;
-    
-    /// @brief Requesting thread ID
-    uint32_t threadId = 0;
-    
-    /// @brief Requesting process name
-    std::wstring processName;
-    
-    /// @brief Requesting process path
-    std::wstring processPath;
-    
-    /// @brief Requested access rights
-    uint32_t desiredAccess = 0;
-    
-    /// @brief Request timestamp
-    TimePoint timestamp = Clock::now();
-    
-    /// @brief Is requesting process elevated
-    bool isElevated = false;
-    
-    /// @brief Is requesting process system
-    bool isSystem = false;
-    
-    /// @brief Is requesting process whitelisted
-    bool isWhitelisted = false;
-};
-
-/**
- * @brief Operation decision result
- */
-struct RegistryOperationDecisionResult {
-    /// @brief Decision
-    RegistryOperationDecision decision = RegistryOperationDecision::Allow;
-    
-    /// @brief Reason for decision
-    std::string reason;
-    
-    /// @brief Should log this decision
-    bool shouldLog = false;
-    
-    /// @brief Should alert on this decision
-    bool shouldAlert = false;
-    
-    /// @brief Should create snapshot before operation
-    bool shouldSnapshot = false;
-    
-    /// @brief Should rollback after operation
-    bool shouldRollback = false;
-};
-
-/**
  * @brief Registry protection event
  */
 struct RegistryProtectionEvent {
@@ -782,10 +709,6 @@ struct RegistryProtectionStatistics {
 /// @brief Callback for protection events
 using RegistryEventCallback = std::function<void(const RegistryProtectionEvent&)>;
 
-/// @brief Callback for operation decisions (can override)
-using RegistryOperationDecisionCallback = std::function<std::optional<RegistryOperationDecisionResult>(
-    const RegistryOperationRequest&)>;
-
 /// @brief Callback for integrity violations
 using RegistryIntegrityCallback = std::function<void(const ProtectedKey&)>;
 
@@ -821,9 +744,6 @@ using ValueChangeCallback = std::function<void(const ProtectedValue&,
  *     
  *     // Protect ShadowStrike registry keys
  *     regProtection.ProtectKey(L"HKLM\\SOFTWARE\\ShadowStrike");
- *     
- *     // Check if operation is allowed
- *     bool allowed = regProtection.IsOperationAllowed(keyPath, opType);
  * @endcode
  */
 class RegistryProtection final {
@@ -996,30 +916,6 @@ public:
      * @brief Get all protected values for a key
      */
     [[nodiscard]] std::vector<ProtectedValue> GetProtectedValues(std::wstring_view keyPath) const;
-    
-    // ========================================================================
-    // OPERATION FILTERING
-    // ========================================================================
-    
-    /**
-     * @brief Check if registry operation is allowed
-     */
-    [[nodiscard]] bool IsOperationAllowed(const std::wstring& keyPath, uint32_t opType);
-    
-    /**
-     * @brief Filter registry operation request
-     */
-    [[nodiscard]] RegistryOperationDecisionResult FilterOperation(const RegistryOperationRequest& request);
-    
-    /**
-     * @brief Set custom decision callback
-     */
-    void SetDecisionCallback(RegistryOperationDecisionCallback callback);
-    
-    /**
-     * @brief Clear custom decision callback
-     */
-    void ClearDecisionCallback();
     
     // ========================================================================
     // INTEGRITY MANAGEMENT
@@ -1346,8 +1242,3 @@ private:
 #define SS_PROTECT_SERVICE_REGISTRY() \
     ::ShadowStrike::Security::RegistryProtection::Instance().ProtectServiceKeys()
 
-/**
- * @brief Check if registry operation is allowed
- */
-#define SS_IS_REG_OP_ALLOWED(path, op) \
-    ::ShadowStrike::Security::RegistryProtection::Instance().IsOperationAllowed((path), (op))

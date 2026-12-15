@@ -544,10 +544,9 @@ using BlockCallback = std::function<void(const BlockedAttempt&)>;
  * the value read as silence and discarded. A decision hook whose only permit
  * value is indistinguishable from its own absence cannot permit anything.
  *
- * This now matches FileOperationDecisionCallback (FileProtection.hpp),
- * RegistryOperationDecisionCallback (RegistryProtection.hpp) and
- * AccessDecisionCallback (ProcessProtection.hpp), all of which already return
- * std::optional and are consumed with has_value() for this reason.
+ * This now matches AccessDecisionCallback (ProcessProtection.hpp), which
+ * already returns std::optional and is consumed with has_value() for this
+ * reason.
  *
  * ShadowCopyProtector's bool-returning DecisionCallback does NOT have this
  * defect and was deliberately left alone: its sentinel is `true` (block) for

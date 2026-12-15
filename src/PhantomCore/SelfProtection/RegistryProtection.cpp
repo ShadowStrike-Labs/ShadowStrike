@@ -402,7 +402,6 @@ public:
         m_eventCallbacks.clear();
         m_integrityCallbacks.clear();
         m_valueChangeCallbacks.clear();
-        m_decisionCallback = nullptr;
 
         // Securely wipe session secret
         if (!m_sessionSecret.empty()) {
@@ -797,148 +796,6 @@ public:
             }
         }
         return result;
-    }
-
-    // ========================================================================
-    // OPERATION FILTERING
-    // ========================================================================
-
-    [[nodiscard]] bool IsOperationAllowed(const std::wstring& keyPath, uint32_t opType) {
-        if (m_mode == RegistryProtectionMode::Disabled) {
-            return true;
-        }
-
-        const auto operation = static_cast<RegistryOperation>(opType);
-
-        RegistryOperationRequest request;
-        request.operation = operation;
-        request.keyPath = keyPath;
-        request.processId = GetCurrentProcessId();
-        request.threadId = GetCurrentThreadId();
-        request.timestamp = Clock::now();
-
-        const auto decision = FilterOperation(request);
-        return decision.decision == RegistryOperationDecision::Allow ||
-               decision.decision == RegistryOperationDecision::AllowLogged;
-    }
-
-    [[nodiscard]] RegistryOperationDecisionResult FilterOperation(const RegistryOperationRequest& request) {
-        RegistryOperationDecisionResult result;
-        result.decision = RegistryOperationDecision::Allow;
-
-        m_stats.totalOperations.fetch_add(1, std::memory_order_relaxed);
-
-        // Check if protection is disabled
-        if (m_mode == RegistryProtectionMode::Disabled) {
-            return result;
-        }
-
-        // Check if process is whitelisted
-        if (IsProcessWhitelisted(request.processId)) {
-            result.decision = RegistryOperationDecision::AllowLogged;
-            result.reason = "Process is whitelisted";
-            return result;
-        }
-
-        // Snapshot every piece of shared state this decision needs under ONE
-        // lock acquisition, then release it before invoking anything a caller
-        // registered. m_mutex is a std::shared_mutex and is NOT recursive: a
-        // decision callback that calls back into this module - AddProtectedKey,
-        // SetDecisionCallback, IsKeyProtected, GetStatistics - acquires m_mutex a
-        // second time, and if a writer has queued between the two acquisitions
-        // the shared re-acquisition waits behind that writer while this frame
-        // still holds the first. That is a self-deadlock on a thread that may owe
-        // the kernel a registry verdict.
-        //
-        // The previous code invoked the callback INSIDE the lock, under a comment
-        // asserting it was "now safely under lock". This same function already
-        // knew better: its blocked-operation branch below deliberately dropped
-        // the lock before firing FireBlockedOperationEvent, for exactly this
-        // reason. FileProtection::FilterOperation and BackupProtector's
-        // QueryDecision both snapshot for the same reason.
-        //
-        // The protected-key lookup now always runs, even when the callback goes
-        // on to answer and its result is discarded. That is the deliberate cost
-        // of keeping this to a single lock cycle, and it is a hash lookup.
-        RegistryOperationDecisionCallback callbackCopy;
-        bool keyIsProtected = false;
-        uint32_t blockedOps = 0;
-
-        {
-            std::shared_lock lock(m_mutex);
-
-            callbackCopy = m_decisionCallback;
-
-            if (IsKeyProtectedInternal(request.keyPath)) {
-                const auto normalized = NormalizeKeyPath(request.keyPath);
-                auto keyIt = m_protectedKeys.find(normalized);
-
-                if (keyIt == m_protectedKeys.end()) {
-                    // Check parent keys for subkey protection
-                    for (const auto& [path, key] : m_protectedKeys) {
-                        if (key.includeSubkeys && normalized.starts_with(path + L"\\")) {
-                            keyIt = m_protectedKeys.find(path);
-                            break;
-                        }
-                    }
-                }
-
-                if (keyIt != m_protectedKeys.end()) {
-                    keyIsProtected = true;
-                    blockedOps = static_cast<uint32_t>(keyIt->second.blockedOperations);
-                }
-            }
-        }
-
-        // Consult the caller's decision hook FIRST and honour whatever answer it
-        // gives, exactly as before - only now with no lock held. An engaged
-        // optional wins outright, including a deliberate Allow.
-        if (callbackCopy) {
-            auto customResult = callbackCopy(request);
-            if (customResult.has_value()) {
-                return customResult.value();
-            }
-        }
-
-        if (!keyIsProtected) {
-            return result;
-        }
-
-        // Check if operation is blocked
-        const auto reqOp = static_cast<uint32_t>(request.operation);
-
-        if ((blockedOps & reqOp) != 0) {
-            result.decision = RegistryOperationDecision::Block;
-            result.reason = "Operation blocked by protection policy";
-            result.shouldLog = true;
-            result.shouldAlert = true;
-
-            if (m_mode == RegistryProtectionMode::Rollback) {
-                result.shouldRollback = true;
-                result.shouldSnapshot = true;
-            }
-
-            m_stats.totalBlocked.fetch_add(1, std::memory_order_relaxed);
-
-            // No lock is held here at all now, so neither this event fan-out nor
-            // the decision callback above can re-enter the module and self-block.
-            FireBlockedOperationEvent(request, result);
-        } else if (m_mode == RegistryProtectionMode::Monitor) {
-            result.decision = RegistryOperationDecision::AllowLogged;
-            result.shouldLog = true;
-        }
-
-        return result;
-    }
-
-    void SetDecisionCallback(RegistryOperationDecisionCallback callback) {
-        std::unique_lock lock(m_mutex);
-        m_decisionCallback = std::move(callback);
-    }
-
-    void ClearDecisionCallback() {
-        std::unique_lock lock(m_mutex);
-        m_decisionCallback = nullptr;
     }
 
     // ========================================================================
@@ -1590,8 +1447,8 @@ public:
     }
 
     [[nodiscard]] bool IsWhitelisted(uint32_t processId) const {
-        // The same identity test FilterOperation applies. Answering by name alone told a
-        // caller that any process renamed to a whitelisted name was trusted.
+        // The full identity test, not the name alone: answering by name told a caller
+        // that any process renamed to a whitelisted name was trusted.
         return IsProcessWhitelisted(processId);
     }
 
@@ -1893,29 +1750,6 @@ private:
         pk.includeSubkeys = includeSubkeys;
         pk.protectedSince = Clock::now();
         pk.integrity = RegistryIntegrityStatus::Unknown;
-
-        // Set blocked operations based on protection type
-        switch (type) {
-            case KeyProtectionType::ReadOnly:
-                pk.blockedOperations = RegistryOperation::AllWrite;
-                break;
-            case KeyProtectionType::NoDelete:
-                pk.blockedOperations = RegistryOperation::DeleteKey | RegistryOperation::DeleteValue;
-                break;
-            case KeyProtectionType::NoModify:
-                pk.blockedOperations = RegistryOperation::SetValue | RegistryOperation::DeleteValue |
-                                       RegistryOperation::CreateKey | RegistryOperation::DeleteKey;
-                break;
-            case KeyProtectionType::Full:
-                pk.blockedOperations = RegistryOperation::AllWrite;
-                break;
-            case KeyProtectionType::ValuesOnly:
-                pk.blockedOperations = RegistryOperation::SetValue | RegistryOperation::DeleteValue;
-                break;
-            default:
-                pk.blockedOperations = RegistryOperation::None;
-                break;
-        }
 
         m_protectedKeys[normalized] = std::move(pk);
         m_stats.totalProtectedKeys.fetch_add(1, std::memory_order_relaxed);
@@ -2364,97 +2198,6 @@ private:
         }
     }
 
-    void FireBlockedOperationEvent(const RegistryOperationRequest& request,
-                                   const RegistryOperationDecisionResult& decision) {
-        RegistryProtectionEvent event;
-        event.eventId = m_nextEventId++;
-        event.type = RegistryProtectionEventType::OperationBlocked;
-        event.timestamp = Clock::now();
-        event.keyPath = request.keyPath;
-        event.valueName = request.valueName;
-        event.operation = request.operation;
-        event.decision = decision.decision;
-        event.sourceProcessId = request.processId;
-        event.sourceProcessName = request.processName;
-        event.sourceProcessPath = request.processPath;
-        event.wasBlocked = true;
-        event.description = decision.reason;
-
-        // Add to history
-        {
-            std::unique_lock lock(m_mutex);
-            m_eventHistory.push_back(event);
-            while (m_eventHistory.size() > MAX_EVENT_HISTORY) {
-                m_eventHistory.pop_front();
-            }
-            m_stats.lastEventTime = event.timestamp;
-        }
-
-        // === Communication wiring: AlertSystem ===
-        try {
-            if (Communication::AlertSystem::HasInstance()) {
-                auto& alertSys = Communication::AlertSystem::Instance();
-                const std::string opName(GetRegistryOperationName(event.operation));
-                const std::string keyNarrow = WideToNarrow(event.keyPath);
-                const std::string procNarrow = WideToNarrow(event.sourceProcessName);
-
-                const std::string subject = "Registry tampering blocked: " + opName
-                    + " on " + keyNarrow;
-                const std::string details = "PID=" + std::to_string(event.sourceProcessId)
-                    + " Process=" + procNarrow
-                    + " Key=" + keyNarrow
-                    + " Reason=" + event.description;
-
-                const std::string alertId = alertSys.RaiseAlert(
-                    Communication::AlertSeverity::High,
-                    Communication::AlertType::Security,
-                    subject, details, "RegistryProtection");
-                if (alertId.empty()) {
-                    SS_LOG_WARN(LOG_CATEGORY, L"AlertSystem rejected registry block event alert");
-                }
-            }
-        } catch (const std::exception& e) {
-            SS_LOG_DEBUG(LOG_CATEGORY, L"AlertSystem dispatch failed: %hs", e.what());
-        }
-
-        // === Communication wiring: TelemetryCollector ===
-        try {
-            if (Communication::TelemetryCollector::HasInstance()) {
-                auto& telemetry = Communication::TelemetryCollector::Instance();
-                std::map<std::string, std::string> fields;
-                fields["event_id"]    = std::to_string(event.eventId);
-                fields["operation"]   = std::string(GetRegistryOperationName(event.operation));
-                fields["key_path"]    = WideToNarrow(event.keyPath);
-                fields["value_name"]  = WideToNarrow(event.valueName);
-                fields["process_id"]  = std::to_string(event.sourceProcessId);
-                fields["process"]     = WideToNarrow(event.sourceProcessName);
-                fields["blocked"]     = "true";
-                fields["reason"]      = event.description;
-                telemetry.RecordCustom("RegistryProtection.OperationBlocked", fields);
-            }
-        } catch (const std::exception& e) {
-            SS_LOG_DEBUG(LOG_CATEGORY, L"TelemetryCollector dispatch failed: %hs", e.what());
-        }
-
-        // Fire registered callbacks
-        std::vector<RegistryEventCallback> callbacks;
-        {
-            std::shared_lock lock(m_mutex);
-            callbacks.reserve(m_eventCallbacks.size());
-            for (const auto& [id, cb] : m_eventCallbacks) {
-                callbacks.push_back(cb);
-            }
-        }
-
-        for (const auto& callback : callbacks) {
-            try {
-                callback(event);
-            } catch (const std::exception& e) {
-                SS_LOG_ERROR(LOG_CATEGORY, L"Event callback exception: %hs", e.what());
-            }
-        }
-    }
-
     void FireIntegrityCallback(const ProtectedKey& key) {
         // === Communication wiring: AlertSystem for integrity violations ===
         try {
@@ -2794,7 +2537,6 @@ private:
     std::unordered_map<uint64_t, RegistryEventCallback> m_eventCallbacks;
     std::unordered_map<uint64_t, RegistryIntegrityCallback> m_integrityCallbacks;
     std::unordered_map<uint64_t, ValueChangeCallback> m_valueChangeCallbacks;
-    RegistryOperationDecisionCallback m_decisionCallback;
     std::atomic<uint64_t> m_nextCallbackId;
 
     // Events
@@ -2950,22 +2692,6 @@ std::optional<ProtectedValue> RegistryProtection::GetProtectedValue(
 
 std::vector<ProtectedValue> RegistryProtection::GetProtectedValues(std::wstring_view keyPath) const {
     return m_impl->GetProtectedValues(keyPath);
-}
-
-bool RegistryProtection::IsOperationAllowed(const std::wstring& keyPath, uint32_t opType) {
-    return m_impl->IsOperationAllowed(keyPath, opType);
-}
-
-RegistryOperationDecisionResult RegistryProtection::FilterOperation(const RegistryOperationRequest& request) {
-    return m_impl->FilterOperation(request);
-}
-
-void RegistryProtection::SetDecisionCallback(RegistryOperationDecisionCallback callback) {
-    m_impl->SetDecisionCallback(std::move(callback));
-}
-
-void RegistryProtection::ClearDecisionCallback() {
-    m_impl->ClearDecisionCallback();
 }
 
 RegistryIntegrityStatus RegistryProtection::VerifyKeyIntegrity(std::wstring_view keyPath) {

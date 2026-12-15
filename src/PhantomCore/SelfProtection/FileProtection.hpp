@@ -503,9 +503,6 @@ struct ProtectedFile {
     /// @brief Protection type
     ProtectionType type = ProtectionType::Full;
     
-    /// @brief Blocked operations mask
-    FileOperation blockedOperations = FileOperation::AllWrite;
-    
     /// @brief File size
     uint64_t fileSize = 0;
     
@@ -542,9 +539,6 @@ struct ProtectedFile {
     /// @brief Last verified timestamp
     TimePoint lastVerified;
     
-    /// @brief Blocked operation count (protected by module-level shared_mutex)
-    uint64_t blockedCount = 0;
-    
     /// @brief Backup path (if backed up)
     std::wstring backupPath;
     
@@ -565,9 +559,6 @@ struct ProtectedDirectory {
     /// @brief Protection type
     ProtectionType type = ProtectionType::Full;
     
-    /// @brief Blocked operations
-    FileOperation blockedOperations = FileOperation::AllWrite;
-    
     /// @brief Include subdirectories
     bool includeSubdirectories = true;
     
@@ -582,73 +573,6 @@ struct ProtectedDirectory {
     
     /// @brief File count
     size_t fileCount = 0;
-    
-    /// @brief Blocked operation count (protected by module-level shared_mutex)
-    uint64_t blockedCount = 0;
-};
-
-/**
- * @brief File operation request
- */
-struct FileOperationRequest {
-    /// @brief Operation type
-    FileOperation operation = FileOperation::None;
-    
-    /// @brief Full file path
-    std::wstring filePath;
-    
-    /// @brief Target path (for rename/move)
-    std::wstring targetPath;
-    
-    /// @brief Requesting process ID
-    uint32_t processId = 0;
-    
-    /// @brief Requesting thread ID
-    uint32_t threadId = 0;
-    
-    /// @brief Requesting process name
-    std::wstring processName;
-    
-    /// @brief Requesting process path
-    std::wstring processPath;
-    
-    /// @brief Requested access rights
-    uint32_t desiredAccess = 0;
-    
-    /// @brief Request timestamp
-    TimePoint timestamp = Clock::now();
-    
-    /// @brief Is requesting process elevated
-    bool isElevated = false;
-    
-    /// @brief Is requesting process system
-    bool isSystem = false;
-    
-    /// @brief Is requesting process whitelisted
-    bool isWhitelisted = false;
-    
-    /// @brief Has valid ShadowStrike signature
-    bool hasShadowStrikeSignature = false;
-};
-
-/**
- * @brief Operation decision result
- */
-struct FileOperationDecisionResult {
-    /// @brief Decision
-    FileOperationDecision decision = FileOperationDecision::Allow;
-    
-    /// @brief Reason for decision
-    std::string reason;
-    
-    /// @brief Should log this decision
-    bool shouldLog = false;
-    
-    /// @brief Should alert on this decision
-    bool shouldAlert = false;
-    
-    /// @brief Should create backup before operation
-    bool shouldBackup = false;
 };
 
 /**
@@ -825,10 +749,6 @@ struct FileProtectionStatistics {
 /// @brief Callback for protection events
 using FileProtectionEventCallback = std::function<void(const FileProtectionEvent&)>;
 
-/// @brief Callback for operation decisions (can override)
-using FileOperationDecisionCallback = std::function<std::optional<FileOperationDecisionResult>(
-    const FileOperationRequest&)>;
-
 /// @brief Callback for ransomware detection
 using RansomwareCallback = std::function<void(const RansomwareDetection&)>;
 
@@ -865,9 +785,6 @@ using FileIntegrityCallback = std::function<void(const ProtectedFile&)>;
  *     
  *     // Protect specific file
  *     fileProtection.ProtectFile(L"C:\\Program Files\\ShadowStrike\\signatures.db");
- *     
- *     // Check if operation is allowed
- *     bool allowed = fileProtection.IsOperationAllowed(path, desiredAccess);
  * @endcode
  */
 class FileProtection final {
@@ -1029,30 +946,6 @@ public:
      */
     [[nodiscard]] bool UnprotectPattern(std::wstring_view pattern,
                                         std::string_view authorizationToken);
-    
-    // ========================================================================
-    // OPERATION FILTERING
-    // ========================================================================
-    
-    /**
-     * @brief Check if operation is allowed on path
-     */
-    [[nodiscard]] bool IsOperationAllowed(const std::wstring& path, uint32_t desiredAccess);
-    
-    /**
-     * @brief Filter file operation request
-     */
-    [[nodiscard]] FileOperationDecisionResult FilterOperation(const FileOperationRequest& request);
-    
-    /**
-     * @brief Set custom decision callback
-     */
-    void SetDecisionCallback(FileOperationDecisionCallback callback);
-    
-    /**
-     * @brief Clear custom decision callback
-     */
-    void ClearDecisionCallback();
     
     // ========================================================================
     // SIGNATURE VALIDATION
@@ -1394,8 +1287,3 @@ private:
 #define SS_PROTECT_INSTALLATION() \
     ::ShadowStrike::Security::FileProtection::Instance().ProtectInstallationDirectory()
 
-/**
- * @brief Check if file operation is allowed
- */
-#define SS_IS_FILE_OP_ALLOWED(path, access) \
-    ::ShadowStrike::Security::FileProtection::Instance().IsOperationAllowed((path), (access))
