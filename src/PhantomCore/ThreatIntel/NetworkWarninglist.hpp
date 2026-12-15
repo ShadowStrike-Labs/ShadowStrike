@@ -4,8 +4,10 @@
 // ============================================================================
 //
 // A warninglist is a curated set of things that look suspicious to a naive
-// detector but are not. Applied HERE at IOC INGESTION only: an imported IP
-// indicator that falls in known-good infrastructure is dropped, because a feed
+// detector but are not. Applied HERE at IOC INGESTION only, on both ingestion
+// paths through ClassifyIndicator: the importer's ValidateEntry and the feed
+// sync's ApplyFeedDefaults. An IP indicator that falls in known-good
+// infrastructure is dropped, because a feed
 // that lists it as "malicious" is a data-quality error, and acting on it fires
 // on every machine (every host talks to 8.8.8.8 and to its own 10.x LAN). That
 // is the "fires on everything => broken" case; dropping it makes IOC matching
@@ -35,6 +37,8 @@
 
 #include <array>
 #include <cstdint>
+
+#include "ThreatIntelFormat.hpp"  // IOCEntry, IOCType
 
 namespace ShadowStrike {
 namespace ThreatIntel {
@@ -153,6 +157,20 @@ inline constexpr Ipv6Range kIpv6KnownGood[] = {
         if (match) {
             return r.list;
         }
+    }
+    return nullptr;
+}
+
+/// @brief The known-good test every IOC ingestion path applies. Returns the
+/// matched list name for an IPv4 or IPv6 indicator in known-good
+/// infrastructure, and nullptr otherwise, including for every other type.
+[[nodiscard]] inline const char* ClassifyIndicator(const IOCEntry& entry) noexcept {
+    if (entry.type == IOCType::IPv4) {
+        const auto& ip = entry.value.ipv4;
+        return ClassifyIpv4Octets(ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3]);
+    }
+    if (entry.type == IOCType::IPv6) {
+        return ClassifyIpv6(entry.value.ipv6.address.data());
     }
     return nullptr;
 }

@@ -372,7 +372,9 @@ protected:
         switch (type) {
             case IOCType::IPv4:
                 entry.value.ipv4 = {};
-                entry.value.ipv4.Set(192, 168, 1, 100);
+                // Routable on purpose: feed ingestion drops private and reserved
+                // addresses as known-good infrastructure (task 253).
+                entry.value.ipv4.Set(45, 33, 32, 156);
                 break;
             case IOCType::FileHash:
                 entry.value.hash.algorithm = HashAlgorithm::SHA256;

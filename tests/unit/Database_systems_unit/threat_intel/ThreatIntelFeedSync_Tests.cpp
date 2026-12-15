@@ -68,7 +68,10 @@ private:
 
 /// Placeholder abuse.ch key: letters and digits, so the URLhaus export path accepts it.
 constexpr const char* kTestAbuseChKey = "0123456789abcdefTEST";
-constexpr const char* kFeodoBody = "# Feodo Tracker recommended blocklist\n203.0.113.7\n198.51.100.23\n";
+// Routable addresses on purpose. Feed ingestion drops reserved and documentation ranges
+// (TEST-NET included) as known-good infrastructure (task 253), so a TEST-NET placeholder
+// would never reach the store.
+constexpr const char* kFeodoBody = "# Feodo Tracker recommended blocklist\n45.33.32.156\n45.33.32.44\n";
 constexpr const char* kUrlhausBody =
     "id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter\n"
     "\"1\",\"2026-10-25 10:00:00\",\"http://malware.example/a.exe\",\"online\",\"\",\"malware_download\",\"\",\"\",\"x\"\n"
@@ -235,11 +238,39 @@ TEST(FeedSyncStore, AnIpBlocklistLandsInTheStoreAsMalicious) {
     EXPECT_EQ(2u, result.totalFetched);
     EXPECT_EQ(2u, result.newIOCs);
 
-    const auto hit = store->LookupIPv4("203.0.113.7");
+    const auto hit = store->LookupIPv4("45.33.32.156");
     ASSERT_TRUE(hit.found) << "a synced indicator is not in the store";
     EXPECT_EQ(ReputationLevel::Malicious, hit.reputation)
         << "the feed's default reputation was not applied, so the hit means nothing";
     EXPECT_FALSE(store->LookupIPv4("192.0.2.1").found);
+
+    mgr.reset();
+    store->Shutdown();
+}
+
+// Task 253: a feed sync applies the same warninglist the importer does. A feed that lists a
+// private address or a public resolver as malicious would otherwise store a blockable
+// indicator for traffic every endpoint generates; only the routable address may land.
+TEST(FeedSyncStore, AFeedListingKnownGoodAddressesStoresOnlyTheRoutableOne) {
+    ScratchDir dir;
+    auto store = OpenStore(dir);
+    ASSERT_TRUE(store);
+    auto http = std::make_shared<ScriptedHttpClient>(
+        200, "# mixed blocklist\n10.20.30.40\n8.8.8.8\n45.33.32.156\n");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    mgr->SetTargetStore(store);
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+
+    const auto result = mgr->SyncFeed("feodotracker");
+    ASSERT_TRUE(result.success) << result.errorMessage;
+    EXPECT_EQ(3u, result.totalFetched);
+    EXPECT_EQ(1u, result.newIOCs);
+    EXPECT_EQ(2u, result.invalidIOCs) << "the dropped known-good entries must be counted";
+
+    EXPECT_TRUE(store->LookupIPv4("45.33.32.156").found);
+    EXPECT_FALSE(store->LookupIPv4("10.20.30.40").found) << "a private address was stored as an IOC";
+    EXPECT_FALSE(store->LookupIPv4("8.8.8.8").found) << "a public resolver was stored as an IOC";
 
     mgr.reset();
     store->Shutdown();
@@ -287,7 +318,7 @@ TEST(FeedSyncStore, ASecondSyncUpdatesWhatTheFirstStored) {
 
     ASSERT_EQ(2u, mgr->SyncFeed("urlhaus").newIOCs);
     ASSERT_EQ(2u, mgr->SyncFeed("feodotracker").newIOCs);
-    const auto firstSeen = store->LookupIPv4("203.0.113.7").firstSeen;
+    const auto firstSeen = store->LookupIPv4("45.33.32.156").firstSeen;
     ASSERT_NE(0u, firstSeen);
     // Timestamps are in seconds: the re-sync must happen in a later second for a reset of
     // first-seen to be visible.
@@ -300,7 +331,7 @@ TEST(FeedSyncStore, ASecondSyncUpdatesWhatTheFirstStored) {
         EXPECT_EQ(2u, again.updatedIOCs) << feed << ": a re-synced indicator was not updated";
     }
     EXPECT_TRUE(store->LookupURL("http://malware.example/a.exe").found);
-    EXPECT_EQ(firstSeen, store->LookupIPv4("203.0.113.7").firstSeen) << "a re-sighting reset first-seen";
+    EXPECT_EQ(firstSeen, store->LookupIPv4("45.33.32.156").firstSeen) << "a re-sighting reset first-seen";
 
     mgr.reset();
     store->Shutdown();

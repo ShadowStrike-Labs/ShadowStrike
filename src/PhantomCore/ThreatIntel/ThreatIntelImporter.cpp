@@ -4939,17 +4939,10 @@ bool ThreatIntelImporter::ValidateEntry(IOCEntry& entry, const ImportOptions& op
     // before it can reach the match path. This narrows IOC input to what is
     // actionable; it does not weaken behavioural detection, and it does not touch
     // cloud/CDN ranges (where real C2 lives). Gated by validationLevel above, so a
-    // caller may opt out with ValidationLevel::None.
-    if (entry.type == IOCType::IPv4) {
-        const auto& ip = entry.value.ipv4;
-        if (Warninglist::ClassifyIpv4Octets(ip.octets[0], ip.octets[1],
-                                            ip.octets[2], ip.octets[3]) != nullptr) {
-            return false;
-        }
-    } else if (entry.type == IOCType::IPv6) {
-        if (Warninglist::ClassifyIpv6(entry.value.ipv6.address.data()) != nullptr) {
-            return false;
-        }
+    // caller may opt out with ValidationLevel::None. The feed sync applies the
+    // same test in ThreatIntelFeedManager::ApplyFeedDefaults.
+    if (Warninglist::ClassifyIndicator(entry) != nullptr) {
+        return false;
     }
     
     // Check allowed types

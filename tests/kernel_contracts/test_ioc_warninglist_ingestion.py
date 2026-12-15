@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Contract: imported IP IOCs in known-good infrastructure are dropped (task 253).
 
-A warninglist is the inverse of an IOC feed. The importer now rejects, at the
-ValidateEntry chokepoint, any IPv4/IPv6 indicator that falls in reserved/private/
-loopback/link-local/CGNAT/multicast space or on a well-known public DNS resolver,
+A warninglist is the inverse of an IOC feed. Both ingestion paths - the
+importer's ValidateEntry chokepoint and the feed sync's ApplyFeedDefaults - reject,
+through the shared Warninglist::ClassifyIndicator, any IPv4/IPv6 indicator that
+falls in reserved/private/loopback/link-local/CGNAT/multicast space or on a
+well-known public DNS resolver,
 because a feed that lists one of those as malicious is noise that would fire on
 benign traffic from every endpoint. This narrows IOC INPUT; it does not weaken
 behavioural detection.
@@ -24,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HDR = ROOT / "src/PhantomCore/ThreatIntel/NetworkWarninglist.hpp"
 IMPORTER = ROOT / "src/PhantomCore/ThreatIntel/ThreatIntelImporter.cpp"
+FEED_MANAGER = ROOT / "src/PhantomCore/ThreatIntel/ThreatIntelFeedManager.cpp"
 
 _V4ROW = re.compile(r'\{\s*0x([0-9A-Fa-f]{8})u?\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}')
 
@@ -120,14 +123,29 @@ class IocWarninglistIngestion(unittest.TestCase):
         self.assertIn('#include "NetworkWarninglist.hpp"', self.importer,
                       "the importer does not include the warninglist")
         body = _function_body(self.importer, "ThreatIntelImporter::ValidateEntry(")
-        self.assertIn("Warninglist::ClassifyIpv4Octets", body,
-                      "ValidateEntry does not classify IPv4 indicators against the warninglist")
-        self.assertIn("Warninglist::ClassifyIpv6", body,
-                      "ValidateEntry does not classify IPv6 indicators against the warninglist")
-        # Both arms must reject (return false) on a known-good hit.
-        self.assertGreaterEqual(
-            body.count("return false;"), 3,
-            "ValidateEntry does not reject warninglisted IPv4/IPv6 indicators")
+        self.assertRegex(
+            body, r"if \(Warninglist::ClassifyIndicator\(entry\) != nullptr\) \{\s*return false;",
+            "ValidateEntry does not reject indicators the warninglist classifies as known-good")
+
+    def test_classify_indicator_covers_both_address_families(self):
+        body = _function_body(_strip_c_comments(self.hdr), "ClassifyIndicator(const IOCEntry& entry)")
+        for needle in ("IOCType::IPv4", "ClassifyIpv4Octets(", "IOCType::IPv6", "ClassifyIpv6("):
+            self.assertIn(needle, body,
+                          f"ClassifyIndicator no longer handles {needle}; one address family "
+                          f"would reach the store unfiltered on every ingestion path")
+
+    def test_feed_sync_drops_warninglisted_ips(self):
+        # Feed syncs never pass through the importer, so the feed path needs its own
+        # call to the shared test or every synced feed bypasses the warninglist.
+        feed = _strip_c_comments(FEED_MANAGER.read_text(encoding="utf-8", errors="surrogateescape"))
+        self.assertIn('#include "NetworkWarninglist.hpp"', feed,
+                      "the feed manager does not include the warninglist")
+        body = _function_body(feed, "ThreatIntelFeedManager::ApplyFeedDefaults(")
+        self.assertRegex(
+            body, r"if \(Warninglist::ClassifyIndicator\(entry\) != nullptr\) \{\s*\+\+knownGood;\s*return true;",
+            "ApplyFeedDefaults does not drop known-good indicators from a feed sync")
+        self.assertIn("return disallowed + stringValued + knownGood;", body,
+                      "dropped known-good indicators are not counted in the sync's invalid total")
 
 
 if __name__ == "__main__":

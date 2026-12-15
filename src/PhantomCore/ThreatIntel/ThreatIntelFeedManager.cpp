@@ -33,6 +33,7 @@
 #include"ThreatIntelFeedManager_Util.hpp"
 #include "ThreatIntelDatabase.hpp"
 #include "ThreatIntelStore.hpp"
+#include "NetworkWarninglist.hpp" // Known-good infrastructure (task 253)
 #include "../Utils/Base64Utils.hpp"
 #include "../Utils/Logger.hpp"
 
@@ -5278,12 +5279,21 @@ size_t ThreatIntelFeedManager::ApplyFeedDefaults(const ThreatFeedConfig& config,
     const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
     size_t disallowed = 0;
     size_t stringValued = 0;
+    size_t knownGood = 0;
     
     std::erase_if(entries, [&](IOCEntry& entry) {
         if (!config.allowedTypes.empty() &&
             std::find(config.allowedTypes.begin(), config.allowedTypes.end(), entry.type) ==
                 config.allowedTypes.end()) {
             ++disallowed;
+            return true;
+        }
+        // Known-good network infrastructure is not an actionable IOC (task 253).
+        // The importer drops it in ValidateEntry, but a feed sync never passes
+        // through the importer, so a feed listing a private address or a public
+        // resolver stored a blockable indicator for traffic every endpoint makes.
+        if (Warninglist::ClassifyIndicator(entry) != nullptr) {
+            ++knownGood;
             return true;
         }
         // A string indicator is kept only when its text was stored during the parse
@@ -5316,7 +5326,12 @@ size_t ThreatIntelFeedManager::ApplyFeedDefaults(const ThreatFeedConfig& config,
                     L"Feed '%S': %llu domain/URL-type indicators not stored - no text store for this sync",
                     config.feedId.c_str(), static_cast<unsigned long long>(stringValued));
     }
-    return disallowed + stringValued;
+    if (knownGood > 0) {
+        SS_LOG_WARN(L"ThreatIntelFeedManager",
+                    L"Feed '%S': %llu indicators not stored - private, reserved or public-resolver addresses",
+                    config.feedId.c_str(), static_cast<unsigned long long>(knownGood));
+    }
+    return disallowed + stringValued + knownGood;
 }
 
 void ThreatIntelFeedManager::UpdateManagerStats() {
