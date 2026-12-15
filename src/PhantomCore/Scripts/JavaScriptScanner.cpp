@@ -467,6 +467,10 @@ public:
                                          double& outRiskScore,
                                          std::string& outThreatName) const;
 
+    void SetWhitelistStore(Whitelist::WhitelistStore* store) noexcept {
+        m_whitelistStore.store(store, std::memory_order_release);
+    }
+
 private:
     // Configuration
     mutable std::shared_mutex m_configMutex;
@@ -475,6 +479,9 @@ private:
     // State
     std::atomic<ModuleStatus> m_status{ModuleStatus::Uninitialized};
     std::atomic<bool> m_initialized{false};
+
+    // Known-good hash whitelist, injected and not owned (see SetWhitelistStore).
+    std::atomic<Whitelist::WhitelistStore*> m_whitelistStore{nullptr};
 
     // Callbacks
     mutable std::shared_mutex m_callbackMutex;
@@ -751,6 +758,10 @@ bool JavaScriptScanner::QueryThreatIntel(
     return m_impl->QueryThreatIntel(sha256Hash, outRiskScore, outThreatName);
 }
 
+void JavaScriptScanner::SetWhitelistStore(Whitelist::WhitelistStore* store) noexcept {
+    m_impl->SetWhitelistStore(store);
+}
+
 std::string JavaScriptScanner::GetVersionString() noexcept {
     try {
         char buf[32];
@@ -995,29 +1006,6 @@ JSScanResult JavaScriptScannerImpl::ScanContent(
         // Compute content hash
         result.sha256 = ComputeContentHash(content);
 
-        // Whitelist check by hash via WhitelistStore.
-        // WhitelistStore does not yet expose a Meyers' singleton (tracked SHADOW-4521).
-        // When it does, the fast-path below will skip scanning for known-good hashes.
-        if (!result.sha256.empty()) {
-            try {
-                Whitelist::WhitelistStore wlStore;
-                if (wlStore.IsInitialized()) {
-                    auto lookupResult = wlStore.IsHashWhitelisted(
-                        result.sha256, Whitelist::HashAlgorithm::SHA256);
-                    if (lookupResult.found) {
-                        result.status = JSScanStatus::Clean;
-                        result.description = "Whitelisted hash — scan skipped";
-                        SS_LOG_DEBUG(LOG_CATEGORY, L"Hash whitelisted, skipping: %hs",
-                            result.sha256.c_str());
-                        InsertCache(result.sha256, result);
-                        return result;
-                    }
-                }
-            } catch (...) {
-                SS_LOG_DEBUG(LOG_CATEGORY, L"WhitelistStore unavailable, continuing scan");
-            }
-        }
-
         // Cache lookup
         if (!result.sha256.empty()) {
             auto cached = LookupCache(result.sha256);
@@ -1056,6 +1044,26 @@ JSScanResult JavaScriptScannerImpl::ScanContent(
                 }
             } catch (...) {
                 SS_LOG_DEBUG(LOG_CATEGORY, L"ThreatIntelManager unavailable, skipping pre-scan");
+            }
+        }
+
+        // Known-good skip by hash. It sits AFTER the known-bad check above so a
+        // whitelist entry can never outrank threat intel, and the skip is not
+        // cached so the next scan of the same content reaches that check again.
+        // The store is injected (SetWhitelistStore), not built here: a
+        // default-constructed WhitelistStore is never initialised, so it cannot
+        // answer, and its constructor zero-fills a multi-megabyte query cache.
+        if (!result.sha256.empty()) {
+            if (auto* whitelist = m_whitelistStore.load(std::memory_order_acquire)) {
+                const auto lookup = whitelist->IsHashWhitelisted(
+                    result.sha256, Whitelist::HashAlgorithm::SHA256);
+                if (lookup.found) {
+                    result.status = JSScanStatus::SkippedWhitelisted;
+                    result.description = "Whitelisted hash - scan skipped";
+                    result.scanDuration = std::chrono::duration_cast<
+                        std::chrono::microseconds>(Clock::now() - startTime);
+                    return result;
+                }
             }
         }
 

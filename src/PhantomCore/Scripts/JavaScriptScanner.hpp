@@ -151,6 +151,10 @@ namespace ShadowStrike::Scripts {
     class JavaScriptScannerImpl;
 }
 
+namespace ShadowStrike::Whitelist {
+    class WhitelistStore;
+}
+
 namespace ShadowStrike {
 namespace Scripts {
 
@@ -695,6 +699,15 @@ public:
     [[nodiscard]] bool QueryThreatIntel(const std::string& sha256Hash,
                                          double& outRiskScore,
                                          std::string& outThreatName) const;
+
+    /// @brief Inject the whitelist consulted for known-good script hashes.
+    ///
+    /// A hash found in it skips analysis with SkippedWhitelisted, but only after
+    /// the threat-intel known-bad check, so a whitelist entry never outranks a
+    /// known-malicious verdict. The store is not owned: it must outlive the
+    /// scanner, or be cleared with nullptr first. With no store injected, every
+    /// script is analysed.
+    void SetWhitelistStore(Whitelist::WhitelistStore* store) noexcept;
 
 private:
     JavaScriptScanner();

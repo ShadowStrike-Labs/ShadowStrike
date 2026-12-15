@@ -23,6 +23,7 @@
 
 #include "../../../src/PhantomCore/Scripts/JavaScriptScanner.hpp"
 #include "../../../src/PhantomCore/Scripts/ScriptsWiring.hpp"
+#include "../../../src/PhantomCore/Whitelist/WhiteListStore.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -331,6 +332,82 @@ TEST_F(JavaScriptScannerTest, OnAccessDispatchForwardsTheWritingProcess) {
 
     ASSERT_EQ(seen.size(), 1u) << "the dispatcher did not reach the JavaScript scanner";
     EXPECT_EQ(seen.front(), 4242u) << "the dispatcher dropped the originating process";
+}
+
+// ============================================================================
+// Task 181: the known-good hash whitelist is injected, not built per scan.
+//
+// ScanContent default-constructed a WhitelistStore on the stack for every script. A
+// default-constructed store is never initialised, so the check could not succeed, and
+// its constructor zero-fills a 65,536-entry query cache on each call. The store is now
+// injected through SetWhitelistStore and consulted after the known-bad check.
+// ============================================================================
+namespace {
+
+// Clears the scanner's non-owning pointer before the test's store is destroyed.
+struct ScopedWhitelistInjection {
+    explicit ScopedWhitelistInjection(Whitelist::WhitelistStore* store) {
+        JavaScriptScanner::Instance().SetWhitelistStore(store);
+    }
+    ~ScopedWhitelistInjection() { JavaScriptScanner::Instance().SetWhitelistStore(nullptr); }
+    ScopedWhitelistInjection(const ScopedWhitelistInjection&) = delete;
+    ScopedWhitelistInjection& operator=(const ScopedWhitelistInjection&) = delete;
+};
+
+std::string Sha256Hex(std::string_view content) {
+    std::vector<uint8_t> digest;
+    Utils::HashUtils::Error err;
+    if (!Utils::HashUtils::Compute(Utils::HashUtils::Algorithm::SHA256, content.data(),
+                                   content.size(), digest, &err)) {
+        return {};
+    }
+    return Utils::HashUtils::ToHexLower(digest);
+}
+
+}  // namespace
+
+TEST_F(JavaScriptScannerTest, AnInjectedWhitelistSkipsAKnownGoodScriptAndNothingElse) {
+    auto& scanner = JavaScriptScanner::Instance();
+    ASSERT_TRUE(scanner.Initialize());
+
+    // Unique per run, so no cached verdict from another case can answer first.
+    const std::string stamp =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string knownGood = "var knownGood = '" + stamp + "'; knownGood.length;";
+    const std::string unknown = "var unknownScript = '" + stamp + "'; unknownScript.length;";
+    const std::string knownGoodHash = Sha256Hex(knownGood);
+    ASSERT_EQ(knownGoodHash.size(), 64u);
+
+    const auto dbPath = std::filesystem::temp_directory_path() /
+                        ("ss-js-whitelist-" + stamp + ".db");
+    {
+        Whitelist::WhitelistStore store;
+        ASSERT_TRUE(store.Create(dbPath.wstring(), 4ULL * 1024 * 1024).IsSuccess());
+        ASSERT_TRUE(store.AddHash(knownGoodHash, Whitelist::HashAlgorithm::SHA256,
+                                  Whitelist::WhitelistReason::UserApproved)
+                        .IsSuccess());
+
+        ScopedWhitelistInjection inject(&store);
+
+        const auto skipped = scanner.ScanString(knownGood, "known-good.js");
+        EXPECT_EQ(skipped.status, JSScanStatus::SkippedWhitelisted) << skipped.description;
+        EXPECT_EQ(skipped.sha256, knownGoodHash);
+
+        // A store being present is not a reason to skip: an unlisted script is analysed.
+        const auto analysed = scanner.ScanString(unknown, "unknown.js");
+        EXPECT_NE(analysed.status, JSScanStatus::SkippedWhitelisted);
+        EXPECT_NE(analysed.status, JSScanStatus::ErrorInternal) << analysed.description;
+
+        store.Close();
+    }
+
+    // With no store injected, the listed script is analysed in full as well.
+    const auto withoutStore = scanner.ScanString(knownGood, "known-good.js");
+    EXPECT_NE(withoutStore.status, JSScanStatus::SkippedWhitelisted);
+    EXPECT_NE(withoutStore.status, JSScanStatus::ErrorInternal) << withoutStore.description;
+
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
 }
 
 }  // namespace ShadowStrike::Scripts::Test
