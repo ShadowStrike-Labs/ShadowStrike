@@ -1455,31 +1455,6 @@ struct FileSystemFilter::Impl {
             m_config.cacheTTLSeconds = policy.cacheTTLSeconds;
         }
 
-        // Forward policy to kernel driver if connected
-        if (m_hPort != INVALID_HANDLE_VALUE) {
-            struct PolicyMsg {
-                FilterMessageHeader fsfHeader;
-                PolicyUpdate payload;
-            };
-            PolicyMsg msg{};
-            msg.fsfHeader.magic = FilterConstants::MESSAGE_MAGIC;
-            msg.fsfHeader.version = FilterConstants::PROTOCOL_VERSION;
-            msg.fsfHeader.messageType = FilterMessageType::UpdatePolicy;
-            msg.fsfHeader.messageId = GenerateMessageId();
-            msg.fsfHeader.dataSize = static_cast<uint32_t>(sizeof(PolicyUpdate));
-            msg.payload = policy;
-
-            DWORD bytesReturned = 0;
-            HRESULT hr = FilterSendMessage(
-                m_hPort, &msg, sizeof(msg),
-                nullptr, 0, &bytesReturned);
-            if (FAILED(hr)) {
-                Utils::Logger::Warn(
-                    "FileSystemFilter: Failed to forward policy to driver: 0x{:08X}",
-                    static_cast<uint32_t>(hr));
-            }
-        }
-
         Utils::Logger::Info("FileSystemFilter: Policy updated");
         return true;
     }
@@ -1778,56 +1753,6 @@ bool FileSystemFilter::IsProcessExcluded(const std::wstring& processName,
         }
     }
     return false;
-}
-
-bool FileSystemFilter::SyncExclusionsToDriver() {
-    if (m_impl->m_hPort == INVALID_HANDLE_VALUE) {
-        Utils::Logger::Warn("FileSystemFilter: Cannot sync exclusions — driver not connected");
-        return false;
-    }
-
-    std::shared_lock lock(m_impl->m_exclusionMutex);
-
-    // Serialize each exclusion and send to driver via FilterSendMessage
-    for (const auto& excl : m_impl->m_exclusions) {
-        if (excl.expiration.has_value() && Now() > excl.expiration.value()) continue;
-
-        struct ExclMsg {
-            FilterMessageHeader header;
-            uint32_t exclusionType;
-            uint16_t patternLength;
-            wchar_t pattern[260];
-        };
-        ExclMsg msg{};
-
-        msg.header.magic = FilterConstants::MESSAGE_MAGIC;
-        msg.header.version = FilterConstants::PROTOCOL_VERSION;
-        msg.header.messageType = FilterMessageType::UpdateExclusions;
-        msg.header.messageId = GenerateMessageId();
-        msg.exclusionType = static_cast<uint32_t>(excl.type);
-        size_t copyLen = (std::min)(excl.pattern.size(), static_cast<size_t>(259));
-        wcsncpy_s(msg.pattern, excl.pattern.c_str(), copyLen);
-        msg.patternLength = static_cast<uint16_t>(copyLen);
-        msg.header.dataSize = static_cast<uint32_t>(
-            sizeof(msg.exclusionType) + sizeof(msg.patternLength) +
-            (copyLen + 1) * sizeof(wchar_t));
-
-        DWORD bytesReturned = 0;
-        HRESULT hr = FilterSendMessage(
-            m_impl->m_hPort, &msg,
-            sizeof(msg.header) + msg.header.dataSize,
-            nullptr, 0, &bytesReturned);
-        if (FAILED(hr)) {
-            Utils::Logger::Error(
-                "FileSystemFilter: Failed to sync exclusion '{}' to driver: 0x{:08X}",
-                Utils::StringUtils::ToNarrow(excl.pattern), static_cast<uint32_t>(hr));
-            return false;
-        }
-    }
-
-    Utils::Logger::Info("FileSystemFilter: {} exclusions synced to driver",
-        m_impl->m_exclusions.size());
-    return true;
 }
 
 // ============================================================================

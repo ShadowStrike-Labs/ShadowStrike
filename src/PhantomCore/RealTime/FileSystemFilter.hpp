@@ -415,31 +415,6 @@ enum class FilterMessageType : uint16_t {
     NotifyADSCreate = 108,
     
     // -------------------------------------------------------------------------
-    // Control Messages (User → Kernel)
-    // -------------------------------------------------------------------------
-    
-    /// @brief Query driver status
-    QueryDriverStatus = 200,
-    
-    /// @brief Update filter policy
-    UpdatePolicy = 201,
-    
-    /// @brief Update path exclusions
-    UpdateExclusions = 202,
-    
-    /// @brief Enable filtering
-    EnableFiltering = 203,
-    
-    /// @brief Disable filtering
-    DisableFiltering = 204,
-    
-    /// @brief Flush cache
-    FlushCache = 205,
-    
-    /// @brief Get driver statistics
-    GetStatistics = 206,
-    
-    // -------------------------------------------------------------------------
     // Replies (User → Kernel)
     // -------------------------------------------------------------------------
     
@@ -1309,7 +1284,8 @@ public:
     // =========================================================================
 
     /**
-     * @brief Update filter policy in kernel.
+     * @brief Update the filter's user-mode scan policy. The driver keeps its own
+     *        configuration; there is no user-to-kernel policy message.
      */
     bool UpdatePolicy(const PolicyUpdate& policy);
 
@@ -1379,11 +1355,6 @@ public:
         const std::wstring& processName,
         const std::wstring& processPath = L""
     ) const;
-
-    /**
-     * @brief Sync exclusions to kernel driver.
-     */
-    bool SyncExclusionsToDriver();
 
     // =========================================================================
     // Verdict Operations
