@@ -22,14 +22,14 @@
  *
  * @file FileLockManager.cpp
  * @brief Enterprise-grade file lock detection, handle management, and
- *        APT-grade threat correlation with kernel driver integration.
+ *        APT-grade threat correlation on lock owners. Runs entirely in user
+ *        mode; it has no channel to the kernel driver.
  *
  * Architecture:
  * - PIMPL pattern for ABI stability
  * - Meyers Singleton for thread-safe instance management
  * - NtQuerySystemInformation(SystemExtendedHandleInformationClass) for deep handle enum
  * - Windows Restart Manager for application-aware unlocking
- * - FilterSendMessage for kernel-mode force-close operations
  * - File ID-based handle matching (robust against symlinks/junctions)
  * - APT behavioral pattern detection in lock analysis
  * - Process trust verification (signature, injection, elevation)
@@ -41,7 +41,6 @@
  */
 
 #include "pch.h"
-#include "../../Communication/FilterPortGate.hpp"
 #include "FileLockManager.hpp"
 
 #include "../../Utils/Logger.hpp"
@@ -55,7 +54,6 @@
 #include <RestartManager.h>
 #include <Psapi.h>
 #include <tlhelp32.h>
-#include <fltUser.h>
 #include <Softpub.h>
 #include <wintrust.h>
 
@@ -69,7 +67,6 @@
 
 #pragma comment(lib, "Rstrtmgr.lib")
 #pragma comment(lib, "ntdll.lib")
-#pragma comment(lib, "FltLib.lib")
 #pragma comment(lib, "Wintrust.lib")
 
 namespace fs = std::filesystem;
@@ -87,7 +84,6 @@ namespace {
 
     constexpr uint32_t SYSTEM_PID = 4;
     constexpr uint32_t IDLE_PID = 0;
-    constexpr const wchar_t* SHADOWSTRIKE_FILTER_PORT = L"\\ShadowStrikePort";
 
     constexpr std::wstring_view CRITICAL_PROC_NAMES[] = {
         L"system", L"csrss.exe", L"smss.exe", L"wininit.exe", L"services.exe",
@@ -171,7 +167,6 @@ struct InternalStatistics {
     std::atomic<uint64_t> processesTerminated{ 0 };
     std::atomic<uint64_t> handlesClosed{ 0 };
     std::atomic<uint64_t> rebootScheduled{ 0 };
-    std::atomic<uint64_t> kernelUnlocks{ 0 };
     std::atomic<uint64_t> handleEnumerations{ 0 };
     std::atomic<uint64_t> threatsDetected{ 0 };
 
@@ -183,7 +178,6 @@ struct InternalStatistics {
         s.processesTerminated = processesTerminated.load(std::memory_order_relaxed);
         s.handlesClosed = handlesClosed.load(std::memory_order_relaxed);
         s.rebootScheduled = rebootScheduled.load(std::memory_order_relaxed);
-        s.kernelUnlocks = kernelUnlocks.load(std::memory_order_relaxed);
         s.handleEnumerations = handleEnumerations.load(std::memory_order_relaxed);
         s.threatsDetected = threatsDetected.load(std::memory_order_relaxed);
         return s;
@@ -191,26 +185,10 @@ struct InternalStatistics {
     void Reset() noexcept {
         locksDetected = 0; successfulUnlocks = 0; failedUnlocks = 0;
         processesTerminated = 0; handlesClosed = 0; rebootScheduled = 0;
-        kernelUnlocks = 0; handleEnumerations = 0; threatsDetected = 0;
+        handleEnumerations = 0; threatsDetected = 0;
     }
 };
 
-// ============================================================================
-// KERNEL COMMUNICATION PROTOCOL
-// ============================================================================
-namespace KernelProtocol {
-    enum class Command : uint32_t {
-        QueryFileLocks = 0x200, ForceCloseHandle = 0x201,
-        LockForQuarantine = 0x202, ReleaseFileLock = 0x203
-    };
-#pragma pack(push, 1)
-    struct RequestHeader { uint32_t command; uint32_t dataLength; };
-    struct ForceCloseRequest { RequestHeader header; uint32_t targetPid; uint64_t handleValue; wchar_t filePath[260]; };
-    struct QueryLocksRequest { RequestHeader header; wchar_t filePath[260]; };
-    struct ResponseHeader { uint32_t status; uint32_t dataLength; };
-    struct ForceCloseResponse { ResponseHeader header; uint32_t handlesAffected; uint32_t errorCode; };
-#pragma pack(pop)
-} // namespace KernelProtocol
 // ============================================================================
 // IMPLEMENTATION CLASS (PIMPL)
 // ============================================================================
@@ -233,11 +211,9 @@ public:
                 m_ntQueryObject = reinterpret_cast<NtQueryObjectFn>(GetProcAddress(hNtdll, "NtQueryObject"));
             }
             m_fileTypeIndex = ResolveFileObjectTypeIndex();
-            m_kernelDriverAvailable = CheckKernelDriver();
-            if (m_kernelDriverAvailable && config.allowKernelUnlock) ConnectToKernelDriverInternal();
             m_initialized = true;
-            SS_LOG_INFO(L"FileLockManager", L"Initialized v4.0 (debug=%s, kernel=%s, ntQuery=%s, fileTypeIdx=%u)",
-                m_hasDebugPrivilege ? L"yes" : L"no", m_kernelDriverAvailable ? L"yes" : L"no",
+            SS_LOG_INFO(L"FileLockManager", L"Initialized v4.0 (debug=%s, ntQuery=%s, fileTypeIdx=%u)",
+                m_hasDebugPrivilege ? L"yes" : L"no",
                 m_ntQuerySystemInfo ? L"yes" : L"no", static_cast<unsigned>(m_fileTypeIndex));
             return true;
         } catch (const std::exception& e) {
@@ -249,10 +225,8 @@ public:
     void Shutdown() noexcept {
         std::unique_lock lock(m_mutex);
         try {
-            DisconnectFromKernelDriverInternal();
             m_terminateCallback = nullptr;
             m_progressCallback = nullptr;
-            m_lockEventCallback = nullptr;
             m_initialized = false;
         } catch (...) {}
     }
@@ -402,13 +376,6 @@ public:
                 m_stats.successfulUnlocks.fetch_add(1, std::memory_order_relaxed);
                 FinalizeResult(result, t0); return result;
             }
-            if (m_config.allowKernelUnlock && m_kernelDriverAvailable &&
-                TryKernelUnlock(filePath, result) && !IsFileLocked(filePath)) {
-                result.result = UnlockResult::Success; result.method = UnlockMethod::KernelDriver;
-                m_stats.successfulUnlocks.fetch_add(1, std::memory_order_relaxed);
-                m_stats.kernelUnlocks.fetch_add(1, std::memory_order_relaxed);
-                FinalizeResult(result, t0); return result;
-            }
             if (m_config.allowProcessTermination && TryProcessTerminate(owners, result)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (!IsFileLocked(filePath)) {
@@ -449,7 +416,6 @@ public:
             case UnlockMethod::HandleClose: { auto o = GetLockingProcesses(filePath); result.result = TryHandleClose(o, result) ? UnlockResult::Success : UnlockResult::Failed; break; }
             case UnlockMethod::ProcessTerminate: { auto o = GetLockingProcesses(filePath); result.result = TryProcessTerminate(o, result) ? UnlockResult::Success : UnlockResult::Failed; break; }
             case UnlockMethod::RestartManager: result.result = TryRestartManager(filePath, result) ? UnlockResult::Success : UnlockResult::Failed; break;
-            case UnlockMethod::KernelDriver: result.result = TryKernelUnlock(filePath, result) ? UnlockResult::Success : UnlockResult::Failed; break;
             case UnlockMethod::DeleteOnReboot:
                 if (ScheduleDeleteOnRebootInternal(filePath)) { result.result = UnlockResult::RequiresReboot; result.requiresReboot = true; m_stats.rebootScheduled.fetch_add(1, std::memory_order_relaxed); }
                 else result.result = UnlockResult::Failed; break;
@@ -477,7 +443,6 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (!IsFileLocked(filePath)) unlocked = true;
             }
-            if (!unlocked && m_kernelDriverAvailable && TryKernelUnlock(filePath, result) && !IsFileLocked(filePath)) unlocked = true;
             if (!unlocked && ScheduleDeleteOnRebootInternal(filePath)) {
                 result.result = UnlockResult::RequiresReboot; result.requiresReboot = true;
                 m_stats.rebootScheduled.fetch_add(1, std::memory_order_relaxed); return result;
@@ -643,78 +608,6 @@ public:
     }
 
     // ========================================================================
-    // KERNEL INTEGRATION
-    // ========================================================================
-
-    bool KernelUnlockFileOp(const std::wstring& filePath) {
-        try {
-            std::lock_guard kernelLock(m_kernelMutex);
-            if (!m_kernelDriverAvailable || !m_kernelPortConnected) { if (!ConnectToKernelDriverInternalLocked()) return false; }
-            KernelProtocol::ForceCloseRequest req{};
-
-            // The kernel protocol carries paths in a fixed-size wchar_t buffer
-            // (req.filePath). Silently truncating the path would cause the
-            // driver to act on the wrong file — a critical correctness and
-            // safety bug for force-close. Reject paths that don't fit.
-            const size_t maxChars = _countof(req.filePath) - 1; // reserve NUL
-            if (filePath.length() > maxChars) {
-                SS_LOG_ERROR(L"FileLockManager",
-                    L"Kernel unlock rejected: path length %zu exceeds protocol limit %zu",
-                    filePath.length(), maxChars);
-                return false;
-            }
-
-            req.header.command = static_cast<uint32_t>(KernelProtocol::Command::ForceCloseHandle);
-            req.header.dataLength = sizeof(req) - sizeof(req.header);
-            req.targetPid = 0;    // 0 signals kernel to close all process handles for this file
-            req.handleValue = 0;  // 0 signals kernel to close all handles (not a specific one)
-            if (wcsncpy_s(req.filePath, _countof(req.filePath),
-                          filePath.c_str(), filePath.length()) != 0) {
-                SS_LOG_ERROR(L"FileLockManager", L"wcsncpy_s failed encoding kernel request");
-                return false;
-            }
-            KernelProtocol::ForceCloseResponse resp{}; DWORD bytesRet = 0;
-            HRESULT hr = FilterSendMessage(m_kernelPort, &req, sizeof(req), &resp, sizeof(resp), &bytesRet);
-            if (SUCCEEDED(hr) && bytesRet >= sizeof(resp) && resp.header.status == 0) {
-                m_stats.kernelUnlocks.fetch_add(1, std::memory_order_relaxed);
-                SS_LOG_INFO(L"FileLockManager", L"Kernel force-closed %u handle(s) for %s", resp.handlesAffected, filePath.c_str());
-                return resp.handlesAffected > 0;
-            }
-            return false;
-        } catch (...) { return false; }
-    }
-
-    [[nodiscard]] bool IsKernelDriverAvailableOp() const noexcept { return m_kernelDriverAvailable; }
-
-    bool ConnectToKernelDriverInternal() {
-        std::lock_guard kernelLock(m_kernelMutex);
-        return ConnectToKernelDriverInternalLocked();
-    }
-
-    // Must be called with m_kernelMutex held
-    bool ConnectToKernelDriverInternalLocked() {
-        if (m_kernelPortConnected && m_kernelPort != INVALID_HANDLE_VALUE) return true;
-        for (uint32_t i = 0; i < FileLockManagerConstants::KERNEL_CONNECT_RETRY_COUNT; ++i) {
-            HANDLE newPort = INVALID_HANDLE_VALUE;
-            HRESULT hr = Communication::FilterPortGate::Connect(
-                SHADOWSTRIKE_FILTER_PORT, nullptr, 0, &newPort, "FileLockManager");
-            if (SUCCEEDED(hr) && newPort != INVALID_HANDLE_VALUE) {
-                m_kernelPort = newPort;
-                m_kernelPortConnected = true;
-                SS_LOG_INFO(L"FileLockManager", L"Connected to kernel driver port");
-                return true;
-            }
-            if (i + 1 < FileLockManagerConstants::KERNEL_CONNECT_RETRY_COUNT)
-                std::this_thread::sleep_for(std::chrono::milliseconds(FileLockManagerConstants::KERNEL_CONNECT_RETRY_DELAY_MS));
-        }
-        return false;
-    }
-
-    void DisconnectFromKernelDriverInternal() noexcept {
-        if (m_kernelPort != INVALID_HANDLE_VALUE && m_kernelPort != nullptr) { ::CloseHandle(m_kernelPort); m_kernelPort = INVALID_HANDLE_VALUE; }
-        m_kernelPortConnected = false;
-    }
-    // ========================================================================
     // PRIVATE HELPERS
     // ========================================================================
 
@@ -745,19 +638,6 @@ public:
             if (!LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &tp.Privileges[0].Luid)) return false;
             tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
             return AdjustTokenPrivileges(hToken.Get(), FALSE, &tp, sizeof(tp), nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
-        } catch (...) { return false; }
-    }
-
-    bool CheckKernelDriver() const noexcept {
-        try {
-            HANDLE hPort = INVALID_HANDLE_VALUE;
-            HRESULT hr = Communication::FilterPortGate::Connect(
-                SHADOWSTRIKE_FILTER_PORT, nullptr, 0, &hPort, "FileLockManager-probe");
-            if (SUCCEEDED(hr) && hPort != INVALID_HANDLE_VALUE) {
-                ::CloseHandle(hPort);
-                return true;
-            }
-            return false;
         } catch (...) { return false; }
     }
 
@@ -1087,14 +967,6 @@ public:
         return any;
     }
 
-    bool TryKernelUnlock(const std::wstring& filePath, UnlockOperation& result) {
-        try {
-            if (KernelUnlockFileOp(filePath)) return true;
-            result.errors.push_back("Kernel unlock failed");
-        } catch (...) { result.errors.push_back("Kernel unlock exception"); }
-        return false;
-    }
-
     void FinalizeResult(UnlockOperation& r, std::chrono::steady_clock::time_point t0) const {
         r.duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
     }
@@ -1126,11 +998,6 @@ public:
         m_config.protectSystemProcesses = protect;
     }
 
-    void DisconnectKernelDriverOp() noexcept {
-        std::lock_guard lk(m_kernelMutex);
-        DisconnectFromKernelDriverInternal();
-    }
-
     void SetTerminateCallbackOp(TerminateCallback cb) {
         std::lock_guard lk(m_callbackMutex);
         m_terminateCallback = std::move(cb);
@@ -1141,25 +1008,16 @@ public:
         m_progressCallback = std::move(cb);
     }
 
-    void SetLockEventCallbackOp(LockEventCallback cb) {
-        std::lock_guard lk(m_callbackMutex);
-        m_lockEventCallback = std::move(cb);
-    }
-
     // ========================================================================
     // MEMBER VARIABLES
     // ========================================================================
 
     mutable std::shared_mutex m_mutex;
     mutable std::shared_mutex m_pendingMutex;
-    std::mutex m_kernelMutex; // Protects kernel port connect/disconnect/send
     mutable std::mutex m_callbackMutex; // Protects callback function objects
     FileLockManagerConfig m_config{};
     bool m_initialized = false;
     bool m_hasDebugPrivilege = false;
-    bool m_kernelDriverAvailable = false;
-    bool m_kernelPortConnected = false;
-    HANDLE m_kernelPort = INVALID_HANDLE_VALUE;
     uint8_t m_fileTypeIndex = 0;
 
     NtQuerySystemInformationFn m_ntQuerySystemInfo = nullptr;
@@ -1170,7 +1028,6 @@ public:
 
     TerminateCallback m_terminateCallback;
     UnlockProgressCallback m_progressCallback;
-    LockEventCallback m_lockEventCallback;
 };
 
 // ============================================================================
@@ -1181,7 +1038,6 @@ FileLockManagerConfig FileLockManagerConfig::CreateDefault() noexcept {
     FileLockManagerConfig cfg;
     cfg.allowRestartManager = true;
     cfg.allowProcessTermination = false;
-    cfg.allowKernelUnlock = true;
     cfg.protectCriticalProcesses = true;
     cfg.protectSystemProcesses = true;
     cfg.protectServices = true;
@@ -1194,7 +1050,6 @@ FileLockManagerConfig FileLockManagerConfig::CreateAggressive() noexcept {
     FileLockManagerConfig cfg;
     cfg.allowRestartManager = true;
     cfg.allowProcessTermination = true;
-    cfg.allowKernelUnlock = true;
     cfg.protectCriticalProcesses = true;
     cfg.protectSystemProcesses = false;
     cfg.protectServices = false;
@@ -1207,7 +1062,6 @@ FileLockManagerConfig FileLockManagerConfig::CreateSafe() noexcept {
     FileLockManagerConfig cfg;
     cfg.allowRestartManager = true;
     cfg.allowProcessTermination = false;
-    cfg.allowKernelUnlock = false;
     cfg.protectCriticalProcesses = true;
     cfg.protectSystemProcesses = true;
     cfg.protectServices = true;
@@ -1222,7 +1076,7 @@ FileLockManagerConfig FileLockManagerConfig::CreateSafe() noexcept {
 
 void FileLockManagerStatistics::Reset() noexcept {
     locksDetected = 0; successfulUnlocks = 0; failedUnlocks = 0;
-    handlesClosed = 0; processesTerminated = 0; kernelUnlocks = 0;
+    handlesClosed = 0; processesTerminated = 0;
     rebootScheduled = 0; handleEnumerations = 0; threatsDetected = 0;
 }
 
@@ -1270,10 +1124,6 @@ bool FileLockManager::ScheduleMoveOnReboot(const std::wstring& src, const std::w
 std::vector<PendingOperation> FileLockManager::GetPendingOperations() const { return m_impl->GetPendingOperationsOp(); }
 bool FileLockManager::CancelPendingOperation(const std::wstring& sp) { return m_impl->CancelPendingOperationOp(sp); }
 
-bool FileLockManager::KernelUnlockFile(const std::wstring& filePath) { return m_impl->KernelUnlockFileOp(filePath); }
-bool FileLockManager::IsKernelDriverAvailable() const noexcept { return m_impl->IsKernelDriverAvailableOp(); }
-bool FileLockManager::ConnectKernelDriver() { return m_impl->ConnectToKernelDriverInternal(); }
-
 ThreatAssessment FileLockManager::AnalyzeThreat(const FileLockInfo& lockInfo) const {
     return m_impl->AnalyzeThreatInternal(lockInfo);
 }
@@ -1288,9 +1138,7 @@ FileLockManagerStatistics FileLockManager::GetStatistics() const noexcept {
 
 void FileLockManager::SetTerminateCallback(TerminateCallback cb) { m_impl->SetTerminateCallbackOp(std::move(cb)); }
 void FileLockManager::SetProgressCallback(UnlockProgressCallback cb) { m_impl->SetProgressCallbackOp(std::move(cb)); }
-void FileLockManager::SetLockEventCallback(LockEventCallback cb) { m_impl->SetLockEventCallbackOp(std::move(cb)); }
 
-void FileLockManager::DisconnectKernelDriver() noexcept { m_impl->DisconnectKernelDriverOp(); }
 void FileLockManager::SetAllowProcessTermination(bool allow) noexcept { m_impl->SetAllowProcessTerminationOp(allow); }
 void FileLockManager::SetProtectSystemProcesses(bool protect) noexcept { m_impl->SetProtectSystemProcessesOp(protect); }
 void FileLockManager::ResetStatistics() noexcept { m_impl->m_stats.Reset(); }

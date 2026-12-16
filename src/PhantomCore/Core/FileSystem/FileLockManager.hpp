@@ -39,7 +39,6 @@
  *    - Handle duplication
  *    - Handle closure
  *    - Safe handle termination
- *    - Kernel driver integration
  *
  * 3. PROCESS MANAGEMENT
  *    - Locking process identification
@@ -67,18 +66,17 @@
  *   │  └──────────────┘  └──────────────┘  └──────────────────────────┘  │
  *   │                                                                     │
  *   │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────────┐  │
- *   │  │HandleCloser  │  │ RebootScheduler│ │   KernelIntegration     │  │
+ *   │  │HandleCloser  │  │ RebootScheduler│ │   ThreatCorrelation     │  │
  *   │  │              │  │              │  │                          │  │
- *   │  │ - Duplicate  │  │ - MoveFileEx │  │ - Driver comm            │  │
- *   │  │ - Close      │  │ - Schedule   │  │ - Kernel close           │  │
- *   │  │ - Terminate  │  │ - Track      │  │ - Force unlock           │  │
+ *   │  │ - Duplicate  │  │ - MoveFileEx │  │ - Lock patterns          │  │
+ *   │  │ - Close      │  │ - Schedule   │  │ - Owner trust            │  │
+ *   │  │ - Terminate  │  │ - Track      │  │ - Threat score           │  │
  *   │  └──────────────┘  └──────────────┘  └──────────────────────────┘  │
  *   └─────────────────────────────────────────────────────────────────────┘
  *
  * Integration Points:
  * ===================
  * - Quarantine: File isolation
- * - Kernel Driver: Force unlock
  * - Process Monitor: Process identification
  *
  * @author ShadowStrike Security Team
@@ -149,11 +147,6 @@ namespace FileLockManagerConstants {
     constexpr uint32_t HANDLE_ENUM_MAX_BUFFER_MB = 256;
     constexpr uint32_t HANDLE_QUERY_TIMEOUT_MS = 200;
 
-    // Kernel communication
-    constexpr uint32_t KERNEL_MESSAGE_TIMEOUT_MS = 3000;
-    constexpr uint32_t KERNEL_CONNECT_RETRY_COUNT = 3;
-    constexpr uint32_t KERNEL_CONNECT_RETRY_DELAY_MS = 1000;
-
     // APT threat correlation
     constexpr uint32_t SUSPICIOUS_LOCK_COUNT_THRESHOLD = 50;
     constexpr double HIGH_THREAT_SCORE_THRESHOLD = 0.75;
@@ -204,7 +197,6 @@ enum class UnlockMethod : uint8_t {
     HandleClose = 1,               // Close duplicate handle
     ProcessTerminate = 2,          // Terminate process
     RestartManager = 3,            // Use Restart Manager
-    KernelDriver = 4,              // Use kernel driver
     DeleteOnReboot = 5             // Schedule for reboot
 };
 
@@ -373,7 +365,6 @@ struct alignas(64) PendingOperation {
 struct alignas(32) FileLockManagerConfig {
     // Operation settings
     bool allowProcessTermination{ false };
-    bool allowKernelUnlock{ true };
     bool allowRestartManager{ true };
     uint32_t unlockTimeoutMs{ FileLockManagerConstants::UNLOCK_TIMEOUT_MS };
 
@@ -403,7 +394,6 @@ struct alignas(64) FileLockManagerStatistics {
     uint64_t processesTerminated{ 0 };
     uint64_t handlesClosed{ 0 };
     uint64_t rebootScheduled{ 0 };
-    uint64_t kernelUnlocks{ 0 };
     uint64_t handleEnumerations{ 0 };
     uint64_t threatsDetected{ 0 };
 
@@ -423,11 +413,6 @@ using TerminateCallback = std::function<bool(const LockOwner& owner)>;
  * @brief Callback for unlock progress.
  */
 using UnlockProgressCallback = std::function<void(const std::wstring& status, uint32_t percent)>;
-
-/**
- * @brief Callback for real-time lock events from kernel.
- */
-using LockEventCallback = std::function<void(const FileLockInfo& lockInfo)>;
 
 // ============================================================================
 // MAIN CLASS DEFINITION
@@ -620,34 +605,6 @@ public:
     [[nodiscard]] bool CancelPendingOperation(const std::wstring& sourcePath);
 
     // ========================================================================
-    // KERNEL INTEGRATION
-    // ========================================================================
-
-    /**
-     * @brief Uses kernel driver to unlock file.
-     * @param filePath Path to file.
-     * @return True if successful.
-     */
-    [[nodiscard]] bool KernelUnlockFile(const std::wstring& filePath);
-
-    /**
-     * @brief Checks if kernel driver is available.
-     * @return True if available.
-     */
-    [[nodiscard]] bool IsKernelDriverAvailable() const noexcept;
-
-    /**
-     * @brief Connects to the PhantomSensor kernel driver for file lock ops.
-     * @return True if connection established.
-     */
-    [[nodiscard]] bool ConnectKernelDriver();
-
-    /**
-     * @brief Disconnects from the kernel driver.
-     */
-    void DisconnectKernelDriver() noexcept;
-
-    // ========================================================================
     // APT THREAT ANALYSIS
     // ========================================================================
 
@@ -671,7 +628,6 @@ public:
 
     void SetTerminateCallback(TerminateCallback callback);
     void SetProgressCallback(UnlockProgressCallback callback);
-    void SetLockEventCallback(LockEventCallback callback);
 
     // ========================================================================
     // CONFIGURATION

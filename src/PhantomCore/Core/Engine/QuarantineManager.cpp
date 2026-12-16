@@ -1447,7 +1447,8 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
                 result.processesTerminated = terminated;
 
                 if (terminated.size() < lockingProcesses.size()) {
-                    // Escalate: try FileLockManager kernel-mode force-close
+                    // Escalate to FileLockManager: handle close, process termination
+                    // where allowed, otherwise delete on reboot.
                     SS_LOG_WARN(L"QuarantineManager", L"Not all processes terminated, escalating to FileLockManager");
                     auto unlockResult = flm.ForceUnlockFile(request.filePath);
                     if (unlockResult.result == ShadowStrike::Core::FileSystem::UnlockResult::Success) {
