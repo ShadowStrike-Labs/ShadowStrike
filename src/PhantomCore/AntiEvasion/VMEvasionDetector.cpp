@@ -2441,9 +2441,10 @@ void VMEvasionDetector::CheckWindows(VMEvasionResult& result) {
 // ============================================================================
 
 bool VMEvasionDetector::IsAntiVMEvasion(const CodeAnalysisResult& code) noexcept {
-    // A real privileged/descriptor instruction, a CPUID timing loop, or an RDTSC
-    // sandwich. CPUID/RDTSC frequency alone is intentionally excluded - see the header.
-    return code.hasPrivilegedInstructions || code.hasCpuidLoop || code.hasRdtscSandwich;
+    // A technique the code implements - never mnemonic frequency, and never the supporting
+    // TSC pair on its own. See "CODE EVIDENCE" above AnalyzeCodeBuffer.
+    return code.hasVmwareBackdoor || code.hasHypervisorCpuidLeaf ||
+           code.hasVmExitTiming || code.hasDescriptorTableProbe;
 }
 
 bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
@@ -2526,15 +2527,16 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         // decodes the instruction stream, so 0F 00 00 counts as SLDT only when it really is
         // an SLDT at an instruction boundary, and the score is graded, not pinned. This is
         // the same decoder AnalyzeProcessExtended already runs over this same region walk.
+        // Decoding is necessary but was not sufficient: a decoded mnemonic is a finding only
+        // when it implements a technique - see CODE EVIDENCE above AnalyzeCodeBuffer.
         ExtendedAnalysisConfig codeConfig;
-        codeConfig.detectCpuidLoops = true;
-        codeConfig.detectRdtscPatterns = true;
+        codeConfig.detectCpuidProbes = true;
+        codeConfig.detectTimingProbes = true;
         codeConfig.cancelFlag = config.cancelFlag;
 
         // Aggregate the per-region decode results. The process score is the MAX across
         // regions, not the sum: a real evasion routine concentrates its checks in one
-        // region, and summing would let incidental privileged instructions spread across
-        // many DLLs inflate a benign process.
+        // region, and summing would let unrelated images mapped into the process add up.
         CodeAnalysisResult agg;
 
         // 3. Scan Memory Regions - MEM_COMMIT, PAGE_EXECUTE_*, MEM_IMAGE (code sections)
@@ -2600,16 +2602,20 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
                         agg.vmInstructionCount     += regionResult.vmInstructionCount;
                         agg.timingInstructionCount += regionResult.timingInstructionCount;
                         agg.totalInstructionsAnalyzed += regionResult.totalInstructionsAnalyzed;
-                        agg.hasCpuidLoop     = agg.hasCpuidLoop     || regionResult.hasCpuidLoop;
-                        agg.hasRdtscSandwich = agg.hasRdtscSandwich || regionResult.hasRdtscSandwich;
-                        agg.hasPrivilegedInstructions =
-                            agg.hasPrivilegedInstructions || regionResult.hasPrivilegedInstructions;
+                        agg.hasVmwareBackdoor      = agg.hasVmwareBackdoor      || regionResult.hasVmwareBackdoor;
+                        agg.hasHypervisorCpuidLeaf = agg.hasHypervisorCpuidLeaf || regionResult.hasHypervisorCpuidLeaf;
+                        agg.hasVmExitTiming        = agg.hasVmExitTiming        || regionResult.hasVmExitTiming;
+                        agg.hasDescriptorTableProbe =
+                            agg.hasDescriptorTableProbe || regionResult.hasDescriptorTableProbe;
+                        agg.hasTscDeltaProbe       = agg.hasTscDeltaProbe       || regionResult.hasTscDeltaProbe;
+                        agg.systemInstructionsWithoutTechnique +=
+                            regionResult.systemInstructionsWithoutTechnique;
                         agg.evasionScore = std::max(agg.evasionScore, regionResult.evasionScore);
 
-                        // Convert decoded anti-VM instructions into technique detail for the
-                        // SOC. The bitmask records every technique; the detail vector is
-                        // capped so a packer region cannot flood telemetry (the counts and
-                        // score above are unaffected by the cap).
+                        // One technique detail per evidencing site, for the SOC. The bitmask
+                        // records every technique; the detail vector is capped so a hostile
+                        // region cannot flood telemetry (the flags and score above are
+                        // unaffected by the cap).
                         constexpr size_t kMaxTechniqueDetails = 256;
                         for (const auto& instr : regionResult.antiVMInstructions) {
                             result.detectedTechniques =
@@ -2624,7 +2630,7 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
                                 ? Utils::StringUtils::ToWide(instr.mnemonic)
                                 : Utils::StringUtils::ToWide(instr.fullText);
                             tech.address = instr.address;
-                            tech.severity = GetInstructionEvasionScore(instr.mnemonic);
+                            tech.severity = instr.evidenceScore;
                             tech.isActive = true;
                             const size_t rawLen = std::min<size_t>(instr.length, instr.rawBytes.size());
                             tech.codePattern.assign(instr.rawBytes.begin(),
@@ -2640,9 +2646,9 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
             pAddr += mbi.RegionSize ? mbi.RegionSize : sysInfo.dwPageSize;
         }
 
-        // SEMANTIC VERDICT, GRADED SCORE. Flag only on a real privileged/descriptor
-        // instruction or a CPUID loop or an RDTSC sandwich - never on raw byte frequency -
-        // and report the graded 0-100 score AnalyzeCodeBuffer computed, not a hardcoded 100.
+        // SEMANTIC VERDICT, GRADED SCORE. Convict only on a technique the decoded code
+        // implements (IsAntiVMEvasion) - never on mnemonic presence or byte frequency - and
+        // report the graded 0-100 score AnalyzeCodeBuffer computed, not a hardcoded 100.
         result.evasionScore = agg.evasionScore;
         result.hasAntiVMBehavior = IsAntiVMEvasion(agg);
         if (result.hasAntiVMBehavior && m_impl) {
@@ -3371,6 +3377,955 @@ float VMEvasionDetector::GetInstructionEvasionScore(std::string_view mnemonic) {
     return 0.0f;
 }
 
+// ============================================================================
+// CODE EVIDENCE - which decoded code is an anti-VM technique (task 395)
+// ============================================================================
+//
+// A FINDING IS A TECHNIQUE THE CODE IMPLEMENTS, NOT A MNEMONIC IT CONTAINS.
+//
+// The previous verdict fired on any privileged mnemonic, on two CPUIDs within 50
+// instructions, or on two RDTSCs within 200. Replayed over the first 10,000 instructions of
+// every executable region of 1,882 benign executables (System32, SysWOW64, Program Files and
+// the product's own staging, decoded with dumpbin), those predicates convicted 877 (47%):
+//   - CPUID pairs, 421 files: CPU feature detection. The MSVC CRT's __isa_available_init
+//     asks leaves 0, 1 and 7 back to back, so every MSVC-built image carries the pattern -
+//     svchost.exe, dllhost.exe and SearchProtocolHost.exe were convicted on exactly that.
+//   - privileged mnemonics, 499 files: data decoded as code. The product tray's
+//     `in eax, 6Fh` at RVA 0x7310 is entry 0x00006FE5 of a switch jump table; .NET IL,
+//     import tables and encrypted sections decode into the same artefacts.
+//   - RDTSC pairs, 23 files: mostly OpenSSL's bus-instrumentation entropy routine
+//     (rdtsc; clflush; lock add; rdtsc), linked into Steam, Defender ATP and others.
+// Under the rules below the same corpus convicts one file: hvsievaluator.exe, Microsoft's
+// Hyper-V evaluator, which really does query hypervisor CPUID leaf 0x40000003.
+//
+// Each technique is recognised from its operands and the instructions around it:
+//   - VMware backdoor: port I/O on DX (or VMCALL) with the protocol's magic in EAX or its
+//     port in DX - tracked through straight-line constants - or the magic as an immediate
+//     within kMagicWindow instructions (the EBX response check). User-mode port I/O has no
+//     other hypervisor meaning: every other port faults at CPL 3.
+//   - Hypervisor CPUID leaf: CPUID with EAX known to lie in 0x40000000-0x4FFFFFFF.
+//   - VM-exit timing: RDTSC .. CPUID .. RDTSC in straight-line code; CPUID forces a VM exit.
+//   - Descriptor-table probe (Red Pill, No Pill, SWIZZ, SMSW): the stored value is read
+//     again within kConsumeWindow instructions, into a local or a global, in a decoded
+//     neighbourhood free of data markers. A probe is useless unless its result is inspected.
+//   - A plain TSC pair is SUPPORTING evidence only: it raises the score but never convicts,
+//     because benign timing and entropy code does exactly the same. Plain RDTSC timing is
+//     the province of TimeBasedEvasionDetector, which RealTimeProtection runs on the same
+//     process-creation path (AnalyzeRDTSC: RDTSC frequency and RDTSC+CPUID combinations).
+//
+// CPUID and RDTSC frequency, INT n, ring-0-only instructions and IN/OUT on an 8-bit port
+// are never findings. The last two are DATA MARKERS: they fault in user mode, have no
+// hypervisor meaning there, and appear constantly when the sweep decodes non-code bytes.
+//
+// The score is a noisy-OR over the distinct technique classes found, so it grades the
+// strength of the evidence and cannot be inflated by repetition.
+
+namespace {
+
+namespace Disasm = Phantom::Disasm;
+
+// VMware backdoor protocol (open-vm-tools backdoor_def.h): EAX carries the magic, DX the
+// port; the hypervisor answers by writing the magic into EBX. The high-bandwidth port
+// carries REP INS/OUTS transfers.
+constexpr uint32_t kVmwareBackdoorMagic  = 0x564D5868u;   // 'VMXh'
+constexpr uint32_t kVmwareBackdoorPort   = 0x5658u;       // 'VX'
+constexpr uint32_t kVmwareBackdoorHbPort = 0x5659u;       // 'VY'
+
+// Intel and AMD reserve CPUID leaves 0x40000000-0x4FFFFFFF for hypervisors; a bare-metal
+// CPU has nothing there, so issuing one asks whether a hypervisor is present.
+constexpr uint32_t kHypervisorLeafFirst = 0x40000000u;
+constexpr uint32_t kHypervisorLeafLast  = 0x4FFFFFFFu;
+
+constexpr size_t kNeighbourhood     = 8;    // decoded instructions either side of a probe
+constexpr size_t kConsumeWindow     = 16;   // instructions in which a probe result is read
+constexpr size_t kMagicWindow       = 16;   // instructions either side searched for 'VMXh'
+constexpr size_t kTrapTimingWindow  = 32;   // RDTSC .. CPUID .. RDTSC
+constexpr size_t kTscPairWindow     = 16;   // RDTSC .. RDTSC
+constexpr size_t kMaxEvidenceSites  = 256;  // detail entries kept per region
+
+constexpr float kWeightVmwareBackdoor  = 0.95f;
+constexpr float kWeightVmExitTiming    = 0.85f;
+constexpr float kWeightHypervisorLeaf  = 0.80f;
+constexpr float kWeightTscDeltaProbe   = 0.40f;   // supporting: scored, never convicts
+
+constexpr int kRax = 0;
+constexpr int kRcx = 1;
+constexpr int kRdx = 2;
+constexpr int kRbx = 3;
+constexpr int kRsp = 4;
+constexpr int kRbp = 5;
+constexpr int kRsi = 6;
+constexpr int kRdi = 7;
+
+constexpr uint8_t kFlagMarker = 0x01;   // the decode at this index looks like data
+constexpr uint8_t kFlagMagic  = 0x02;   // an immediate operand equals the backdoor magic
+
+/// The bits of a general register's low 32 that an operand names. AH-BH are bits 8-15.
+struct GprLane {
+    int family = -1;        // 0..15 = RAX..R15, -1 = not a general register
+    uint32_t mask = 0;
+    unsigned shift = 0;
+};
+
+[[nodiscard]] GprLane LaneOf(Disasm::Register reg) noexcept {
+    using R = Disasm::Register;
+    const int v = static_cast<int>(reg);
+    const auto within = [v](R first, R last) noexcept {
+        return v >= static_cast<int>(first) && v <= static_cast<int>(last);
+    };
+    if (within(R::RAX, R::R15))  return { v - static_cast<int>(R::RAX), 0xFFFFFFFFu, 0 };
+    if (within(R::EAX, R::R15D)) return { v - static_cast<int>(R::EAX), 0xFFFFFFFFu, 0 };
+    if (within(R::AX, R::R15W))  return { v - static_cast<int>(R::AX), 0x0000FFFFu, 0 };
+    if (within(R::AL, R::BL))    return { v - static_cast<int>(R::AL), 0x000000FFu, 0 };
+    if (within(R::AH, R::BH))    return { v - static_cast<int>(R::AH), 0x0000FF00u, 8 };
+    if (within(R::SPL, R::DIL))  return { kRsp + (v - static_cast<int>(R::SPL)), 0x000000FFu, 0 };
+    if (within(R::R8B, R::R15B)) return { 8 + (v - static_cast<int>(R::R8B)), 0x000000FFu, 0 };
+    return {};
+}
+
+[[nodiscard]] bool LeavesStraightLine(Disasm::Mnemonic m) noexcept {
+    using M = Disasm::Mnemonic;
+    switch (m) {
+        case M::JMP: case M::CALL: case M::RET: case M::RETF:
+        case M::IRET: case M::IRETD: case M::IRETQ:
+        case M::INT: case M::INT1: case M::INT3: case M::INTO:
+        case M::SYSCALL: case M::SYSENTER: case M::SYSEXIT: case M::SYSRET:
+        case M::HLT: case M::UD0: case M::UD1: case M::UD2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool IsConditionalBranch(Disasm::Mnemonic m) noexcept {
+    using M = Disasm::Mnemonic;
+    switch (m) {
+        case M::JZ: case M::JNZ: case M::JO: case M::JNO: case M::JP: case M::JNP:
+        case M::JS: case M::JNS: case M::JB: case M::JBE: case M::JL: case M::JLE:
+        case M::JNB: case M::JNBE: case M::JNL: case M::JNLE:
+        case M::JCXZ: case M::JECXZ: case M::JRCXZ:
+        case M::LOOP: case M::LOOPE: case M::LOOPNE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Mnemonics whose first operand is written without being read.
+[[nodiscard]] bool OverwritesFirstOperand(Disasm::Mnemonic m) noexcept {
+    using M = Disasm::Mnemonic;
+    switch (m) {
+        case M::MOV: case M::MOVZX: case M::MOVSX: case M::MOVSXD: case M::LEA: case M::POP:
+        case M::SETZ: case M::SETNZ: case M::SETB: case M::SETNB: case M::SETBE: case M::SETNBE:
+        case M::SETL: case M::SETNL: case M::SETLE: case M::SETNLE:
+        case M::SETO: case M::SETNO: case M::SETS: case M::SETNS: case M::SETP: case M::SETNP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Constants that straight-line code has placed in each general register, bit by bit.
+/// Anything the tracker cannot evaluate becomes unknown; it never guesses, so a stale value
+/// can only come from a write it does not model, and the reset at every transfer bounds that.
+class ConstantTracker {
+public:
+    void Reset() noexcept { m_known.fill(0); }
+
+    void Forget(int family) noexcept {
+        if (family >= 0) {
+            m_known[static_cast<size_t>(family)] = 0;
+        }
+    }
+
+    [[nodiscard]] std::optional<uint32_t> Lane(const GprLane& lane) const noexcept {
+        if (lane.family < 0) {
+            return std::nullopt;
+        }
+        const auto f = static_cast<size_t>(lane.family);
+        if ((m_known[f] & lane.mask) != lane.mask) {
+            return std::nullopt;
+        }
+        return (m_value[f] & lane.mask) >> lane.shift;
+    }
+
+    [[nodiscard]] std::optional<uint32_t> Full(int family) const noexcept {
+        return Lane(GprLane{ family, 0xFFFFFFFFu, 0 });
+    }
+
+    [[nodiscard]] std::optional<uint32_t> Low16(int family) const noexcept {
+        return Lane(GprLane{ family, 0x0000FFFFu, 0 });
+    }
+
+    void Apply(const Disasm::DecodedInstruction& ins, const Disasm::DecodedOperand* ops) noexcept {
+        using M = Disasm::Mnemonic;
+        if (LeavesStraightLine(ins.mnemonic) ||
+            ins.mnemonic == M::POPA || ins.mnemonic == M::POPAD) {
+            Reset();
+            return;
+        }
+        switch (ins.mnemonic) {
+            case M::LOOP: case M::LOOPE: case M::LOOPNE:
+                Forget(kRcx);
+                return;
+            case M::CPUID:
+            case M::IN_INST:   // the VMware backdoor answers in EAX, EBX, ECX and EDX,
+            case M::VMCALL:    // over either transport
+                Forget(kRax); Forget(kRbx); Forget(kRcx); Forget(kRdx);
+                return;
+            case M::RDTSCP:
+                Forget(kRcx);
+                [[fallthrough]];
+            case M::RDTSC: case M::RDPMC: case M::RDMSR: case M::XGETBV:
+            case M::MUL: case M::DIV: case M::IDIV:
+            case M::CMPXCHG8B: case M::CMPXCHG16B:
+                Forget(kRax); Forget(kRdx);
+                return;
+            case M::CWD: case M::CDQ: case M::CQO:
+                Forget(kRdx);
+                return;
+            case M::CBW: case M::CWDE: case M::CDQE: case M::LAHF:
+                Forget(kRax);
+                return;
+            case M::LODSB: case M::LODSW: case M::LODSD: case M::LODSQ:
+                Forget(kRax);
+                [[fallthrough]];
+            case M::MOVSB: case M::MOVSW: case M::MOVSD_STR: case M::MOVSQ:
+            case M::STOSB: case M::STOSW: case M::STOSD: case M::STOSQ:
+            case M::SCASB: case M::SCASW: case M::SCASD: case M::SCASQ:
+            case M::CMPSB: case M::CMPSW: case M::CMPSD_STR: case M::CMPSQ:
+            case M::INS_INST: case M::OUTS_INST:
+                Forget(kRsi); Forget(kRdi);
+                if (ins.HasRep()) {
+                    Forget(kRcx);
+                }
+                return;
+            case M::IMUL:
+                if (ins.operand_count_visible <= 1) {
+                    Forget(kRax); Forget(kRdx);
+                    return;
+                }
+                break;
+            case M::XCHG: case M::XADD: case M::CMPXCHG:
+                if (ins.mnemonic == M::CMPXCHG) {
+                    Forget(kRax);
+                }
+                for (uint8_t k = 0; k < ins.operand_count_visible && k < 2; ++k) {
+                    if (ops[k].IsRegister()) {
+                        Forget(LaneOf(ops[k].reg.value).family);
+                    }
+                }
+                return;
+            case M::OUT_INST: case M::CMP: case M::TEST: case M::BT: case M::PUSH:
+            case M::PUSHF: case M::PUSHFQ: case M::PUSHFD: case M::PUSHA: case M::PUSHAD:
+                return;
+            default:
+                if (IsConditionalBranch(ins.mnemonic)) {
+                    return;
+                }
+                break;
+        }
+
+        if (ins.operand_count_visible == 0 || !ops[0].IsRegister()) {
+            return;
+        }
+        if (ins.opcode_map != 0) {
+            // Two- and three-byte opcodes never produce a constant this tracker models, and
+            // the decoder's generic ModRM path lists their operands reg-first whatever the
+            // instruction's direction (BTS, SHLD, CMPXCHG...), so forget every general
+            // register they name rather than trust the position.
+            for (uint8_t k = 0; k < ins.operand_count_visible && k < 2; ++k) {
+                if (ops[k].IsRegister()) {
+                    Forget(LaneOf(ops[k].reg.value).family);
+                }
+            }
+            return;
+        }
+        const GprLane dst = LaneOf(ops[0].reg.value);
+        if (dst.family < 0) {
+            return;
+        }
+        const bool hasSource = ins.operand_count_visible >= 2;
+        const std::optional<uint32_t> immediate = (hasSource && ops[1].IsImmediate())
+            ? std::optional<uint32_t>(static_cast<uint32_t>(ops[1].imm.value.u))
+            : std::nullopt;
+
+        switch (ins.mnemonic) {
+            case M::MOV:
+                if (immediate) {
+                    Set(dst, *immediate);
+                    return;
+                }
+                if (hasSource && ops[1].IsRegister()) {
+                    if (const auto v = Lane(LaneOf(ops[1].reg.value))) {
+                        Set(dst, *v);
+                        return;
+                    }
+                }
+                break;
+            case M::XOR: case M::SUB:
+                if (hasSource && ops[1].IsRegister() && ops[1].reg.value == ops[0].reg.value) {
+                    Set(dst, 0);
+                    return;
+                }
+                [[fallthrough]];
+            case M::ADD: case M::OR: case M::AND: {
+                const auto current = Lane(dst);
+                if (immediate && current) {
+                    uint32_t r = 0;
+                    switch (ins.mnemonic) {
+                        case M::ADD: r = *current + *immediate; break;
+                        case M::SUB: r = *current - *immediate; break;
+                        case M::OR:  r = *current | *immediate; break;
+                        case M::AND: r = *current & *immediate; break;
+                        default:     r = *current ^ *immediate; break;
+                    }
+                    Set(dst, r);
+                    return;
+                }
+                break;
+            }
+            case M::INC: case M::DEC:
+                if (const auto current = Lane(dst)) {
+                    Set(dst, ins.mnemonic == M::INC ? *current + 1u : *current - 1u);
+                    return;
+                }
+                break;
+            case M::LEA:
+                if (hasSource && ops[1].IsMemory() && dst.mask == 0xFFFFFFFFu &&
+                    ops[1].mem.index == Disasm::Register::NONE &&
+                    ops[1].mem.base != Disasm::Register::RIP) {
+                    const auto disp = static_cast<uint32_t>(ops[1].mem.disp.value);
+                    if (ops[1].mem.base == Disasm::Register::NONE) {
+                        Set(dst, disp);
+                        return;
+                    }
+                    const GprLane base = LaneOf(ops[1].mem.base);
+                    if (base.mask == 0xFFFFFFFFu) {
+                        if (const auto b = Lane(base)) {
+                            Set(dst, *b + disp);
+                            return;
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+        Forget(dst.family);
+    }
+
+private:
+    void Set(const GprLane& lane, uint32_t laneValue) noexcept {
+        const auto f = static_cast<size_t>(lane.family);
+        m_value[f] = (m_value[f] & ~lane.mask) | ((laneValue << lane.shift) & lane.mask);
+        m_known[f] |= lane.mask;
+    }
+
+    std::array<uint32_t, 16> m_value{};
+    std::array<uint32_t, 16> m_known{};
+};
+
+/// Instructions that user-mode code a compiler or a person wrote does not contain, but that
+/// appear constantly when the linear sweep decodes data: tables, IL, compressed or
+/// encrypted bytes. None of them is an anti-VM technique in user mode.
+[[nodiscard]] bool IsDataMarker(const Disasm::DecodedInstruction& ins,
+                                const Disasm::DecodedOperand* ops, bool is64Bit) noexcept {
+    using M = Disasm::Mnemonic;
+    switch (ins.mnemonic) {
+        // Ring-0 only: each faults at CPL 3 and none has a hypervisor meaning there.
+        case M::HLT: case M::CLI: case M::STI: case M::CLTS:
+        case M::INVD: case M::WBINVD: case M::INVLPG: case M::SWAPGS:
+        case M::RDMSR: case M::WRMSR:
+        case M::LGDT: case M::LIDT: case M::LLDT: case M::LTR: case M::LMSW:
+        case M::SYSRET: case M::SYSEXIT:
+        case M::IRET: case M::IRETD: case M::IRETQ:
+        case M::VMLAUNCH: case M::VMRESUME: case M::VMXOFF: case M::VMXON:
+        case M::VMREAD: case M::VMWRITE: case M::VMPTRLD: case M::VMPTRST: case M::VMCLEAR:
+        case M::INVEPT: case M::INVVPID:
+            return true;
+        // No hypervisor interface lives on ports 0-255, and the backdoor's string transfers
+        // carry REP; an 8-bit port or a bare INS/OUTS is decoded data.
+        case M::IN_INST: case M::OUT_INST:
+            return ins.opcode_map == 0 && ins.opcode >= 0xE4 && ins.opcode <= 0xE7;
+        case M::INS_INST: case M::OUTS_INST:
+            return !ins.HasRep();
+        // Windows code issues INT 3, 29h (fast fail), 2Ch (assertion), 2Dh (debug service)
+        // and 2Eh (the legacy system-call gate in ntdll's stubs); any other vector is data.
+        case M::INT: {
+            if (ins.operand_count_visible == 0 || !ops[0].IsImmediate()) {
+                return true;
+            }
+            const auto vector = static_cast<uint8_t>(ops[0].imm.value.u);
+            return !(vector == 0x03 || vector == 0x29 || vector == 0x2C ||
+                     vector == 0x2D || vector == 0x2E);
+        }
+        default:
+            break;
+    }
+    // MOV to or from a control or debug register.
+    if (ins.opcode_map == 1 && ins.opcode >= 0x20 && ins.opcode <= 0x23) {
+        return true;
+    }
+    // ADD r/m8, r8 with ModRM 00 is what a zero word decodes as.
+    if (ins.opcode_map == 0 && ins.opcode == 0x00 && ins.has_modrm && ins.modrm == 0x00) {
+        return true;
+    }
+    // 32-bit-only opcodes compilers do not emit. In 64-bit mode they do not decode at all,
+    // which marks them already.
+    if (!is64Bit && ins.opcode_map == 0) {
+        switch (ins.opcode) {
+            case 0x06: case 0x07: case 0x0E: case 0x16: case 0x17: case 0x1E: case 0x1F:
+            case 0x27: case 0x2F: case 0x37: case 0x3F:     // BCD adjust
+            case 0x62: case 0x63:                           // BOUND, ARPL
+            case 0x9A: case 0xEA:                           // far CALL, far JMP
+            case 0xC4: case 0xC5:                           // LES, LDS
+            case 0xCA: case 0xCB: case 0xCE:                // RETF, INTO
+            case 0xD4: case 0xD5: case 0xD6: case 0xD7:     // AAM, AAD, SALC, XLAT
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool HasBackdoorMagicImmediate(const Disasm::DecodedInstruction& ins,
+                                             const Disasm::DecodedOperand* ops) noexcept {
+    for (uint8_t k = 0; k < ins.operand_count_visible && k < Disasm::MAX_OPERANDS; ++k) {
+        if (ops[k].IsImmediate() &&
+            static_cast<uint32_t>(ops[k].imm.value.u) == kVmwareBackdoorMagic) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Where a descriptor-table probe stored its result.
+struct ProbeTarget {
+    enum class Kind : uint8_t { Register, StackSlot, Global } kind = Kind::Register;
+    int family = -1;              // Register: the destination; StackSlot: RSP or RBP
+    int64_t offset = 0;           // StackSlot: displacement; Global: absolute address
+};
+
+/// Resolve a memory operand to a stack slot or a global. Any other base is a store through
+/// an arbitrary pointer, which is what decoded data looks like and what a probe that keeps
+/// its own result does not need.
+[[nodiscard]] std::optional<ProbeTarget> ResolveSlot(const Disasm::DecodedOperandMem& mem,
+                                                     uint64_t nextInstructionVa) noexcept {
+    if (mem.index != Disasm::Register::NONE) {
+        return std::nullopt;
+    }
+    ProbeTarget t;
+    if (mem.base == Disasm::Register::RIP) {
+        t.kind = ProbeTarget::Kind::Global;
+        t.offset = static_cast<int64_t>(nextInstructionVa) + mem.disp.value;
+        return t;
+    }
+    if (mem.base == Disasm::Register::NONE) {
+        t.kind = ProbeTarget::Kind::Global;
+        t.offset = mem.disp.value;
+        return t;
+    }
+    const GprLane base = LaneOf(mem.base);
+    if (base.mask != 0xFFFFFFFFu || (base.family != kRsp && base.family != kRbp)) {
+        return std::nullopt;
+    }
+    t.kind = ProbeTarget::Kind::StackSlot;
+    t.family = base.family;
+    t.offset = mem.disp.value;
+    return t;
+}
+
+/// The descriptor-table register a probe instruction reads, and the technique it serves.
+[[nodiscard]] bool DescriptorProbeTechnique(Disasm::Mnemonic m, AntiVMTechnique& technique) noexcept {
+    using M = Disasm::Mnemonic;
+    switch (m) {
+        case M::SIDT: technique = AntiVMTechnique::RedPillTest;        return true;
+        case M::SGDT: technique = AntiVMTechnique::NoPillTest;         return true;
+        case M::SLDT: technique = AntiVMTechnique::LDTCheck;           return true;
+        case M::STR:  technique = AntiVMTechnique::SWIZZTest;          return true;
+        case M::SMSW: technique = AntiVMTechnique::MemoryArtifactScan; return true;
+        default:      return false;
+    }
+}
+
+/// The operand a descriptor-table instruction writes. PhantomDisassembler builds groups 6
+/// and 7 (0F 00, 0F 01) through its generic ModRM path, which lists the ModRM.reg field -
+/// here an opcode extension, not a register - as operand 0 and the real r/m operand as
+/// operand 1. A single-operand decode is taken as the r/m operand itself.
+[[nodiscard]] const Disasm::DecodedOperand* DescriptorOperand(
+    const Disasm::DecodedInstruction& ins, const Disasm::DecodedOperand* ops) noexcept {
+    if (ins.operand_count_visible >= 2) {
+        return &ops[1];
+    }
+    if (ins.operand_count_visible == 1) {
+        return &ops[0];
+    }
+    return nullptr;
+}
+
+/// One linear-sweep pass over a code region, turning decoded instructions into technique
+/// evidence. Owned by AnalyzeCodeBuffer for the duration of one call.
+class CodeEvidenceScan {
+public:
+    CodeEvidenceScan(std::span<const uint8_t> buffer, uint64_t baseVa, bool is64Bit,
+                     const ExtendedAnalysisConfig& config, const Disasm::Formatter& formatter,
+                     CodeAnalysisResult& result)
+        : m_buffer(buffer), m_baseVa(baseVa), m_is64Bit(is64Bit), m_config(config),
+          m_formatter(formatter), m_result(result) {
+        m_flags.reserve(std::min<size_t>(config.maxInstructionsPerRegion, buffer.size()));
+    }
+
+    void Run(const Disasm::Decoder& decoder) {
+        Disasm::DecodedInstruction ins;
+        Disasm::DecodedOperand ops[Disasm::MAX_OPERANDS];
+        size_t offset = 0;
+        size_t index = 0;
+        while (offset < m_buffer.size() && index < m_config.maxInstructionsPerRegion) {
+            if (m_config.cancelFlag && (index & 0xFFF) == 0 &&
+                m_config.cancelFlag->load(std::memory_order_relaxed)) {
+                break;
+            }
+            if (!Disasm::IsSuccess(decoder.DecodeFull(m_buffer.data() + offset,
+                                                      m_buffer.size() - offset, ins, ops))) {
+                OnUndecodable();
+                ++offset;
+            } else {
+                OnInstruction(index, offset, ins, ops);
+                offset += ins.length;
+            }
+            ++index;
+        }
+        m_result.totalInstructionsAnalyzed = index;
+    }
+
+    void Finish() {
+        // A probe still waiting when the sweep ends never had its result read.
+        AbandonOpenProbes();
+
+        for (auto& candidate : m_pending) {
+            const bool data = MarkerNear(candidate.index);
+            const bool magic = !candidate.needsMagic || MagicNear(candidate.index);
+            if (data || !magic) {
+                ++m_result.systemInstructionsWithoutTechnique;
+                continue;
+            }
+            Record(std::move(candidate.instr), candidate.technique, candidate.weight);
+            if (candidate.technique == AntiVMTechnique::VMwareBackdoor) {
+                m_result.hasVmwareBackdoor = true;
+            } else {
+                m_result.hasDescriptorTableProbe = true;
+            }
+        }
+        m_pending.clear();
+
+        std::sort(m_result.antiVMInstructions.begin(), m_result.antiVMInstructions.end(),
+                  [](const DisassembledInstruction& a, const DisassembledInstruction& b) {
+                      return a.address < b.address;
+                  });
+
+        double clean = 1.0;
+        for (const auto& [technique, weight] : m_best) {
+            (void)technique;
+            clean *= 1.0 - static_cast<double>(weight);
+        }
+        m_result.evasionScore = static_cast<float>(100.0 * (1.0 - clean));
+    }
+
+private:
+    struct Candidate {
+        size_t index = 0;
+        DisassembledInstruction instr;
+        AntiVMTechnique technique = AntiVMTechnique::None;
+        float weight = 0.0f;
+        bool needsMagic = false;
+    };
+
+    struct OpenProbe {
+        Candidate candidate;
+        ProbeTarget target;
+        size_t lastIndex = 0;       // last instruction index allowed to consume the result
+        int64_t stackDelta = 0;     // net RSP movement since the probe, for RSP slots
+    };
+
+    enum class ProbeStep : uint8_t { Open, Consumed, Abandoned };
+
+    void OnUndecodable() {
+        m_flags.push_back(kFlagMarker);
+        AbandonOpenProbes();
+        m_regs.Reset();
+        m_tscOpen.reset();
+    }
+
+    void OnInstruction(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                       const Disasm::DecodedOperand* ops) {
+        using M = Disasm::Mnemonic;
+        const uint64_t va = m_baseVa + offset;
+        const bool marker = IsDataMarker(ins, ops, m_is64Bit);
+        m_flags.push_back(static_cast<uint8_t>((marker ? kFlagMarker : 0) |
+                                               (HasBackdoorMagicImmediate(ins, ops) ? kFlagMagic : 0)));
+        CountDecoded(ins.mnemonic);
+
+        if (marker) {
+            AbandonOpenProbes();
+            m_regs.Reset();
+            m_tscOpen.reset();
+            return;
+        }
+        AdvanceOpenProbes(index, va, ins, ops);
+
+        switch (ins.mnemonic) {
+            case M::CPUID:
+                OnCpuid(offset, ins, ops);
+                break;
+            case M::RDTSC: case M::RDTSCP:
+                OnTimestamp(index, offset, ins, ops);
+                break;
+            case M::IN_INST: case M::OUT_INST: case M::INS_INST: case M::OUTS_INST:
+                OnPortIo(index, offset, ins, ops);
+                break;
+            case M::VMCALL:
+                OnHypercall(index, offset, ins, ops);
+                break;
+            default: {
+                AntiVMTechnique technique = AntiVMTechnique::None;
+                if (DescriptorProbeTechnique(ins.mnemonic, technique)) {
+                    OnDescriptorProbe(index, offset, ins, ops, technique);
+                }
+                break;
+            }
+        }
+        if (LeavesStraightLine(ins.mnemonic) || IsConditionalBranch(ins.mnemonic) ||
+            ins.mnemonic == M::UNKNOWN) {
+            m_tscOpen.reset();
+        }
+        if (ins.mnemonic == M::UNKNOWN) {
+            m_regs.Reset();
+        } else {
+            m_regs.Apply(ins, ops);
+        }
+    }
+
+    void CountDecoded(Disasm::Mnemonic m) noexcept {
+        using M = Disasm::Mnemonic;
+        switch (m) {
+            case M::CPUID: ++m_result.cpuidCount; break;
+            case M::RDTSC: case M::RDTSCP:
+                ++m_result.rdtscCount;
+                ++m_result.timingInstructionCount;
+                break;
+            case M::SIDT: ++m_result.sidtCount; break;
+            case M::SGDT: ++m_result.sgdtCount; break;
+            case M::SLDT: ++m_result.sldtCount; break;
+            case M::STR:  ++m_result.strCount;  break;
+            case M::IN_INST: case M::OUT_INST: ++m_result.ioPortAccessCount; break;
+            case M::VMCALL: case M::VMLAUNCH: case M::VMRESUME: case M::VMXOFF: case M::VMXON:
+            case M::VMREAD: case M::VMWRITE:
+                ++m_result.vmInstructionCount;
+                break;
+            default: break;
+        }
+    }
+
+    void OnCpuid(size_t offset, const Disasm::DecodedInstruction& ins,
+                 const Disasm::DecodedOperand* ops) {
+        if (m_tscOpen) {
+            m_cpuidSinceTsc = true;
+        }
+        if (!m_config.detectCpuidProbes) {
+            return;
+        }
+        // Leaves 0, 1, 7, 0xD and 0x80000000+ are feature detection - the CRT asks them in
+        // every MSVC-built image - and an unknown leaf proves nothing either way.
+        const auto leaf = m_regs.Full(kRax);
+        if (leaf && *leaf >= kHypervisorLeafFirst && *leaf <= kHypervisorLeafLast) {
+            Record(Describe(offset, ins, ops, AntiVMTechnique::CPUIDVendorString,
+                            kWeightHypervisorLeaf),
+                   AntiVMTechnique::CPUIDVendorString, kWeightHypervisorLeaf);
+            m_result.hasHypervisorCpuidLeaf = true;
+        }
+    }
+
+    void OnTimestamp(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                     const Disasm::DecodedOperand* ops) {
+        if (m_config.detectTimingProbes && m_tscOpen) {
+            const size_t distance = index - *m_tscOpen;
+            if (m_cpuidSinceTsc && distance <= kTrapTimingWindow) {
+                Record(Describe(offset, ins, ops, AntiVMTechnique::InstructionTiming,
+                                kWeightVmExitTiming),
+                       AntiVMTechnique::InstructionTiming, kWeightVmExitTiming);
+                m_result.hasVmExitTiming = true;
+            } else if (!m_cpuidSinceTsc && distance <= kTscPairWindow) {
+                Record(Describe(offset, ins, ops, AntiVMTechnique::RDTSCTiming,
+                                kWeightTscDeltaProbe),
+                       AntiVMTechnique::RDTSCTiming, kWeightTscDeltaProbe);
+                m_result.hasTscDeltaProbe = true;
+            }
+        }
+        m_tscOpen = index;
+        m_cpuidSinceTsc = false;
+    }
+
+    void OnPortIo(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                  const Disasm::DecodedOperand* ops) {
+        // Only the DX-port forms reach here: 8-bit ports and bare INS/OUTS are markers.
+        const auto eax = m_regs.Full(kRax);
+        const auto dx = m_regs.Low16(kRdx);
+        const bool protocol = (eax && *eax == kVmwareBackdoorMagic) ||
+                              (dx && (*dx == kVmwareBackdoorPort || *dx == kVmwareBackdoorHbPort));
+        BackdoorCandidate(index, offset, ins, ops, protocol);
+    }
+
+    void OnHypercall(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                     const Disasm::DecodedOperand* ops) {
+        // VMware also accepts its backdoor commands over VMCALL (the transport open-vm-tools
+        // uses where port I/O is unavailable); without the magic, a user-mode VMCALL is an
+        // ordinary #UD.
+        const auto eax = m_regs.Full(kRax);
+        BackdoorCandidate(index, offset, ins, ops, eax && *eax == kVmwareBackdoorMagic);
+    }
+
+    void BackdoorCandidate(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                           const Disasm::DecodedOperand* ops, bool protocolEstablished) {
+        if (protocolEstablished) {
+            Record(Describe(offset, ins, ops, AntiVMTechnique::VMwareBackdoor,
+                            kWeightVmwareBackdoor),
+                   AntiVMTechnique::VMwareBackdoor, kWeightVmwareBackdoor);
+            m_result.hasVmwareBackdoor = true;
+            return;
+        }
+        Candidate c;
+        c.index = index;
+        c.instr = Describe(offset, ins, ops, AntiVMTechnique::VMwareBackdoor, kWeightVmwareBackdoor);
+        c.technique = AntiVMTechnique::VMwareBackdoor;
+        c.weight = kWeightVmwareBackdoor;
+        c.needsMagic = true;
+        m_pending.push_back(std::move(c));
+    }
+
+    void OnDescriptorProbe(size_t index, size_t offset, const Disasm::DecodedInstruction& ins,
+                           const Disasm::DecodedOperand* ops, AntiVMTechnique technique) {
+        const Disasm::DecodedOperand* dst = DescriptorOperand(ins, ops);
+        std::optional<ProbeTarget> target;
+        if (dst != nullptr && dst->IsRegister()) {
+            const int family = LaneOf(dst->reg.value).family;
+            if (family >= 0) {
+                target = ProbeTarget{ ProbeTarget::Kind::Register, family, 0 };
+            }
+        } else if (dst != nullptr && dst->IsMemory()) {
+            target = ResolveSlot(dst->mem, m_baseVa + offset + ins.length);
+        }
+        if (!target) {
+            ++m_result.systemInstructionsWithoutTechnique;
+            return;
+        }
+        const float weight = VMEvasionDetector::GetInstructionEvasionScore(
+                                 Disasm::MnemonicToString(ins.mnemonic)) / 100.0f;
+        OpenProbe probe;
+        probe.candidate.index = index;
+        probe.candidate.instr = Describe(offset, ins, ops, technique, weight);
+        probe.candidate.technique = technique;
+        probe.candidate.weight = weight;
+        probe.target = *target;
+        probe.lastIndex = index + kConsumeWindow;
+        m_openProbes.push_back(std::move(probe));
+    }
+
+    /// Feed one decoded instruction to every probe still waiting for its result to be read.
+    void AdvanceOpenProbes(size_t index, uint64_t va, const Disasm::DecodedInstruction& ins,
+                           const Disasm::DecodedOperand* ops) {
+        for (size_t i = 0; i < m_openProbes.size();) {
+            OpenProbe& probe = m_openProbes[i];
+            ProbeStep step = ProbeStep::Abandoned;
+            if (index <= probe.lastIndex) {
+                step = probe.target.kind == ProbeTarget::Kind::Register
+                           ? RegisterProbeStep(probe, ins, ops)
+                           : SlotProbeStep(probe, va, ins, ops);
+            }
+            if (step == ProbeStep::Open) {
+                ++i;
+                continue;
+            }
+            if (step == ProbeStep::Consumed) {
+                Candidate c = std::move(probe.candidate);
+                c.needsMagic = false;
+                m_pending.push_back(std::move(c));
+            } else {
+                ++m_result.systemInstructionsWithoutTechnique;
+            }
+            m_openProbes.erase(m_openProbes.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+
+    [[nodiscard]] static ProbeStep RegisterProbeStep(const OpenProbe& probe,
+                                                     const Disasm::DecodedInstruction& ins,
+                                                     const Disasm::DecodedOperand* ops) noexcept {
+        const int family = probe.target.family;
+        bool readsElsewhere = false;
+        for (uint8_t k = 0; k < ins.operand_count_visible && k < Disasm::MAX_OPERANDS; ++k) {
+            const auto& op = ops[k];
+            if (op.IsMemory() && (LaneOf(op.mem.base).family == family ||
+                                  LaneOf(op.mem.index).family == family)) {
+                return ProbeStep::Consumed;
+            }
+            if (k >= 1 && op.IsRegister() && LaneOf(op.reg.value).family == family) {
+                readsElsewhere = true;
+            }
+        }
+        if (readsElsewhere) {
+            return ProbeStep::Consumed;
+        }
+        const bool firstIsTarget = ins.operand_count_visible >= 1 && ops[0].IsRegister() &&
+                                   LaneOf(ops[0].reg.value).family == family;
+        if (firstIsTarget) {
+            // XOR/SUB of a register with itself is the zeroing idiom: a write, not a read.
+            const bool zeroing = (ins.mnemonic == Disasm::Mnemonic::XOR ||
+                                  ins.mnemonic == Disasm::Mnemonic::SUB) &&
+                                 ins.operand_count_visible >= 2 && ops[1].IsRegister() &&
+                                 ops[1].reg.value == ops[0].reg.value;
+            return (zeroing || OverwritesFirstOperand(ins.mnemonic)) ? ProbeStep::Abandoned
+                                                                     : ProbeStep::Consumed;
+        }
+        return LeavesStraightLine(ins.mnemonic) ? ProbeStep::Abandoned : ProbeStep::Open;
+    }
+
+    [[nodiscard]] ProbeStep SlotProbeStep(OpenProbe& probe, uint64_t va,
+                                          const Disasm::DecodedInstruction& ins,
+                                          const Disasm::DecodedOperand* ops) const noexcept {
+        using M = Disasm::Mnemonic;
+        for (uint8_t k = 0; k < ins.operand_count_visible && k < Disasm::MAX_OPERANDS; ++k) {
+            if (!ops[k].IsMemory()) {
+                continue;
+            }
+            const auto slot = ResolveSlot(ops[k].mem, va + ins.length);
+            if (!slot || slot->kind != probe.target.kind || slot->family != probe.target.family) {
+                continue;
+            }
+            const int64_t expected = probe.target.kind == ProbeTarget::Kind::StackSlot &&
+                                             probe.target.family == kRsp
+                                         ? probe.target.offset - probe.stackDelta
+                                         : probe.target.offset;
+            if (slot->offset < expected || slot->offset >= expected + 10) {
+                continue;
+            }
+            // A plain store over the result before anything read it is not a use.
+            return (k == 0 && OverwritesFirstOperand(ins.mnemonic)) ? ProbeStep::Abandoned
+                                                                   : ProbeStep::Consumed;
+        }
+        if (ins.mnemonic == M::RET || ins.mnemonic == M::RETF || ins.mnemonic == M::JMP) {
+            return ProbeStep::Abandoned;
+        }
+        TrackStackDelta(probe, ins, ops);
+        return ProbeStep::Open;
+    }
+
+    /// RSP-relative slots move with every PUSH, POP and immediate RSP adjustment.
+    void TrackStackDelta(OpenProbe& probe, const Disasm::DecodedInstruction& ins,
+                         const Disasm::DecodedOperand* ops) const noexcept {
+        using M = Disasm::Mnemonic;
+        if (probe.target.kind != ProbeTarget::Kind::StackSlot || probe.target.family != kRsp) {
+            return;
+        }
+        const int64_t width = ins.HasAttribute(Disasm::ATTRIB_HAS_OPERAND_SIZE)
+                                  ? 2 : (m_is64Bit ? 8 : 4);
+        if (ins.mnemonic == M::PUSH) {
+            probe.stackDelta -= width;
+        } else if (ins.mnemonic == M::POP) {
+            probe.stackDelta += width;
+        } else if ((ins.mnemonic == M::SUB || ins.mnemonic == M::ADD) &&
+                   ins.operand_count_visible >= 2 && ops[0].IsRegister() &&
+                   LaneOf(ops[0].reg.value).family == kRsp && ops[1].IsImmediate()) {
+            const auto amount = ops[1].imm.value.s;
+            probe.stackDelta += ins.mnemonic == M::SUB ? -amount : amount;
+        }
+    }
+
+    void AbandonOpenProbes() noexcept {
+        m_result.systemInstructionsWithoutTechnique += m_openProbes.size();
+        m_openProbes.clear();
+    }
+
+    [[nodiscard]] bool MarkerNear(size_t index) const noexcept {
+        const size_t first = index > kNeighbourhood ? index - kNeighbourhood : 0;
+        const size_t last = std::min(m_flags.size(), index + kNeighbourhood + 1);
+        for (size_t i = first; i < last; ++i) {
+            if (i != index && (m_flags[i] & kFlagMarker) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool MagicNear(size_t index) const noexcept {
+        const size_t first = index > kMagicWindow ? index - kMagicWindow : 0;
+        const size_t last = std::min(m_flags.size(), index + kMagicWindow + 1);
+        for (size_t i = first; i < last; ++i) {
+            if ((m_flags[i] & kFlagMagic) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] DisassembledInstruction Describe(size_t offset,
+                                                   const Disasm::DecodedInstruction& ins,
+                                                   const Disasm::DecodedOperand* ops,
+                                                   AntiVMTechnique technique,
+                                                   float weight) const {
+        DisassembledInstruction d;
+        d.address = m_baseVa + offset;
+        d.length = ins.length;
+        d.mnemonic = std::string(Disasm::MnemonicToString(ins.mnemonic));
+        // A formatting failure leaves the zero-initialised buffer empty, which costs the
+        // description text and nothing else - the finding is recorded either way.
+        char text[256] = { 0 };
+        (void)m_formatter.FormatInstruction(ins, ops, ins.operand_count_visible, text,
+                                            sizeof(text), d.address);
+        d.fullText = text;
+        const auto space = d.fullText.find(' ');
+        if (space != std::string::npos) {
+            d.operands = d.fullText.substr(space + 1);
+        }
+        const size_t copyLen = std::min<size_t>(ins.length, d.rawBytes.size());
+        std::memcpy(d.rawBytes.data(), m_buffer.data() + offset, copyLen);
+        d.isAntiVM = true;
+        d.associatedTechnique = technique;
+        d.evidenceScore = weight * 100.0f;
+        return d;
+    }
+
+    void Record(DisassembledInstruction&& instr, AntiVMTechnique technique, float weight) {
+        auto it = std::find_if(m_best.begin(), m_best.end(),
+                               [technique](const auto& entry) { return entry.first == technique; });
+        if (it == m_best.end()) {
+            m_best.emplace_back(technique, weight);
+        } else {
+            it->second = std::max(it->second, weight);
+        }
+        if (m_result.antiVMInstructions.size() < kMaxEvidenceSites) {
+            m_result.antiVMInstructions.push_back(std::move(instr));
+        }
+    }
+
+    std::span<const uint8_t> m_buffer;
+    uint64_t m_baseVa;
+    bool m_is64Bit;
+    const ExtendedAnalysisConfig& m_config;
+    const Disasm::Formatter& m_formatter;
+    CodeAnalysisResult& m_result;
+
+    ConstantTracker m_regs;
+    std::vector<uint8_t> m_flags;
+    std::vector<OpenProbe> m_openProbes;
+    std::vector<Candidate> m_pending;
+    std::vector<std::pair<AntiVMTechnique, float>> m_best;
+    std::optional<size_t> m_tscOpen;
+    bool m_cpuidSinceTsc = false;
+};
+
+} // namespace
+
 bool VMEvasionDetector::AnalyzeCodeBuffer(
     std::span<const uint8_t> buffer,
     uint64_t virtualAddress,
@@ -3387,7 +4342,6 @@ bool VMEvasionDetector::AnalyzeCodeBuffer(
     }
 
     try {
-        // Initialize PhantomDisassembler decoder
         Phantom::Disasm::Decoder decoder;
         auto status = decoder.Init(is64Bit ? Phantom::Disasm::MachineMode::Long64 : Phantom::Disasm::MachineMode::LongCompat32);
         if (!Phantom::Disasm::IsSuccess(status)) {
@@ -3404,193 +4358,9 @@ bool VMEvasionDetector::AnalyzeCodeBuffer(
             return false;
         }
 
-        // Track positions of anti-VM instructions for pattern detection
-        std::vector<size_t> cpuidPositions;
-        std::vector<size_t> rdtscPositions;
-        size_t instructionIndex = 0;
-
-        Phantom::Disasm::DecodedInstruction instruction;
-        Phantom::Disasm::DecodedOperand operands[Phantom::Disasm::MAX_OPERANDS];
-        size_t offset = 0;
-
-        while (offset < buffer.size()) {
-            // Respect instruction limit
-            if (instructionIndex >= config.maxInstructionsPerRegion) {
-                break;
-            }
-
-            // Check cancellation periodically (every 4096 instructions)
-            if (config.cancelFlag && (instructionIndex & 0xFFF) == 0) {
-                if (config.cancelFlag->load(std::memory_order_relaxed)) {
-                    break;
-                }
-            }
-
-            if (Phantom::Disasm::IsSuccess(decoder.DecodeFull(
-                    buffer.data() + offset, buffer.size() - offset,
-                    instruction, operands))) {
-
-                const std::string_view mnemonicStr = Phantom::Disasm::MnemonicToString(instruction.mnemonic);
-                if (mnemonicStr.empty()) {
-                    offset += instruction.length;
-                    ++instructionIndex;
-                    continue;
-                }
-
-                const std::string_view mnemonicSv(mnemonicStr);
-
-                // Check if this mnemonic is in the anti-VM set
-                bool isAntiVM = false;
-                for (const auto& known : VMConstants::ANTI_VM_MNEMONICS) {
-                    if (known.size() == mnemonicSv.size()) {
-                        bool match = true;
-                        for (size_t ci = 0; ci < known.size(); ++ci) {
-                            if (std::tolower(static_cast<unsigned char>(known[ci])) !=
-                                std::tolower(static_cast<unsigned char>(mnemonicSv[ci]))) {
-                                match = false;
-                                break;
-                            }
-                        }
-                        if (match) { isAntiVM = true; break; }
-                    }
-                }
-
-                if (isAntiVM) {
-                    // Format the full instruction text
-                    char fmtBuffer[256] = { 0 };
-                    // Status discarded deliberately, and the zero-initialiser above is what
-                    // makes that safe: a formatting failure leaves fmtBuffer an empty C
-                    // string, so fullText below is empty and operandText stays empty. That
-                    // loses reporting detail in the technical description, not detection -
-                    // isAntiVM is already true and the technique is recorded either way.
-                    (void)formatter.FormatInstruction(instruction, operands,
-                        instruction.operand_count_visible, fmtBuffer, sizeof(fmtBuffer),
-                        virtualAddress + offset);
-
-                    // Extract operand portion (after mnemonic)
-                    std::string fullText(fmtBuffer);
-                    std::string operandText;
-                    auto spacePos = fullText.find(' ');
-                    if (spacePos != std::string::npos) {
-                        operandText = fullText.substr(spacePos + 1);
-                    }
-
-                    DisassembledInstruction disasm;
-                    disasm.address = virtualAddress + offset;
-                    disasm.length = instruction.length;
-                    disasm.mnemonic = std::string(mnemonicSv);
-                    disasm.operands = std::move(operandText);
-                    disasm.fullText = std::move(fullText);
-                    disasm.isAntiVM = true;
-
-                    // Copy raw bytes (up to 15)
-                    const size_t copyLen = std::min<size_t>(instruction.length, disasm.rawBytes.size());
-                    std::memcpy(disasm.rawBytes.data(), buffer.data() + offset, copyLen);
-
-                    // Assign associated technique & update counters
-                    std::string lowerMnemonic(mnemonicSv.size(), '\0');
-                    std::transform(mnemonicSv.begin(), mnemonicSv.end(), lowerMnemonic.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-                    if (lowerMnemonic == "cpuid") {
-                        disasm.associatedTechnique = AntiVMTechnique::CPUIDHypervisorCheck;
-                        ++result.cpuidCount;
-                        cpuidPositions.push_back(instructionIndex);
-                    } else if (lowerMnemonic == "rdtsc" || lowerMnemonic == "rdtscp") {
-                        disasm.associatedTechnique = AntiVMTechnique::RDTSCTiming;
-                        ++result.rdtscCount;
-                        ++result.timingInstructionCount;
-                        rdtscPositions.push_back(instructionIndex);
-                    } else if (lowerMnemonic == "sidt") {
-                        disasm.associatedTechnique = AntiVMTechnique::RedPillTest;
-                        ++result.sidtCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "sgdt") {
-                        disasm.associatedTechnique = AntiVMTechnique::NoPillTest;
-                        ++result.sgdtCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "sldt") {
-                        disasm.associatedTechnique = AntiVMTechnique::LDTCheck;
-                        ++result.sldtCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "str") {
-                        disasm.associatedTechnique = AntiVMTechnique::SWIZZTest;
-                        ++result.strCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "in" || lowerMnemonic == "out") {
-                        disasm.associatedTechnique = AntiVMTechnique::IOPortProbing;
-                        ++result.ioPortAccessCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "vmcall" || lowerMnemonic == "vmmcall" ||
-                               lowerMnemonic == "vmread" || lowerMnemonic == "vmwrite" ||
-                               lowerMnemonic == "vmlaunch" || lowerMnemonic == "vmresume" ||
-                               lowerMnemonic == "vmxoff" || lowerMnemonic == "vmxon") {
-                        disasm.associatedTechnique = AntiVMTechnique::VMwareBackdoor;
-                        ++result.vmInstructionCount;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "invd" || lowerMnemonic == "wbinvd") {
-                        disasm.associatedTechnique = AntiVMTechnique::MemoryArtifactScan;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "rdmsr" || lowerMnemonic == "wrmsr") {
-                        disasm.associatedTechnique = AntiVMTechnique::MemoryArtifactScan;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "smsw" || lowerMnemonic == "lmsw") {
-                        disasm.associatedTechnique = AntiVMTechnique::MemoryArtifactScan;
-                        result.hasPrivilegedInstructions = true;
-                    } else if (lowerMnemonic == "int") {
-                        disasm.associatedTechnique = AntiVMTechnique::INTNCheck;
-                    }
-
-                    result.antiVMInstructions.push_back(std::move(disasm));
-                }
-
-                offset += instruction.length;
-            } else {
-                // Skip bad byte
-                ++offset;
-            }
-
-            ++instructionIndex;
-        }
-
-        result.totalInstructionsAnalyzed = instructionIndex;
-
-        // Pattern detection: CPUID loop (two CPUIDs within 50 instructions)
-        if (config.detectCpuidLoops && cpuidPositions.size() >= 2) {
-            for (size_t i = 1; i < cpuidPositions.size(); ++i) {
-                if (cpuidPositions[i] - cpuidPositions[i - 1] <= 50) {
-                    result.hasCpuidLoop = true;
-                    break;
-                }
-            }
-        }
-
-        // Pattern detection: RDTSC sandwich (RDTSC → instructions → RDTSC)
-        if (config.detectRdtscPatterns && rdtscPositions.size() >= 2) {
-            for (size_t i = 1; i < rdtscPositions.size(); ++i) {
-                const size_t gap = rdtscPositions[i] - rdtscPositions[i - 1];
-                if (gap >= 2 && gap <= 200) {
-                    result.hasRdtscSandwich = true;
-                    break;
-                }
-            }
-        }
-
-        // Calculate overall evasion score
-        float score = 0.0f;
-
-        // Accumulate from individual anti-VM instructions
-        for (const auto& instr : result.antiVMInstructions) {
-            score += GetInstructionEvasionScore(instr.mnemonic);
-        }
-
-        // Pattern bonuses
-        if (result.hasCpuidLoop)         score += 25.0f;
-        if (result.hasRdtscSandwich)     score += 30.0f;
-        if (result.hasPrivilegedInstructions) score += 10.0f;
-
-        // Normalize to 0-100 range
-        result.evasionScore = std::min(score, 100.0f);
+        CodeEvidenceScan scan(buffer, virtualAddress, is64Bit, config, formatter, result);
+        scan.Run(decoder);
+        scan.Finish();
 
     } catch (const std::exception& e) {
         SS_LOG_ERROR(L"AntiEvasion", L"AnalyzeCodeBuffer failed: %hs", e.what());

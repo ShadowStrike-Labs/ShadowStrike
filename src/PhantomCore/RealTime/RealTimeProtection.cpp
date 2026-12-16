@@ -5389,7 +5389,8 @@ public:
                 }
             }
 
-            // 2. VM Evasion — anti-VM code pattern detection (SIDT/SLDT/CPUID loops/VMware backdoor)
+            // 2. VM Evasion - anti-VM techniques the image's code implements (VMware backdoor,
+            // hypervisor CPUID leaves, VM-exit timing, descriptor-table probes)
             // Always run for telemetry — APT malware commonly combines anti-debug + anti-VM
             if (m_vmDetector) {
                 ShadowStrike::AntiEvasion::ProcessVMEvasionResult vmResult;

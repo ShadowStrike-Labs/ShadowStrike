@@ -641,34 +641,11 @@ namespace ShadowStrike {
             // -------------------------------------------------------------------------
             // Instruction Patterns for PhantomDisassembler-based Analysis
             // -------------------------------------------------------------------------
-
-            /// @brief x86/x64 mnemonics indicative of anti-VM behavior
-            inline constexpr std::array<std::string_view, 24> ANTI_VM_MNEMONICS = {{
-                "cpuid",      // Hypervisor detection
-                "rdtsc",      // Timing attacks
-                "rdtscp",     // Timing attacks (serializing)
-                "sidt",       // Red Pill (IDT base)
-                "sgdt",       // No Pill (GDT base)
-                "sldt",       // LDT selector
-                "str",        // Task Register (SWIZZ test)
-                "in",         // I/O port access (VMware backdoor)
-                "out",        // I/O port output
-                "vmcall",     // Intel VT-x hypercall
-                "vmmcall",    // AMD-V hypercall
-                "vmread",     // VMCS read
-                "vmwrite",    // VMCS write
-                "vmlaunch",   // Launch VM
-                "vmresume",   // Resume VM
-                "vmxoff",     // Exit VMX operation
-                "vmxon",      // Enter VMX operation
-                "invd",       // Invalidate cache (privileged)
-                "wbinvd",     // Write-back and invalidate
-                "rdmsr",      // Read MSR (model-specific register)
-                "wrmsr",      // Write MSR
-                "smsw",       // Store Machine Status Word
-                "lmsw",       // Load Machine Status Word
-                "int"         // Software interrupt (INT 2E, etc.)
-            }};
+            //
+            // There is deliberately no list of "anti-VM mnemonics" here. A mnemonic list
+            // conflated CPU feature detection (CPUID, RDTSC), Windows fail-fast (INT 29h) and
+            // decoded data (IN/OUT) with evasion; AnalyzeCodeBuffer now recognises the
+            // techniques themselves - see "CODE EVIDENCE" in VMEvasionDetector.cpp.
 
             /// @brief Timing threshold for RDTSC-based VM detection (cycles)
             inline constexpr uint64_t RDTSC_VM_THRESHOLD_MIN = 500;
@@ -1121,27 +1098,36 @@ namespace ShadowStrike {
             std::array<uint8_t, 15> rawBytes{};        ///< Raw instruction bytes (max 15 for x64)
             bool isAntiVM = false;                     ///< True if this is an anti-VM instruction
             AntiVMTechnique associatedTechnique = AntiVMTechnique::None;
+            float evidenceScore = 0.0f;                ///< Weight (0-100) of the technique this site evidences
         };
 
         /**
          * @brief Result of PhantomDisassembler-based code analysis
+         *
+         * The counters record what the linear sweep DECODED, feature detection and decoded
+         * data included. The has* flags, antiVMInstructions and evasionScore record only
+         * anti-VM TECHNIQUES the decoded code implements - one antiVMInstructions entry per
+         * evidencing site - which is what IsAntiVMEvasion decides on (task 395).
          */
         struct CodeAnalysisResult {
-            std::vector<DisassembledInstruction> antiVMInstructions;  ///< Anti-VM instructions found
+            std::vector<DisassembledInstruction> antiVMInstructions;  ///< Sites that evidence a technique
             size_t totalInstructionsAnalyzed = 0;      ///< Total instructions disassembled
-            size_t cpuidCount = 0;                     ///< CPUID instruction count
-            size_t rdtscCount = 0;                     ///< RDTSC/RDTSCP count
-            size_t sidtCount = 0;                      ///< SIDT instruction count
-            size_t sgdtCount = 0;                      ///< SGDT instruction count
-            size_t sldtCount = 0;                      ///< SLDT instruction count
-            size_t strCount = 0;                       ///< STR instruction count
-            size_t ioPortAccessCount = 0;              ///< IN/OUT instruction count
-            size_t vmInstructionCount = 0;             ///< VMCALL/VMMCALL/VMX count
-            size_t timingInstructionCount = 0;         ///< Total timing-related instructions
-            bool hasCpuidLoop = false;                 ///< Multiple CPUIDs in tight loop
-            bool hasRdtscSandwich = false;             ///< RDTSC before/after instruction pattern
-            bool hasPrivilegedInstructions = false;    ///< Contains ring-0 only instructions
-            float evasionScore = 0.0f;                 ///< Overall evasion likelihood (0-100)
+            size_t cpuidCount = 0;                     ///< CPUID instructions decoded (any leaf)
+            size_t rdtscCount = 0;                     ///< RDTSC/RDTSCP decoded
+            size_t sidtCount = 0;                      ///< SIDT decoded
+            size_t sgdtCount = 0;                      ///< SGDT decoded
+            size_t sldtCount = 0;                      ///< SLDT decoded
+            size_t strCount = 0;                       ///< STR decoded
+            size_t ioPortAccessCount = 0;              ///< IN/OUT decoded
+            size_t vmInstructionCount = 0;             ///< VMCALL/VMX decoded
+            size_t timingInstructionCount = 0;         ///< Total timing-related instructions decoded
+            bool hasVmwareBackdoor = false;            ///< Port I/O or VMCALL carrying the VMware backdoor protocol
+            bool hasHypervisorCpuidLeaf = false;       ///< CPUID issued with EAX in 0x40000000-0x4FFFFFFF
+            bool hasVmExitTiming = false;              ///< RDTSC .. CPUID .. RDTSC in straight-line code
+            bool hasDescriptorTableProbe = false;      ///< SIDT/SGDT/SLDT/STR/SMSW whose result is read back
+            bool hasTscDeltaProbe = false;             ///< Two straight-line TSC reads: supporting, never convicts alone
+            size_t systemInstructionsWithoutTechnique = 0;  ///< Port I/O, VMCALL and descriptor reads that evidenced nothing
+            float evasionScore = 0.0f;                 ///< Noisy-OR over distinct technique classes (0-100)
             std::chrono::nanoseconds analysisTime{0};  ///< Time taken for analysis
         };
 
@@ -1233,8 +1219,8 @@ namespace ShadowStrike {
             // PhantomDisassembler options
             bool enableDisassembly = true;             ///< Enable instruction-level analysis
             bool analyzeAllExecutableRegions = true;   ///< Scan all executable memory
-            bool detectCpuidLoops = true;              ///< Detect CPUID timing loops
-            bool detectRdtscPatterns = true;           ///< Detect RDTSC sandwiches
+            bool detectCpuidProbes = true;             ///< Detect hypervisor-leaf CPUID probes
+            bool detectTimingProbes = true;            ///< Detect RDTSC timing around a VM exit
             size_t maxInstructionsPerRegion = VMConstants::MAX_INSTRUCTIONS_TO_ANALYZE;
             size_t maxRegionsToAnalyze = 64;
 
@@ -1878,11 +1864,11 @@ namespace ShadowStrike {
             /**
              * @brief Analyzes a memory buffer for anti-VM code patterns using PhantomDisassembler
              *
-             * Disassembles the provided buffer and identifies anti-VM instructions:
-             * - CPUID, RDTSC, SIDT, SGDT, SLDT, STR
-             * - IN/OUT port access instructions
-             * - VMCALL, VMMCALL, VMX instructions
-             * - Timing attack patterns (RDTSC sandwiches)
+             * Linear-sweeps the buffer and records the anti-VM TECHNIQUES the decoded code
+             * implements - the VMware backdoor protocol, hypervisor CPUID leaves, RDTSC timing
+             * around a VM exit, descriptor-table probes whose result is read back - with a
+             * plain TSC pair as supporting evidence. Mnemonic presence alone is never a
+             * finding, and instructions decoded inside data are discounted.
              *
              * @param buffer Memory buffer to analyze
              * @param virtualAddress Base VA for disassembly (for proper addressing)
@@ -1938,17 +1924,16 @@ namespace ShadowStrike {
              *
              * This is the SEMANTIC gate for AnalyzeProcessAntiVMBehavior, kept as a pure,
              * testable predicate so detection integrity can be pinned without a live
-             * process. It fires only on evidence that is anomalous in user-mode code:
-             *  - any genuinely ring-0 / descriptor-table instruction
-             *    (SIDT/SGDT/SLDT/STR/IN/OUT/VMx/RDMSR/WRMSR/SMSW/LMSW/INVD/WBINVD, all of
-             *    which set CodeAnalysisResult::hasPrivilegedInstructions), or
-             *  - a CPUID timing loop (hasCpuidLoop), or
-             *  - an RDTSC sandwich (hasRdtscSandwich).
+             * process. It convicts on a technique the code implements:
+             *  - the VMware backdoor protocol over port I/O or VMCALL (hasVmwareBackdoor),
+             *  - a CPUID issued on a hypervisor leaf (hasHypervisorCpuidLeaf),
+             *  - RDTSC timing around a CPUID-forced VM exit (hasVmExitTiming), or
+             *  - a descriptor-table probe whose result is read back (hasDescriptorTableProbe).
              *
-             * It deliberately does NOT fire on CPUID or RDTSC frequency alone: a lone CPUID
-             * (CRT ISA detection) or RDTSC (any high-resolution timer) is ubiquitous in
-             * benign code and is not, by itself, evasion. The old byte-frequency heuristic
-             * flagged exactly those and convicted code-heavy processes such as ngen.exe.
+             * It deliberately does NOT convict on mnemonic frequency or presence, nor on a
+             * plain TSC pair (hasTscDeltaProbe), which benign timing and entropy code share.
+             * Measured on 1,882 benign executables, the mnemonic predicates this replaced
+             * convicted 877 - CRT CPU feature detection and data decoded as code.
              *
              * @param code Aggregated per-process code analysis.
              * @return true if the code exhibits real anti-VM / anti-sandbox behavior.

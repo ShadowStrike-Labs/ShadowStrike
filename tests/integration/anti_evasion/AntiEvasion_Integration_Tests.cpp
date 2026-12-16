@@ -647,44 +647,6 @@ TEST(AnalysisConfigDefaults, KernelContext_EmptyByDefault) {
 // ============================================================================
 
 /**
- * @brief ANTI_VM_MNEMONICS must contain known entries and all must be non-empty.
- */
-TEST(VMConstantsValidation, AntiVMMnemonics_NonEmpty) {
-    const auto& mnemonics = AE::VMConstants::ANTI_VM_MNEMONICS;
-    EXPECT_FALSE(mnemonics.empty())
-        << "ANTI_VM_MNEMONICS must not be empty.";
-    for (const auto& m : mnemonics) {
-        EXPECT_FALSE(m.empty())
-            << "A mnemonic in ANTI_VM_MNEMONICS is empty.";
-    }
-}
-
-/**
- * @brief ANTI_VM_MNEMONICS must contain "cpuid" and "rdtsc" — foundational
- *        VM detection instructions used by every major anti-VM technique.
- */
-TEST(VMConstantsValidation, AntiVMMnemonics_ContainsCpuidAndRdtsc) {
-    const auto& mnemonics = AE::VMConstants::ANTI_VM_MNEMONICS;
-    const auto hasEntry = [&](std::string_view target) {
-        return std::any_of(mnemonics.begin(), mnemonics.end(),
-            [&](std::string_view sv) { return sv == target; });
-    };
-    EXPECT_TRUE(hasEntry("cpuid"))  << "\"cpuid\" must be in ANTI_VM_MNEMONICS.";
-    EXPECT_TRUE(hasEntry("rdtsc"))  << "\"rdtsc\" must be in ANTI_VM_MNEMONICS.";
-    EXPECT_TRUE(hasEntry("in"))     << "\"in\" (I/O port read) must be in ANTI_VM_MNEMONICS.";
-}
-
-/**
- * @brief All entries in ANTI_VM_MNEMONICS must be unique (no duplicates).
- */
-TEST(VMConstantsValidation, AntiVMMnemonics_Unique) {
-    const auto& mnemonics = AE::VMConstants::ANTI_VM_MNEMONICS;
-    const std::unordered_set<std::string_view> unique(mnemonics.begin(), mnemonics.end());
-    EXPECT_EQ(unique.size(), mnemonics.size())
-        << "ANTI_VM_MNEMONICS must not contain duplicate entries.";
-}
-
-/**
  * @brief ANTI_VM_IMPORT_APIS must contain all API names non-empty and include
  *        the foundational IsDebuggerPresent check.
  */
