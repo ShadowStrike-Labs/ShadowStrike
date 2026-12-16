@@ -45,6 +45,7 @@
 // COMPONENT INCLUDES
 // ============================================================================
 #include "FileSystemFilter.hpp"
+#include "OnAccessPathState.hpp"
 #include "ProcessCreationMonitor.hpp"
 #include "NetworkTrafficFilter.hpp"
 #include "AccessControlManager.hpp"
@@ -3818,29 +3819,45 @@ public:
             }
 
             try {
-                Core::Engine::ScanContext ctx;
-                // Deliberately NOT ScanType::RealTime: nothing is waiting on
-                // this, so the engine may take the slow, thorough path.
-                ctx.type = Core::Engine::ScanType::OnDemand;
-                ctx.priority = Core::Engine::ScanPriority::Low;
-                ctx.processId = item.second;
-                ctx.filePath = item.first;
-                // ScanContext::deepScan defaults to false (ScanEngine.hpp:287),
-                // so without this the "deferred deep scan" was not deep at all:
-                // the deep signature sweep, sandbox, emulation and zero-day
-                // stages are each gated on this flag and were all being skipped.
-                // Everything the on-access path declines to do synchronously is
-                // supposed to land here, so this is the flag that makes deferring
-                // a scheduling decision instead of a coverage hole.
-                ctx.deepScan = true;
+                // The file may be gone by now - a temporary file deleted after its
+                // create request was queued - or the queued name may now be a
+                // directory. Neither has content left to examine, and scanning it
+                // only produced a "File not found" or an access-denied hash
+                // failure. The process analysis below still runs: it examines the
+                // process, not the file.
+                const OnAccess::PathState targetState = OnAccess::Query(item.first);
+                if (targetState != OnAccess::PathState::Content) {
+                    m_stats.deferredTargetsGone++;
+                    SS_LOG_DEBUG(L"RealTimeProtection",
+                        L"Deferred deep scan skipped - %ls: %ls",
+                        targetState == OnAccess::PathState::Directory ? L"now a directory"
+                                                                      : L"no longer exists",
+                        item.first.c_str());
+                } else {
+                    Core::Engine::ScanContext ctx;
+                    // Deliberately NOT ScanType::RealTime: nothing is waiting on
+                    // this, so the engine may take the slow, thorough path.
+                    ctx.type = Core::Engine::ScanType::OnDemand;
+                    ctx.priority = Core::Engine::ScanPriority::Low;
+                    ctx.processId = item.second;
+                    ctx.filePath = item.first;
+                    // ScanContext::deepScan defaults to false (ScanEngine.hpp:287),
+                    // so without this the "deferred deep scan" was not deep at all:
+                    // the deep signature sweep, sandbox, emulation and zero-day
+                    // stages are each gated on this flag and were all being skipped.
+                    // Everything the on-access path declines to do synchronously is
+                    // supposed to land here, so this is the flag that makes deferring
+                    // a scheduling decision instead of a coverage hole.
+                    ctx.deepScan = true;
 
-                auto result = Core::Engine::ScanEngine::Instance().ScanFile(item.first, ctx);
-                if (result.verdict == Core::Engine::ScanVerdict::Infected) {
-                    m_stats.threatsDetected++;
-                    Utils::Logger::Warn(
-                        "RealTimeProtection: deferred deep scan found threat in {} - remediating",
-                        Utils::StringUtils::ToNarrow(item.first));
-                    HandleDeferredThreat(item.first, item.second, result);
+                    auto result = Core::Engine::ScanEngine::Instance().ScanFile(item.first, ctx);
+                    if (result.verdict == Core::Engine::ScanVerdict::Infected) {
+                        m_stats.threatsDetected++;
+                        Utils::Logger::Warn(
+                            "RealTimeProtection: deferred deep scan found threat in {} - remediating",
+                            Utils::StringUtils::ToNarrow(item.first));
+                        HandleDeferredThreat(item.first, item.second, result);
+                    }
                 }
             } catch (const std::exception& e) {
                 Utils::Logger::Error("RealTimeProtection: deferred deep scan failed for {}: {}",
@@ -4169,6 +4186,50 @@ public:
                     break;
                 default:
                     break;
+            }
+        }
+
+        // 1.6  NOTHING TO EXAMINE (task 400).
+        //
+        // The kernel asks in pre-create, before the name is resolved, so requests
+        // arrive for names that have no content: the loader's search-order probes
+        // for a DLL that is not in a given directory, and directory opens that
+        // carry FILE_ADD_FILE (the FILE_WRITE_DATA bit). Each used to run the
+        // in-line analyzers to a failed open, be requeued, and fail again in the
+        // deferred scan - about one request a second during an interactive logon,
+        // and every one logged at WARN or ERROR.
+        //
+        // Placed AFTER the ransomware and script dispatch above, so those
+        // detectors still see every path, including names that do not exist yet.
+        //
+        // An absent path is skipped only when this access cannot put content
+        // there (read, execute, delete). A create, write or rename to an absent
+        // name is the normal shape of a new file: its content arrives after this
+        // request, and the deferred deep scan the failed analyzers queue below is
+        // what examines it once it is written. Skipping those would lose that
+        // scan, so they are left exactly as they were.
+        //
+        // NOT a failure-policy case. FAIL_CLOSED denies content that could not be
+        // examined; there is no content here, so answering Block would only turn
+        // the file system's NOT_FOUND into ACCESS_DENIED for a name that does not
+        // exist. Streams, UNC paths, unresolved device paths and every query error
+        // other than not-found stay Content and are examined as before.
+        {
+            const OnAccess::PathState pathState = OnAccess::Query(filePath);
+            if (pathState == OnAccess::PathState::Directory) {
+                m_stats.directoriesNotExamined++;
+                return Communication::KernelVerdict::Allow;
+            }
+            const uint8_t at = req.AccessType;
+            // An explicit list of the accesses that cannot put content at an absent
+            // name, so an access type added later is examined until it is judged.
+            const bool accessCannotCreateContent =
+                at == static_cast<uint8_t>(ShadowStrikeAccessRead)    ||
+                at == static_cast<uint8_t>(ShadowStrikeAccessExecute) ||
+                at == static_cast<uint8_t>(ShadowStrikeAccessDelete);
+            if (pathState == OnAccess::PathState::Absent && accessCannotCreateContent) {
+                m_stats.absentPathsNotExamined++;
+                return Communication::KernelVerdict::Allow;
             }
         }
 
@@ -8535,6 +8596,9 @@ public:
         const uint64_t procWithheld = m_stats.processBlocksWithheldByMode.load(std::memory_order_relaxed);
         const uint64_t oversize     = m_stats.oversizeDeferred.load(std::memory_order_relaxed);
         const uint64_t notLocal     = m_stats.contentNotLocalNotExamined.load(std::memory_order_relaxed);
+        const uint64_t absentNE     = m_stats.absentPathsNotExamined.load(std::memory_order_relaxed);
+        const uint64_t dirNE        = m_stats.directoriesNotExamined.load(std::memory_order_relaxed);
+        const uint64_t deferGone    = m_stats.deferredTargetsGone.load(std::memory_order_relaxed);
         const uint64_t lockedNE    = m_stats.lockedNotExamined.load(std::memory_order_relaxed);
         const uint64_t lockedSupp  = m_stats.lockedAttemptsSuppressed.load(std::memory_order_relaxed);
         const uint64_t lockedClear = m_stats.lockedPathSetCleared.load(std::memory_order_relaxed);
@@ -8754,6 +8818,7 @@ public:
             "| procNotify={} peak={} dropped={} (+{}) | trustVerdictsCached={} "
             "metamorphicTruncated={} packerDeferred={} oversizeDeferred={} "
             "contentNotLocalNotExamined={} "
+            "absentPathsNotExamined={} directoriesNotExamined={} deferredTargetsGone={} "
             "lockedNotExamined={} "
             "lockedAttemptsSuppressed={} lockedPathSetCleared={} "
             "processNotifyBudgetExceeded={} processNotifyReplyHorizonExceeded={} "
@@ -8770,7 +8835,7 @@ public:
             deepDepth, deepPeak, deepDropped, newDeepDrops,
             trustDepth, trustPeak, trustDropped, newTrustDrops,
             procDepth, procPeak, procNotifyDropped, newProcDrops,
-            cached, metaTrunc, packerDef, oversize, notLocal, lockedNE, lockedSupp, lockedClear, notifyBudget, replyHorizon, procWithheld,
+            cached, metaTrunc, packerDef, oversize, notLocal, absentNE, dirNE, deferGone, lockedNE, lockedSupp, lockedClear, notifyBudget, replyHorizon, procWithheld,
             exitBlockIgn, revokedTerminated, revokedStalePid, ownBinWithheld, ownHandleOps, signedRemWithheld, ownBinIdWithheld, defenderOpWrites, sandboxCap, vmTrunc, dbgTrunc, pedTrunc, envTrunc, netTrunc,
             adAvg, adMax, adN, cvAvg, cvMax, cvN,
             kernelPart, ipcRxPart);
@@ -9354,6 +9419,9 @@ void RTPStatistics::Reset() noexcept {
     lockedNotExamined = 0;
     lockedAttemptsSuppressed = 0;
     lockedPathSetCleared = 0;
+    absentPathsNotExamined = 0;
+    directoriesNotExamined = 0;
+    deferredTargetsGone = 0;
     filesBlocked = 0;
     processesBlocked = 0;
     connectionsBlocked = 0;

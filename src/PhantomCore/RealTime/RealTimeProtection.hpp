@@ -1022,6 +1022,20 @@ struct alignas(64) RTPStatistics {
     /// throwing the result away.
     std::atomic<uint64_t> lockedPathSetCleared{ 0 };
 
+    /// On-access requests answered without examination because the path did not
+    /// exist and the access could not create content (read, execute, delete) -
+    /// mostly the loader's search-order probes. See OnAccessPathState.hpp.
+    std::atomic<uint64_t> absentPathsNotExamined{ 0 };
+
+    /// On-access requests for a directory's own name, which has no content
+    /// stream. Streams on a directory are not counted here: they are examined.
+    std::atomic<uint64_t> directoriesNotExamined{ 0 };
+
+    /// Deferred deep scans dropped because the file was gone or had become a
+    /// directory by the time the scan ran - temporary files deleted after their
+    /// create request was queued.
+    std::atomic<uint64_t> deferredTargetsGone{ 0 };
+
     // Blocking statistics
     std::atomic<uint64_t> filesBlocked{ 0 };
     std::atomic<uint64_t> processesBlocked{ 0 };

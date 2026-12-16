@@ -15,7 +15,12 @@
 #include <gtest/gtest.h>
 
 #include "../../../src/PhantomCore/RealTime/RealTimeProtection.hpp"
+#include "../../../src/PhantomCore/RealTime/OnAccessPathState.hpp"
 #include "RealTime_TestUtils.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 
 namespace ShadowStrike::RealTime::Tests {
 
@@ -509,6 +514,74 @@ TEST(OwnBinaryRemediationWithholdTests, EveryProofIsNecessary) {
                   expectWithhold)
             << "own=" << own << " firstParty=" << fp << " baselineContradicts=" << contra;
     }
+}
+
+// ============================================================================
+// Task 400: an on-access request whose path has no content is not examined.
+//
+// The classifier decides whether the in-line analyzers and the deferred deep scan
+// run at all, so the cases that must STILL be examined matter as much as the
+// ones that are skipped: streams (including a stream on a directory), unresolved
+// device paths, UNC paths and every query error other than not-found.
+// ============================================================================
+TEST(OnAccessPathStateTest, OnlyAbsentDriveLetterPathsAndDirectoriesAreNotContent) {
+    using OnAccess::Classify;
+    using OnAccess::PathState;
+
+    // The loader's search-order probes: file missing, or the directory missing.
+    EXPECT_EQ(Classify(L"C:\\Windows\\System32\\wbem\\WINNSI.DLL", INVALID_FILE_ATTRIBUTES,
+                       ERROR_FILE_NOT_FOUND), PathState::Absent);
+    EXPECT_EQ(Classify(L"c:/missing/dir/a.dll", INVALID_FILE_ATTRIBUTES, ERROR_PATH_NOT_FOUND),
+              PathState::Absent);
+
+    // A file that exists, or one the query could not judge, is examined as before.
+    EXPECT_EQ(Classify(L"C:\\x\\y.dll", FILE_ATTRIBUTE_ARCHIVE, ERROR_SUCCESS), PathState::Content);
+    EXPECT_EQ(Classify(L"C:\\x\\y.dll", FILE_ATTRIBUTE_NORMAL, ERROR_SUCCESS), PathState::Content);
+    EXPECT_EQ(Classify(L"C:\\x\\y.dll", INVALID_FILE_ATTRIBUTES, ERROR_ACCESS_DENIED),
+              PathState::Content);
+    EXPECT_EQ(Classify(L"C:\\x\\y.dll", INVALID_FILE_ATTRIBUTES, ERROR_SHARING_VIOLATION),
+              PathState::Content);
+
+    // NOT_FOUND is trusted only for a drive-letter path: an unresolved device path
+    // and a UNC path keep their existing handling.
+    EXPECT_EQ(Classify(L"\\Device\\HarddiskVolume3\\x.dll", INVALID_FILE_ATTRIBUTES,
+                       ERROR_PATH_NOT_FOUND), PathState::Content);
+    EXPECT_EQ(Classify(L"\\\\server\\share\\x.dll", INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND),
+              PathState::Content);
+
+    // A directory's own name has no content stream, reparse point or not.
+    EXPECT_EQ(Classify(L"C:\\Users\\a\\EBWebView", FILE_ATTRIBUTE_DIRECTORY, ERROR_SUCCESS),
+              PathState::Directory);
+    EXPECT_EQ(Classify(L"C:\\link", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                       ERROR_SUCCESS), PathState::Directory);
+
+    // Streams are always examined - a stream on a directory is a known hiding place,
+    // and GetFileAttributesW reports the directory's attributes for it.
+    EXPECT_EQ(Classify(L"C:\\ProgramData:payload.exe", FILE_ATTRIBUTE_DIRECTORY, ERROR_SUCCESS),
+              PathState::Content);
+    EXPECT_EQ(Classify(L"C:\\x\\y.dll:hidden", INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND),
+              PathState::Content);
+    EXPECT_FALSE(OnAccess::NamesAStream(L"C:\\x\\y.dll"));
+    EXPECT_TRUE(OnAccess::NamesAStream(L"C:\\x\\y.dll::$DATA"));
+}
+
+TEST(OnAccessPathStateTest, QueryClassifiesAFileADirectoryAndAMissingName) {
+    namespace fs = std::filesystem;
+    const auto stamp = std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path dir = fs::temp_directory_path() / (L"ss-onaccess-" + stamp);
+    ASSERT_TRUE(fs::create_directories(dir));
+    const fs::path file = dir / L"present.dll";
+    { std::ofstream(file, std::ios::binary) << "MZ"; }
+    ASSERT_TRUE(fs::exists(file));
+
+    EXPECT_EQ(OnAccess::Query(file.wstring()), OnAccess::PathState::Content);
+    EXPECT_EQ(OnAccess::Query(dir.wstring()), OnAccess::PathState::Directory);
+    EXPECT_EQ(OnAccess::Query((dir / L"missing.dll").wstring()), OnAccess::PathState::Absent);
+    EXPECT_EQ(OnAccess::Query((dir / L"missing-dir" / L"missing.dll").wstring()),
+              OnAccess::PathState::Absent);
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 }  // namespace ShadowStrike::RealTime::Tests
