@@ -32,6 +32,9 @@ param(
     # without a kernel mass-delete block (task 396). The validation uses VIX file
     # ops, so a hung session is detected rather than hanging the harness.
     [switch]$InteractiveLogin,
+    # Interactive runs: seconds the guest collector keeps refreshing the logs after the
+    # service log first appears. This is the length of service life a run's log covers.
+    [ValidateRange(15, 3600)][int]$ObserveSec = 120,
     [switch]$PowerOff,
     # Skip install and restart; only collect logs from the running VM, for
     # example after testing the UI by hand.
@@ -145,10 +148,14 @@ if ($inst.ExitCode -in 0, 3010) {
     # returns nothing; this scheduled task copies the logs to the HGFS share, which
     # the host reads directly (step 5b fallback). Best-effort - the normal VIX collect
     # still runs when the channel survives, and this is skipped if arming fails.
-    $deadDrop = Set-PhantomGuestLogDeadDrop -DeadDropUnc "$GuestShare\$OutRel\deaddrop"
+    $deadDrop = Set-PhantomGuestLogDeadDrop -DeadDropUnc "$GuestShare\$OutRel\deaddrop" -ObserveSec $ObserveSec
     Step "Log dead-drop armed: $($deadDrop.Output.Trim())"
 
-    Restart-PhantomGuest -TimeoutSec 900
+    # The collector's status file is written over HGFS once the interactive session is
+    # up, so in interactive mode it is the earliest liveness signal (task 401).
+    $ddStatusFile = Join-Path $OutHost 'deaddrop\_collector-status.txt'
+    if ($InteractiveLogin) { Restart-PhantomGuest -TimeoutSec 900 -LivenessFile $ddStatusFile }
+    else { Restart-PhantomGuest -TimeoutSec 900 }
     Step 'Guest restarted'
     $postBoot = (Invoke-PhantomGuestScript -TimeoutSec 60 -AllowFailure -Script @'
 "exe=" + (Test-Path 'C:\Program Files\ShadowStrike\Phantom\ShadowStrikePhantomService.exe') +
@@ -164,7 +171,24 @@ if ($inst.ExitCode -in 0, 3010) {
     # session, driver, service and per-user AppX registration settle, then validate
     # with VIX file ops (step 5b). The AppX-registration denials under test fire in
     # the first seconds after logon, so this window captures them.
-    if ($InteractiveLogin) { Step 'Interactive mode: letting the desktop session + AppX registration settle (180s)'; Start-Sleep -Seconds 180 }
+    #
+    # The settle ends when the guest collector writes its final "done" line - its last
+    # copy is then complete and covers ObserveSec of service life - instead of after a
+    # fixed 180 s that usually began after the collector had already finished. The cap
+    # is the collector's logon delay, its wait for the service log and the observation
+    # window, so a collector that never runs still cannot hold the run (task 401).
+    if ($InteractiveLogin) {
+        $settleCapSec = 75 + 180 + $ObserveSec
+        Step "Interactive mode: waiting for the guest collector to finish (up to $settleCapSec s)"
+        $settleDeadline = [DateTime]::UtcNow.AddSeconds($settleCapSec)
+        $collectorDone = $false
+        while ([DateTime]::UtcNow -lt $settleDeadline) {
+            if ((Test-Path -LiteralPath $ddStatusFile) -and
+                (Select-String -LiteralPath $ddStatusFile -SimpleMatch ' done pass=' -Quiet)) { $collectorDone = $true; break }
+            Start-Sleep -Seconds 5
+        }
+        Step ("Interactive settle ended: " + $(if ($collectorDone) { 'collector finished' } else { 'cap reached, collector not finished' }))
+    }
     while (-not $InteractiveLogin -and [DateTime]::UtcNow -lt $deadline) {
         $state = (Invoke-PhantomGuestScript -TimeoutSec 120 -AllowFailure -Script @'
 $logs = 'C:\ProgramData\ShadowStrike\Logs'

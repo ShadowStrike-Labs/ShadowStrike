@@ -304,6 +304,71 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Name Di
     return (Invoke-PhantomGuestScript -Script $s -TimeoutSec 90 -AllowFailure)
 }
 
+function Get-PhantomDeadDropDeadlineMinutes {
+    <# The collector's own hard stop: long enough for the logon delay, the wait for the
+       service log and the observation window, never shorter than the original 9 min. #>
+    param([Parameter(Mandatory)][int]$ObserveSec)
+    return [Math]::Max(9, [int][Math]::Ceiling(($ObserveSec + 240) / 60.0))
+}
+
+function Get-PhantomDeadDropCollector {
+    <#
+        Builds the in-guest collector script (see Set-PhantomGuestLogDeadDrop). Separate
+        so the host can run it against a scratch folder and check what it writes.
+
+        It copies every product log to the dead-drop each pass and keeps doing so for
+        ObserveSec after it first sees the service log, then writes a final
+        "done pass=" line. The host waits for that line, so it reads the copies only
+        after the last write. A repetition of the task that starts after "done" exits
+        at once instead of rewriting files the host may be reading.
+    #>
+    param([Parameter(Mandatory)][string]$DeadDropUnc,
+          [Parameter(Mandatory)][int]$ObserveSec,
+          [string]$LogsDir = 'C:\ProgramData\ShadowStrike\Logs')
+    $deadlineMin = Get-PhantomDeadDropDeadlineMinutes -ObserveSec $ObserveSec
+    # The collector runs IN the guest; its own $-vars stay literal (single-quoted here-
+    # string), with the host values spliced in by placeholder.
+    $collector = @'
+$ErrorActionPreference = 'Continue'
+$dst     = '@@DST@@'
+$logs    = '@@LOGS@@'
+$observe = @@OBSERVE@@
+try { New-Item -ItemType Directory -Force $dst | Out-Null } catch {}
+$status = Join-Path $dst '_collector-status.txt'
+if ((Test-Path -LiteralPath $status) -and (Select-String -LiteralPath $status -SimpleMatch ' done pass=' -Quiet)) { exit 0 }
+Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " started pid=$PID user=$env:USERNAME session=" + [Diagnostics.Process]::GetCurrentProcess().SessionId)
+$deadline = (Get-Date).AddMinutes(@@DEADLINE_MIN@@)
+$pass = 0; $svcSeen = $false; $svcSeenAt = $null
+while ((Get-Date) -lt $deadline) {
+  $pass++
+  Get-ChildItem $logs -Filter *.log -File -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $in = [IO.File]::Open($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+      try { $o = [IO.File]::Create((Join-Path $dst $_.Name)); try { $in.CopyTo($o) } finally { $o.Dispose() } } finally { $in.Dispose() }
+      if ($_.Name -eq 'PhantomHome.Service.log') { $svcSeen = $true }
+    } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " FAILED " + $_.Name + ": " + $_.Exception.Message) }
+  }
+  try {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $vs = [Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object Drawing.Bitmap $vs.Width, $vs.Height
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($vs.Location, [Drawing.Point]::Empty, $vs.Size)
+    $bmp.Save((Join-Path $dst 'desktop.png'), [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+  } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " screenshot failed: " + $_.Exception.Message) }
+  Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " pass=$pass svcSeen=$svcSeen")
+  if ($svcSeen -and -not $svcSeenAt) { $svcSeenAt = Get-Date }
+  if ($svcSeenAt -and ((Get-Date) - $svcSeenAt).TotalSeconds -ge $observe) { break }
+  Start-Sleep -Seconds 15
+}
+Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " done pass=$pass svcSeen=$svcSeen")
+'@
+    return $collector.Replace('@@DST@@', ($DeadDropUnc -replace "'", "''")).
+                      Replace('@@LOGS@@', ($LogsDir -replace "'", "''")).
+                      Replace('@@OBSERVE@@', [string]$ObserveSec).
+                      Replace('@@DEADLINE_MIN@@', [string]$deadlineMin)
+}
+
 function Set-PhantomGuestLogDeadDrop {
     <#
         Arms a VIX-INDEPENDENT evidence collector for the post-install reboot. Once the
@@ -325,47 +390,19 @@ function Set-PhantomGuestLogDeadDrop {
         makes a blocked or failed collector visible rather than silent. Test VM only -
         undone by the next revert.
     #>
-    param([Parameter(Mandatory)][string]$DeadDropUnc, [int]$TimeoutSec = 120)
+    param([Parameter(Mandatory)][string]$DeadDropUnc, [int]$TimeoutSec = 120,
+          # Seconds the collector keeps refreshing its copies after it first sees the
+          # service log. The copies used to stop two passes (about 30 s) after that,
+          # so a run's service log covered only its first ~90 s of life (task 401).
+          [ValidateRange(15, 3600)][int]$ObserveSec = 120,
+          # Test hook: where the collector reads logs from. Defaults to the product's.
+          [string]$LogsDir = 'C:\ProgramData\ShadowStrike\Logs')
     if (-not $script:Ctx) { throw 'Initialize-PhantomVm has not been called.' }
     $user = $script:Ctx.Guest.UserName
     if ($user -match '\\') { $user = ($user -split '\\')[-1] }
     $userEsc = $user -replace "'", "''"
-    # The collector runs IN the guest; its own $-vars stay literal (single-quoted here-
-    # string), with the one host value - the dead-drop path - spliced in by placeholder.
-    $collector = @'
-$ErrorActionPreference = 'Continue'
-$dst  = '@@DST@@'
-$logs = 'C:\ProgramData\ShadowStrike\Logs'
-try { New-Item -ItemType Directory -Force $dst | Out-Null } catch {}
-$status = Join-Path $dst '_collector-status.txt'
-Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " started pid=$PID user=$env:USERNAME session=" + [Diagnostics.Process]::GetCurrentProcess().SessionId)
-$deadline = (Get-Date).AddMinutes(9)
-$pass = 0; $svcSeen = $false; $extra = 0
-while ((Get-Date) -lt $deadline) {
-  $pass++
-  Get-ChildItem $logs -Filter *.log -File -ErrorAction SilentlyContinue | ForEach-Object {
-    try {
-      $in = [IO.File]::Open($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-      try { $o = [IO.File]::Create((Join-Path $dst $_.Name)); try { $in.CopyTo($o) } finally { $o.Dispose() } } finally { $in.Dispose() }
-      if ($_.Name -eq 'PhantomHome.Service.log') { $svcSeen = $true }
-    } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " FAILED " + $_.Name + ": " + $_.Exception.Message) }
-  }
-  try {
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-    $vs = [Windows.Forms.SystemInformation]::VirtualScreen
-    $bmp = New-Object Drawing.Bitmap $vs.Width, $vs.Height
-    $g = [Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($vs.Location, [Drawing.Point]::Empty, $vs.Size)
-    $bmp.Save((Join-Path $dst 'desktop.png'), [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
-  } catch { Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " screenshot failed: " + $_.Exception.Message) }
-  Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " pass=$pass svcSeen=$svcSeen")
-  if ($svcSeen) { $extra++ }
-  if ($extra -ge 2) { break }
-  Start-Sleep -Seconds 15
-}
-Add-Content -LiteralPath $status -Value ((Get-Date -Format o) + " done pass=$pass svcSeen=$svcSeen")
-'@
-    $collector = $collector.Replace('@@DST@@', ($DeadDropUnc -replace "'", "''"))
+    $collector = Get-PhantomDeadDropCollector -DeadDropUnc $DeadDropUnc -ObserveSec $ObserveSec -LogsDir $LogsDir
+    $deadlineMin = Get-PhantomDeadDropDeadlineMinutes -ObserveSec $ObserveSec
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($collector))
     # The arming script writes the collector to the guest and registers the task, all over
     # the still-working pre-reboot channel. The collector body travels base64-encoded to
@@ -379,7 +416,7 @@ New-Item -ItemType Directory -Force (Split-Path `$p) | Out-Null
 `$trigger.Delay = 'PT75S'
 `$trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(75) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Minutes 6)).Repetition
 `$principal = New-ScheduledTaskPrincipal -UserId '$userEsc' -LogonType Interactive -RunLevel Highest
-`$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+`$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes $($deadlineMin + 1))
 Register-ScheduledTask -TaskName 'SsVmLogDeadDrop' -Action `$action -Trigger `$trigger -Principal `$principal -Settings `$settings -Force | Out-Null
 'deaddrop-armed ' + '$userEsc'
 "@
@@ -404,8 +441,14 @@ function Restart-PhantomGuest {
         mid-seed can tear signatures.sdb (task 389). A hard stop is only a bounded
         last resort, and task 389's checksum verify would reseed a torn DB anyway.
     #>
-    param([int]$TimeoutSec = 900)
+    param([int]$TimeoutSec = 900,
+          # Optional VIX-independent liveness evidence: a file the guest writes on the
+          # HGFS share after it boots (the dead-drop collector's status file). Once the
+          # driver blocks guest-exec, this is the earliest proof the guest is up; the
+          # VMware-Tools grace below stays as the fallback when no such file is armed.
+          [string]$LivenessFile)
     $before = Get-PhantomGuestBootTime
+    $cycleStartUtc = [DateTime]::UtcNow
     Write-VmLog "Power-cycling guest (booted $($before.ToString('HH:mm:ss')) UTC)"
 
     # 1. CLEAN in-guest shutdown first, THEN fall back to vmrun stop.
@@ -465,8 +508,19 @@ Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowSty
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
     $toolsFirst = $null
     while ([DateTime]::UtcNow -lt $deadline) {
+        if ($LivenessFile -and (Test-Path -LiteralPath $LivenessFile)) {
+            $beat = (Get-Item -LiteralPath $LivenessFile).LastWriteTimeUtc
+            if ($beat -gt $cycleStartUtc) {
+                Write-VmLog "Guest up (dead-drop heartbeat written $($beat.ToString('HH:mm:ss')) UTC) - continuing with file-copy collection"
+                return
+            }
+        }
         try {
-            Wait-PhantomVmGuest -TimeoutSec 60
+            # 20 s, not 60: a working guest-exec channel answers within seconds, and
+            # once the driver blocks spawns every pass of this loop spent the full
+            # probe timeout, so each liveness check - heartbeat, Tools grace - was
+            # only evaluated about once a minute (task 401).
+            Wait-PhantomVmGuest -TimeoutSec 20
             $now = Get-PhantomGuestBootTime
             if ($now -gt $before.AddSeconds(5)) { Write-VmLog "Guest back up (booted $($now.ToString('HH:mm:ss')) UTC)"; return }
         } catch { }
@@ -487,4 +541,4 @@ Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowSty
 Export-ModuleMember -Function Initialize-PhantomVm, Invoke-Vmrun, Test-PhantomVmRunning, Restore-PhantomVmSnapshot,
     Start-PhantomVm, Stop-PhantomVm, Wait-PhantomVmGuest, Invoke-PhantomGuestScript, Copy-ToPhantomGuest,
     Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Set-PhantomGuestAutoLogon,
-    Set-PhantomGuestLogDeadDrop, Write-VmLog
+    Set-PhantomGuestLogDeadDrop, Get-PhantomDeadDropCollector, Get-PhantomDeadDropDeadlineMinutes, Write-VmLog
