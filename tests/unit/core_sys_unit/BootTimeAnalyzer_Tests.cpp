@@ -71,7 +71,6 @@ TEST(BootTimeAnalyzerValueTests, ConfigStatisticsUtilitiesAndVersionRemainStable
     stats.suspiciousItemsFound.store(1, std::memory_order_relaxed);
     stats.optimizationsSuggested.store(2, std::memory_order_relaxed);
     stats.bcdTamperDetections.store(1, std::memory_order_relaxed);
-    stats.kernelQueriesPerformed.store(5, std::memory_order_relaxed);
     stats.bootDriversAnalyzed.store(6, std::memory_order_relaxed);
     stats.Reset();
 
@@ -80,7 +79,6 @@ TEST(BootTimeAnalyzerValueTests, ConfigStatisticsUtilitiesAndVersionRemainStable
     EXPECT_EQ(stats.suspiciousItemsFound.load(std::memory_order_relaxed), 0u);
     EXPECT_EQ(stats.optimizationsSuggested.load(std::memory_order_relaxed), 0u);
     EXPECT_EQ(stats.bcdTamperDetections.load(std::memory_order_relaxed), 0u);
-    EXPECT_EQ(stats.kernelQueriesPerformed.load(std::memory_order_relaxed), 0u);
     EXPECT_EQ(stats.bootDriversAnalyzed.load(std::memory_order_relaxed), 0u);
 
     EXPECT_EQ(GetBootPhaseName(BootPhase::KernelInit), "Kernel Initialization");
@@ -101,10 +99,8 @@ TEST_F(BootTimeAnalyzerTest, InitializeUpdateConfigAndDiagnosticsExposePublicSta
 
     // WAS: EXPECT_EQ(analyzer.GetShadowStrikeBootImpact(), 150ms).
     // 150ms was a hardcoded placeholder the accessor used to return unconditionally.
-    // GetShadowStrikeBootImpact() is now a MEASURED value with three ordered sources
-    // (BootTimeAnalyzer.cpp): the kernel-reported boot time from PhantomSensor's
-    // QueryDriverStatus telemetry if it has ever been observed, else the
-    // shadowStrikeImpact of the last full AnalyzeBootTime(), else 0ms. Initialize()
+    // GetShadowStrikeBootImpact() reports the shadowStrikeImpact of the last full
+    // AnalyzeBootTime(), else 0ms; the driver reports no boot timing. Initialize()
     // triggers neither - it only builds the hash store and whitelist - and this
     // fixture's SetUp() calls Shutdown(), which clears any cached analysis. A unit
     // test process has no driver IPC connection, so "nothing measured yet" is the

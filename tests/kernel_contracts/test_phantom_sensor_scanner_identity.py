@@ -203,7 +203,6 @@ METAMORPHIC_DETECTOR_TESTS_PATH = (
     "MetamorphicDetector_Tests.cpp")
 PACKER_DETECTOR_CPP_PATH = ROOT / "src/PhantomCore/AntiEvasion/PackerDetector.cpp"
 PE_PARSER_CPP_PATH = ROOT / "src/PhantomCore/PEParser/PEParser.cpp"
-BOOT_TIME_ANALYZER_CPP_PATH = ROOT / "src/PhantomCore/Core/System/BootTimeAnalyzer.cpp"
 SCAN_CACHE_C_PATH = ROOT / "PhantomSensor/PhantomSensor/Cache/ScanCache.c"
 SCAN_CACHE_H_PATH = ROOT / "PhantomSensor/PhantomSensor/Cache/ScanCache.h"
 PRE_CREATE_H_PATH = ROOT / "PhantomSensor/PhantomSensor/Callbacks/FileSystem/PreCreate.h"
@@ -16197,14 +16196,12 @@ class DriverStatusQueryFramingContractTests(unittest.TestCase):
         # Comments are stripped FIRST: the explanatory comments added with this
         # fix necessarily contain the words DataSize and payload-less, so a
         # comment-blind scan is guaranteed to report the defect as present.
+        # BootTimeAnalyzer used to be the second sender; its query was removed
+        # (task 363) because the driver status carries no boot telemetry.
         for label, path, anchor, marker in (
             ("IPCManager",
              IPC_MANAGER_CPP_PATH,
              "bool IPCManager::QueryDriverStatus(",
-             "FilterMessageType_QueryDriverStatus"),
-            ("BootTimeAnalyzer",
-             BOOT_TIME_ANALYZER_CPP_PATH,
-             "bool QueryKernelBootTelemetryImpl()",
              "FilterMessageType_QueryDriverStatus"),
         ):
             src = strip_c_comments(read_source(path))

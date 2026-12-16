@@ -66,7 +66,6 @@
 #include "../../Utils/Logger.hpp"
 #include "../../HashStore/HashStore.hpp"
 #include "../../Whitelist/WhiteListStore.hpp"
-#include "../../Communication/IPCManager.hpp"
 #include "../../Core/Registry/RegistryMonitor.hpp"
 
 #include <Windows.h>
@@ -85,6 +84,7 @@
 #include <fstream>
 #include <filesystem>
 #include <map>
+#include <shared_mutex>
 #include <unordered_set>
 
 #pragma comment(lib, "wtsapi32.lib")
@@ -311,7 +311,6 @@ void BootTimeAnalyzerStatistics::Reset() noexcept {
     suspiciousItemsFound.store(0, std::memory_order_relaxed);
     optimizationsSuggested.store(0, std::memory_order_relaxed);
     bcdTamperDetections.store(0, std::memory_order_relaxed);
-    kernelQueriesPerformed.store(0, std::memory_order_relaxed);
     bootDriversAnalyzed.store(0, std::memory_order_relaxed);
 }
 
@@ -356,16 +355,6 @@ struct BootTimeAnalyzer::BootTimeAnalyzerImpl {
     
     // COM initialization tracking (thread-local for WMI/TaskScheduler)
     static thread_local bool s_comInitialized;
-
-    // Kernel-reported boot telemetry (populated by QueryKernelBootTelemetry)
-    struct KernelBootData {
-        bool hasData{ false };
-        std::vector<DriverBootMetric> elamClassifiedDrivers;
-        std::chrono::milliseconds kernelReportedBootTime{ 0 };
-        bool elamDriverLoaded{ false };
-    };
-    KernelBootData m_kernelBootData;
-    mutable std::shared_mutex m_kernelDataMutex;
 
     // RegistryMonitor event-callback ID for BCD change observation.
     // Stored so Shutdown can deregister and avoid clobbering global policy.
@@ -2394,78 +2383,6 @@ struct BootTimeAnalyzer::BootTimeAnalyzerImpl {
     // KERNEL DRIVER TELEMETRY QUERY
     // ========================================================================
 
-    bool QueryKernelBootTelemetryImpl() {
-        try {
-            auto& ipcMgr = Communication::IPCManager::Instance();
-            if (!ipcMgr.IsConnected()) {
-                SS_LOG_WARN(LOG_CATEGORY, L"Cannot query kernel boot telemetry — IPC not connected");
-                return false;
-            }
-
-            // Query driver status to get ELAM and boot driver info from kernel
-            //
-            // Framed with a request payload for the same reason IPCManager's own
-            // driver-status query is: a payload-less frame cannot be encrypted
-            // and the driver refuses plaintext after key exchange, so a bare
-            // header never reached the driver at all. See
-            // SHADOWSTRIKE_DRIVER_STATUS_REQUEST.
-            //
-            constexpr size_t kQHeader  = sizeof(SHADOWSTRIKE_MESSAGE_HEADER);
-            constexpr size_t kQRequest = sizeof(SHADOWSTRIKE_DRIVER_STATUS_REQUEST);
-
-            SHADOWSTRIKE_MESSAGE_HEADER queryMsg{};
-            queryMsg.Magic = SHADOWSTRIKE_MESSAGE_MAGIC;
-            queryMsg.Version = SHADOWSTRIKE_PROTOCOL_VERSION;
-            queryMsg.MessageType = static_cast<UINT16>(FilterMessageType_QueryDriverStatus);
-            queryMsg.TotalSize = static_cast<UINT32>(kQHeader + kQRequest);
-            queryMsg.DataSize = static_cast<UINT32>(kQRequest);
-            queryMsg.Flags = SHADOWSTRIKE_MSG_FLAG_PRIORITY_HIGH;
-
-            SHADOWSTRIKE_DRIVER_STATUS_REQUEST queryRequest{};
-            queryRequest.ExpectedStatusSize =
-                static_cast<UINT32>(sizeof(SHADOWSTRIKE_DRIVER_STATUS));
-            queryRequest.Reserved = 0;
-
-            std::array<uint8_t, kQHeader + kQRequest> queryFrame{};
-            std::memcpy(queryFrame.data(), &queryMsg, kQHeader);
-            std::memcpy(queryFrame.data() + kQHeader, &queryRequest, kQRequest);
-
-            // Send query and receive kernel response
-            struct DriverStatusReply {
-                UINT32 driverVersion;
-                UINT32 driverState;
-                UINT32 elamActive;
-                UINT32 bootDriverCount;
-                UINT64 kernelBootTimeMs;
-            } reply{};
-
-            size_t replySize = sizeof(reply);
-            bool sent = ipcMgr.SendToKernel(queryFrame.data(), queryFrame.size(), &reply, &replySize,
-                                            Communication::IPCConstants::REPLY_TIMEOUT_MS);
-            
-            if (sent && replySize >= sizeof(reply)) {
-                std::unique_lock<std::shared_mutex> lock(m_kernelDataMutex);
-                m_kernelBootData.hasData = true;
-                m_kernelBootData.elamDriverLoaded = (reply.elamActive != 0);
-                m_kernelBootData.kernelReportedBootTime = std::chrono::milliseconds(reply.kernelBootTimeMs);
-                
-                SS_LOG_INFO(LOG_CATEGORY, L"Kernel boot telemetry: ELAM=%s, BootDrivers=%u, BootTimeMs=%llu",
-                           m_kernelBootData.elamDriverLoaded ? L"Active" : L"Inactive",
-                           reply.bootDriverCount, reply.kernelBootTimeMs);
-            } else {
-                SS_LOG_WARN(LOG_CATEGORY, L"Kernel boot telemetry query returned no data");
-                return false;
-            }
-
-            m_statistics.kernelQueriesPerformed.fetch_add(1, std::memory_order_relaxed);
-            return true;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(LOG_CATEGORY, L"Kernel boot telemetry query failed - %hs", e.what());
-            return false;
-        }
-    }
-
     // ========================================================================
     // DRIVER ANALYZER CROSS-REFERENCE
     // ========================================================================
@@ -2566,15 +2483,7 @@ struct BootTimeAnalyzer::BootTimeAnalyzerImpl {
     }
 
     void CheckELAMLoaded(BootSecurityStatus& status) const {
-        try {
-            std::shared_lock<std::shared_mutex> lock(m_kernelDataMutex);
-            if (m_kernelBootData.hasData) {
-                status.elamDriverLoaded = m_kernelBootData.elamDriverLoaded;
-                return;
-            }
-        } catch (...) { /* fall through */ }
-
-        // Fallback: Check if ShadowStrike ELAM driver is registered
+        // The driver reports no ELAM state, so the registration is the evidence.
         try {
             HKEY hKey;
             if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -2709,12 +2618,6 @@ void BootTimeAnalyzer::Shutdown() noexcept {
         m_impl->m_hashStore.reset();
         m_impl->m_whitelist.reset();
 
-        // Clear kernel data
-        {
-            std::unique_lock<std::shared_mutex> kdLock(m_impl->m_kernelDataMutex);
-            m_impl->m_kernelBootData = {};
-        }
-
         m_impl->m_initialized.store(false, std::memory_order_release);
 
         SS_LOG_INFO(LOG_CATEGORY, L"BootTimeAnalyzer: Shutdown complete");
@@ -2834,21 +2737,11 @@ BootAnalysisResult BootTimeAnalyzer::AnalyzeLastBoot() const {
             m_impl->CrossReferenceWithDriverAnalyzer();
         }
 
-        // Calculate ShadowStrike impact from kernel telemetry if available
-        {
-            std::shared_lock<std::shared_mutex> lock(m_impl->m_kernelDataMutex);
-            if (m_impl->m_kernelBootData.hasData) {
-                result.shadowStrikeImpact = m_impl->m_kernelBootData.kernelReportedBootTime;
-                result.shadowStrikeDriverTime = std::to_wstring(
-                    m_impl->m_kernelBootData.kernelReportedBootTime.count()) + L"ms";
-                result.shadowStrikeServiceTime = L"N/A (kernel-measured)";
-            } else {
-                // Estimate from registered ShadowStrike service timing
-                result.shadowStrikeImpact = std::chrono::milliseconds(0);
-                result.shadowStrikeDriverTime = L"N/A (no kernel data)";
-                result.shadowStrikeServiceTime = L"N/A (no kernel data)";
-            }
-        }
+        // ShadowStrike's own boot impact is not measured: the driver reports no
+        // boot timing, so the figure stays zero rather than an invented value.
+        result.shadowStrikeImpact = std::chrono::milliseconds(0);
+        result.shadowStrikeDriverTime = L"N/A (no kernel data)";
+        result.shadowStrikeServiceTime = L"N/A (no kernel data)";
 
         // Count suspicious startup items
         if (configSnapshot.evaluateSecurity) {
@@ -2886,16 +2779,7 @@ std::chrono::milliseconds BootTimeAnalyzer::GetTotalBootTime() const {
 }
 
 std::chrono::milliseconds BootTimeAnalyzer::GetShadowStrikeBootImpact() const {
-    // Pull authoritative value from the kernel telemetry channel.  If kernel
-    // telemetry has not been observed yet, fall back to the value reported in
-    // the most recent full analysis under the same lock.
-    if (m_impl) {
-        std::shared_lock<std::shared_mutex> klock(m_impl->m_kernelDataMutex);
-        if (m_impl->m_kernelBootData.hasData &&
-            m_impl->m_kernelBootData.kernelReportedBootTime.count() > 0) {
-            return m_impl->m_kernelBootData.kernelReportedBootTime;
-        }
-    }
+    // The value reported by the most recent full analysis, or zero before one.
     if (m_impl) {
         std::shared_lock<std::shared_mutex> alock(m_impl->m_analysisMutex);
         if (m_impl->m_lastAnalysis.has_value()) {
@@ -3374,14 +3258,6 @@ std::vector<BCDTamperIndicator> BootTimeAnalyzer::DetectBCDTampering() const {
     return m_impl->DetectBCDTampering();
 }
 
-bool BootTimeAnalyzer::QueryKernelBootTelemetry() {
-    if (!m_impl->IsReady()) {
-        SS_LOG_WARN(LOG_CATEGORY, L"QueryKernelBootTelemetry called before initialization");
-        return false;
-    }
-    return m_impl->QueryKernelBootTelemetryImpl();
-}
-
 void BootTimeAnalyzer::CrossReferenceDriverAnalyzer() const {
     if (!m_impl->IsReady()) {
         return;
@@ -3557,7 +3433,6 @@ std::vector<std::wstring> BootTimeAnalyzer::RunDiagnostics() const {
     diagnostics.push_back(L"Suspicious Items Found: " + std::to_wstring(m_impl->m_statistics.suspiciousItemsFound.load()));
     diagnostics.push_back(L"Optimizations Suggested: " + std::to_wstring(m_impl->m_statistics.optimizationsSuggested.load()));
     diagnostics.push_back(L"BCD Tamper Detections: " + std::to_wstring(m_impl->m_statistics.bcdTamperDetections.load()));
-    diagnostics.push_back(L"Kernel Queries: " + std::to_wstring(m_impl->m_statistics.kernelQueriesPerformed.load()));
     diagnostics.push_back(L"Boot Drivers Analyzed: " + std::to_wstring(m_impl->m_statistics.bootDriversAnalyzed.load()));
 
     auto totalBootTime = m_impl->GetTotalBootTimeMs();

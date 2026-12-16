@@ -388,7 +388,6 @@ struct alignas(64) BootTimeAnalyzerStatistics {
     std::atomic<uint64_t> suspiciousItemsFound{ 0 };
     std::atomic<uint64_t> optimizationsSuggested{ 0 };
     std::atomic<uint64_t> bcdTamperDetections{ 0 };
-    std::atomic<uint64_t> kernelQueriesPerformed{ 0 };
     std::atomic<uint64_t> bootDriversAnalyzed{ 0 };
     
     void Reset() noexcept;
@@ -562,12 +561,6 @@ public:
      * @brief Detect BCD store tampering (bcdedit abuse, testsigning, debugging).
      */
     [[nodiscard]] std::vector<BCDTamperIndicator> DetectBCDTampering() const;
-
-    /**
-     * @brief Query kernel driver for early-boot telemetry (ELAM, image load order).
-     * @return True if kernel data was successfully retrieved.
-     */
-    [[nodiscard]] bool QueryKernelBootTelemetry();
 
     /**
      * @brief Wire to DriverAnalyzer to cross-reference boot driver integrity.
