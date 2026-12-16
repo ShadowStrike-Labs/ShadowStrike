@@ -48,6 +48,8 @@ class VmHarnessDegradedCollectTests(unittest.TestCase):
         cls.runner = RUNNER.read_text(encoding="utf-8")
         cls.guest_script = function_body(cls.psm1, "Invoke-PhantomGuestScript")
         cls.deaddrop = function_body(cls.psm1, "Set-PhantomGuestLogDeadDrop")
+        # The collector script the task runs is built by its own function (task 401).
+        cls.collector = function_body(cls.psm1, "Get-PhantomDeadDropCollector")
 
     # --- non-vacuity: the guard sees what it protects -------------------------
     def test_files_and_functions_present(self):
@@ -86,16 +88,23 @@ class VmHarnessDegradedCollectTests(unittest.TestCase):
         self.assertNotIn("-EncodedCommand", code)
         self.assertRegex(code, r"-File ")
 
+    def test_deaddrop_arms_the_collector_checked_below(self):
+        # The collector assertions read Get-PhantomDeadDropCollector; they only protect the
+        # dead-drop if that is the script Set-PhantomGuestLogDeadDrop writes into the guest.
+        code = re.sub(r"<#.*?#>", "", self.deaddrop, flags=re.S)
+        self.assertRegex(code, r"\$collector\s*=\s*Get-PhantomDeadDropCollector\b")
+        self.assertRegex(code, r"GetBytes\(\$collector\)")
+
     def test_deaddrop_reads_open_logs_with_shared_write(self):
         # The live service log is held open for write by the running service; the collector
         # must read it with FileShare ReadWrite or it gets a sharing violation and skips it
         # (which is what plain robocopy did - only the closed driver logs came through).
-        self.assertRegex(self.deaddrop, r"FileShare\]::ReadWrite")
+        self.assertRegex(self.collector, r"FileShare\]::ReadWrite")
 
     def test_deaddrop_captures_a_screenshot(self):
         # captureScreen dies with the wedged channel, so the collector screenshots the
         # desktop itself and drops the png for the host to pick up.
-        self.assertRegex(self.deaddrop, r"CopyFromScreen")
+        self.assertRegex(self.collector, r"CopyFromScreen")
 
     def test_deaddrop_targets_hgfs_share(self):
         self.assertRegex(
