@@ -239,6 +239,34 @@ TEST_F(ThreatIntelDatabaseTest, Create_NewDatabase_DefaultConfig) {
     EXPECT_FALSE(db.IsOpen());
 }
 
+TEST_F(ThreatIntelDatabaseTest, Create_NewDatabase_HasItsOwnIdentity) {
+    // Every database used to be created with an all-zero databaseUuid, so no two could
+    // be told apart by the identity their header declares (task 416).
+    const std::array<uint8_t, 16> none{};
+    std::array<uint8_t, 16> first{};
+    {
+        ThreatIntelDatabase db;
+        ASSERT_TRUE(db.Open(DatabaseConfig::CreateDefault(testDbPath)));
+        first = db.GetHeader()->databaseUuid;
+        db.Close();
+    }
+    EXPECT_NE(none, first) << "a new database has no identity";
+
+    const std::wstring otherPath = RegisterDatabase();
+    {
+        ThreatIntelDatabase other;
+        ASSERT_TRUE(other.Open(DatabaseConfig::CreateDefault(otherPath)));
+        EXPECT_NE(first, other.GetHeader()->databaseUuid) << "two databases share an identity";
+        other.Close();
+    }
+
+    ThreatIntelDatabase reopened;
+    ASSERT_TRUE(reopened.Open(DatabaseConfig::CreateDefault(testDbPath)))
+        << "the identity was written after the header checksum sealed it";
+    EXPECT_EQ(first, reopened.GetHeader()->databaseUuid) << "reopening changed the identity";
+    reopened.Close();
+}
+
 TEST_F(ThreatIntelDatabaseTest, Create_NewDatabase_CustomSize) {
     DatabaseConfig config = DatabaseConfig::CreateDefault(testDbPath);
     config.initialSize = 10 * 1024 * 1024; // 10 MB

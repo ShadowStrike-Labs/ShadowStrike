@@ -1781,6 +1781,12 @@ void ThreatIntelDatabase::InitializeHeader(size_t fileSize) noexcept {
     m_header->creationTime = now;
     m_header->lastUpdateTime = now;
     
+    // THE DATABASE'S OWN IDENTITY. The header declares a databaseUuid for tracking and
+    // sync, and this initializer zeroed the header without ever setting it, so every
+    // database carried the same all-zero identity. The store names the database it keeps
+    // feed sync history for by it (task 413). Set before the checksum below seals the header.
+    m_header->databaseUuid = Format::GenerateUUID();
+    
     // Initialize all section offsets to 0 (not used yet)
     m_header->ipv4IndexOffset = 0;
     m_header->ipv4IndexSize = 0;
