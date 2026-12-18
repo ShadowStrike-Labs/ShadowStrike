@@ -1891,14 +1891,58 @@ enum class OriginalRemoval : uint8_t {
 };
 
 /**
+ * @brief The original of a quarantine, opened once and held from its read to its removal.
+ *
+ * THE SERVICE QUARANTINES AS LOCALSYSTEM, and every step named the original by path:
+ * the read, the hash, the erase and the delete. Any user can replace a folder of their
+ * own with a junction between two of those steps, so the erase and the delete reached a
+ * file of the same name wherever the junction pointed, System32 included (task 407, the
+ * RACK911 class). OpenQuarantineOriginal opens and holds the folder first, so neither it
+ * nor a folder above it can be renamed while the original is held, then the file itself
+ * without following a link at its name, and requires both to be where the path says. The
+ * read, the hash and the removal then go through this handle.
+ */
+struct QuarantineOriginal {
+    struct Closer {
+        void operator()(void* handle) const noexcept;
+    };
+    std::unique_ptr<void, Closer> folder;
+    std::unique_ptr<void, Closer> file;
+    /// Opened with delete access. False when another process holds the file without
+    /// delete sharing: its content can still be read, and it is removed at the restart.
+    bool removable = false;
+};
+
+/**
+ * @brief Open the original at @p path for quarantine (see QuarantineOriginal).
+ * @return ERROR_SUCCESS, or the Win32 error: ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+ *         ERROR_SHARING_VIOLATION (it cannot even be read), ERROR_ACCESS_DENIED (also a
+ *         folder or a junction at the name, which Windows does not open as a file),
+ *         ERROR_REPARSE_POINT_ENCOUNTERED (the path leads elsewhere, or names a link),
+ *         ERROR_CANT_ACCESS_FILE (a reparse point no file system filter serves).
+ */
+[[nodiscard]] DWORD OpenQuarantineOriginal(const std::wstring& path, QuarantineOriginal& original);
+
+/**
+ * @brief Read the whole original through its handle, to its end as it is now.
+ * @return ERROR_SUCCESS, ERROR_FILE_TOO_LARGE past @p maxSize, or the read's error;
+ *         @p content is empty unless it succeeds.
+ */
+[[nodiscard]] DWORD ReadQuarantineOriginal(QuarantineOriginal& original, uint64_t maxSize,
+                                           std::vector<uint8_t>& content);
+
+/**
  * @brief Remove the original of a file whose content is already in the vault.
  *
- * Deletes it now (triple-pass erase first when @p secureWipe), or, when it is
- * still in use, asks @p scheduleAtRestart to have Windows delete it at the next
- * restart. QuarantineFile calls this only after the vault copy and its database
- * entry exist, so an original that cannot be removed now is never lost.
+ * Through the handle OpenQuarantineOriginal returned: overwritten three times first when
+ * @p secureWipe, then deleted. When the handle cannot delete it - another process holds it,
+ * a running image or a loaded DLL - asks @p scheduleAtRestart to have Windows delete
+ * @p path at the next restart. QuarantineFile calls this only after the vault copy and its
+ * database entry exist, so an original that cannot be removed now is never lost. The
+ * handle is closed either way.
  */
 [[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
+    QuarantineOriginal& original,
     const std::wstring& path,
     bool secureWipe,
     const std::function<bool(const std::wstring&)>& scheduleAtRestart);

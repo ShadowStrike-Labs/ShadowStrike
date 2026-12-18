@@ -330,41 +330,6 @@ namespace {
     return false;
 }
 
-[[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
-    const std::wstring& path,
-    bool secureWipe,
-    const std::function<bool(const std::wstring&)>& scheduleAtRestart) {
-    std::error_code ec;
-    try {
-        if (secureWipe) {
-            FileUtils::Error fErr{};
-            if (FileUtils::SecureEraseFile(path, FileUtils::SecureEraseMode::TriplePass, &fErr)) {
-                return OriginalRemoval::Removed;
-            }
-            SS_LOG_WARN(L"QuarantineManager",
-                L"QuarantineManager: secure erase of the original failed (%S), trying a plain delete",
-                fErr.message.c_str());
-        }
-        if (fs::remove(path, ec) || !fs::exists(path)) {
-            return OriginalRemoval::Removed;
-        }
-    } catch (const std::exception& e) {
-        SS_LOG_WARN(L"QuarantineManager",
-            L"QuarantineManager: delete of the original threw: %S", e.what());
-    }
-
-    // Still on disk - normally because a process holds it open without delete
-    // sharing (a running image, a loaded DLL). Its content is already safe in the
-    // vault, so Windows can delete it when it next starts.
-    SS_LOG_WARN(L"QuarantineManager",
-        L"QuarantineManager: original '%ls' is still on disk (%S); scheduling deletion at restart",
-        path.c_str(), ec ? ec.message().c_str() : "in use");
-    if (scheduleAtRestart && scheduleAtRestart(path)) {
-        return OriginalRemoval::ScheduledAtRestart;
-    }
-    return OriginalRemoval::NotRemoved;
-}
-
 namespace {
 
 // Session Manager stores names in NT form ("\??\C:\dir\file"); a caller may pass
@@ -522,7 +487,19 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
     } else if (actual.starts_with(L"\\\\?\\")) {
         actual.remove_prefix(4);
     }
-    std::wstring_view want(expected);
+    // A short (8.3) component names the same object as its long form, so the name asked
+    // for is compared in long form. A junction or link keeps its own name in that form
+    // and still differs from where it leads.
+    std::wstring longExpected(expected);
+    if (const DWORD needed = ::GetLongPathNameW(expected.c_str(), nullptr, 0); needed > 0) {
+        std::wstring expanded(needed, L'\0');
+        const DWORD written = ::GetLongPathNameW(expected.c_str(), expanded.data(), needed);
+        if (written > 0 && written < needed) {
+            expanded.resize(written);
+            longExpected = std::move(expanded);
+        }
+    }
+    std::wstring_view want(longExpected);
     if (want.starts_with(L"\\\\?\\")) {
         want.remove_prefix(4);
     }
@@ -623,7 +600,270 @@ void DescribeRefusal(RestoreTarget target, RestoreResult& result) {
     }
 }
 
+// Write access to the file a quarantine handle refers to, without naming it again:
+// ReOpenFile opens the same file object, so no link can redirect it.
+[[nodiscard]] OwnedHandle ReopenForWrite(HANDLE file) noexcept {
+    // A read-only attribute refuses write access; it is cleared through the handle.
+    FILE_BASIC_INFO basic{};
+    if (::GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) &&
+        (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+        if (basic.FileAttributes == 0) {
+            basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        (void)::SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic));
+    }
+    return Own(::ReOpenFile(file, GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0));
+}
+
+// Three passes - zeros, ones, random bytes - each flushed before the next.
+[[nodiscard]] DWORD OverwriteQuarantineOriginal(HANDLE file) {
+    const OwnedHandle writer = ReopenForWrite(file);
+    if (!writer) {
+        return ::GetLastError();
+    }
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(writer.get(), &size) || size.QuadPart < 0) {
+        return ::GetLastError();
+    }
+    constexpr size_t kChunk = 1u << 20;
+    std::vector<uint8_t> block(kChunk);
+    CryptoUtils::SecureRandom random;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass < 2) {
+            std::fill(block.begin(), block.end(), static_cast<uint8_t>(pass == 0 ? 0x00 : 0xFF));
+        }
+        LARGE_INTEGER start{};
+        if (!::SetFilePointerEx(writer.get(), start, nullptr, FILE_BEGIN)) {
+            return ::GetLastError();
+        }
+        uint64_t left = static_cast<uint64_t>(size.QuadPart);
+        while (left > 0) {
+            const DWORD request = static_cast<DWORD>(std::min<uint64_t>(kChunk, left));
+            if (pass == 2 && !random.Generate(block.data(), request)) {
+                std::fill(block.begin(), block.begin() + request, static_cast<uint8_t>(0x00));
+            }
+            DWORD written = 0;
+            if (!::WriteFile(writer.get(), block.data(), request, &written, nullptr)) {
+                return ::GetLastError();
+            }
+            if (written != request) {
+                return ERROR_WRITE_FAULT;
+            }
+            left -= request;
+        }
+        if (!::FlushFileBuffers(writer.get())) {
+            return ::GetLastError();
+        }
+    }
+    return ERROR_SUCCESS;
+}
+
+// Delete the file a quarantine handle refers to: removed from its folder at once (POSIX
+// semantics) even while other processes hold it, and despite a read-only attribute.
+[[nodiscard]] DWORD DeleteQuarantineOriginal(HANDLE file) {
+    FILE_DISPOSITION_INFO_EX extended{};
+    extended.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+    if (::SetFileInformationByHandle(file, FileDispositionInfoEx, &extended, sizeof(extended))) {
+        return ERROR_SUCCESS;
+    }
+    const DWORD error = ::GetLastError();
+    if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED &&
+        error != ERROR_INVALID_FUNCTION) {
+        return error;  // in use (a mapped image refuses), or refused
+    }
+    // A file system without the extended disposition (FAT): the classic one, which a
+    // read-only attribute refuses, so that is cleared first.
+    FILE_BASIC_INFO basic{};
+    if (::GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) &&
+        (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+        if (basic.FileAttributes == 0) {
+            basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        }
+        (void)::SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic));
+    }
+    FILE_DISPOSITION_INFO classic{ TRUE };
+    return ::SetFileInformationByHandle(file, FileDispositionInfo, &classic, sizeof(classic))
+               ? static_cast<DWORD>(ERROR_SUCCESS)
+               : ::GetLastError();
+}
+
 } // namespace
+
+void QuarantineOriginal::Closer::operator()(void* handle) const noexcept {
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(handle);
+    }
+}
+
+[[nodiscard]] DWORD OpenQuarantineOriginal(const std::wstring& path, QuarantineOriginal& original) {
+    original = QuarantineOriginal{};
+    const auto name = RestoreName(path);
+    if (!name) {
+        return ERROR_INVALID_NAME;
+    }
+    const std::wstring target = FileUtils::AddLongPathPrefix(name->wstring());
+    if (target.empty()) {
+        return ERROR_INVALID_NAME;
+    }
+
+    // Held until the removal (see OpenRestoreFolder).
+    OwnedHandle folder;
+    const DWORD folderError = OpenRestoreFolder(name->parent_path().wstring(), folder);
+    if (folderError != ERROR_SUCCESS) {
+        return folderError;
+    }
+
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link at the name is opened as itself and refused
+    // below, never followed to a file elsewhere. Read, write and delete stay shared, so
+    // the processes that hold the file are not disturbed by this open.
+    constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    constexpr DWORD kFlags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
+    DWORD access = GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES;
+    OwnedHandle file = Own(::CreateFileW(target.c_str(), access, kShare, nullptr, OPEN_EXISTING,
+                                         kFlags, nullptr));
+    const bool removable = static_cast<bool>(file);
+    if (!file) {
+        const DWORD error = ::GetLastError();
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) {
+            return error;
+        }
+        // Held by a process that shares read but not delete: the content can still be
+        // vaulted, and the file is removed at the next restart.
+        access = GENERIC_READ;
+        file = Own(::CreateFileW(target.c_str(), access, kShare, nullptr, OPEN_EXISTING, kFlags,
+                                 nullptr));
+        if (!file) {
+            return ::GetLastError();
+        }
+    }
+
+    // A folder, or a junction at the name, is not opened at all without backup semantics
+    // (ERROR_ACCESS_DENIED above).
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!::GetFileInformationByHandleEx(file.get(), FileAttributeTagInfo, &tag, sizeof(tag))) {
+        return ::GetLastError();
+    }
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        // A NAME SURROGATE - a symbolic link, or any reparse point that stands for another
+        // name - leads elsewhere and is refused. Any other reparse point holds the file's
+        // own data for the file system filter that owns it (a OneDrive placeholder, a
+        // deduplicated file), so the file is opened again by its id, without
+        // FILE_FLAG_OPEN_REPARSE_POINT, for that filter to present its content. An id names
+        // no path a link could redirect. Refusing every reparse point would leave such a
+        // file - a detected download on a OneDrive desktop - where it is.
+        if (IsReparseTagNameSurrogate(tag.ReparseTag)) {
+            return ERROR_REPARSE_POINT_ENCOUNTERED;
+        }
+        FILE_ID_INFO id{};
+        if (!::GetFileInformationByHandleEx(file.get(), FileIdInfo, &id, sizeof(id))) {
+            return ::GetLastError();
+        }
+        FILE_ID_DESCRIPTOR descriptor{};
+        descriptor.dwSize = sizeof(descriptor);
+        descriptor.Type = ExtendedFileIdType;
+        descriptor.ExtendedFileId = id.FileId;
+        OwnedHandle content = Own(::OpenFileById(folder.get(), &descriptor, access, kShare, nullptr,
+                                                 FILE_FLAG_SEQUENTIAL_SCAN));
+        if (!content) {
+            return ::GetLastError();
+        }
+        file = std::move(content);
+    }
+    if (!FinalPathIs(file.get(), name->wstring())) {
+        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    }
+
+    original.folder.reset(folder.release());
+    original.file.reset(file.release());
+    original.removable = removable;
+    return ERROR_SUCCESS;
+}
+
+[[nodiscard]] DWORD ReadQuarantineOriginal(QuarantineOriginal& original, uint64_t maxSize,
+                                           std::vector<uint8_t>& content) {
+    content.clear();
+    HANDLE file = original.file.get();
+    if (file == nullptr) {
+        return ERROR_INVALID_HANDLE;
+    }
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+        return ::GetLastError();
+    }
+    if (static_cast<uint64_t>(size.QuadPart) > maxSize) {
+        return ERROR_FILE_TOO_LARGE;
+    }
+    LARGE_INTEGER start{};
+    if (!::SetFilePointerEx(file, start, nullptr, FILE_BEGIN)) {
+        return ::GetLastError();
+    }
+
+    // To the end as it is when read - a file still being written is vaulted whole - and
+    // never past maxSize. Reserved up front so no reallocation leaves a plaintext copy.
+    content.reserve(static_cast<size_t>(size.QuadPart));
+    constexpr DWORD kChunk = 1u << 20;
+    std::vector<uint8_t> block(kChunk);
+    DWORD error = ERROR_SUCCESS;
+    for (;;) {
+        DWORD got = 0;
+        if (!::ReadFile(file, block.data(), kChunk, &got, nullptr)) {
+            error = ::GetLastError();
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (content.size() + got > maxSize) {
+            error = ERROR_FILE_TOO_LARGE;
+            break;
+        }
+        content.insert(content.end(), block.begin(), block.begin() + got);
+    }
+    CryptoUtils::SecureWipeMemory(block.data(), block.size());
+    if (error != ERROR_SUCCESS) {
+        CryptoUtils::SecureWipeMemory(content.data(), content.size());
+        content.clear();
+    }
+    return error;
+}
+
+[[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
+    QuarantineOriginal& original,
+    const std::wstring& path,
+    bool secureWipe,
+    const std::function<bool(const std::wstring&)>& scheduleAtRestart) {
+    DWORD error = ERROR_SHARING_VIOLATION;  // why it stays when the handle cannot delete
+    if (original.file && original.removable) {
+        if (secureWipe) {
+            const DWORD wipeError = OverwriteQuarantineOriginal(original.file.get());
+            if (wipeError != ERROR_SUCCESS) {
+                SS_LOG_WARN(L"QuarantineManager",
+                    L"QuarantineManager: the original could not be overwritten (error %lu); "
+                    L"deleting it unwiped", wipeError);
+            }
+        }
+        error = DeleteQuarantineOriginal(original.file.get());
+    }
+    original = QuarantineOriginal{};  // the last handle closes: a pending delete completes
+    if (error == ERROR_SUCCESS) {
+        return OriginalRemoval::Removed;
+    }
+
+    // Still on disk - normally because a process holds it open without delete
+    // sharing (a running image, a loaded DLL). Its content is already safe in the
+    // vault, so Windows can delete it when it next starts.
+    SS_LOG_WARN(L"QuarantineManager",
+        L"QuarantineManager: original '%ls' is still on disk (error %lu); scheduling deletion at restart",
+        path.c_str(), error);
+    if (scheduleAtRestart && scheduleAtRestart(path)) {
+        return OriginalRemoval::ScheduledAtRestart;
+    }
+    return OriginalRemoval::NotRemoved;
+}
 
 [[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
                                       std::span<const uint8_t> content) {
@@ -1150,6 +1390,24 @@ public:
             SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Hash calculation failed: %S", e.what());
         }
 
+        return hashes;
+    }
+
+    /// The hashes of @p content, the bytes a quarantine read and vaults.
+    [[nodiscard]] QuarantineHashes CalculateHashesOf(std::span<const uint8_t> content) {
+        static constexpr uint8_t kNothing = 0;
+        const uint8_t* data = content.empty() ? &kNothing : content.data();
+        QuarantineHashes hashes{};
+        std::vector<uint8_t> digest;
+        if (HashUtils::Compute(HashUtils::Algorithm::SHA256, data, content.size(), digest)) {
+            hashes.sha256 = HashUtils::ToHexLower(digest);
+        }
+        if (HashUtils::Compute(HashUtils::Algorithm::MD5, data, content.size(), digest)) {
+            hashes.md5 = HashUtils::ToHexLower(digest);
+        }
+        if (HashUtils::Compute(HashUtils::Algorithm::SHA1, data, content.size(), digest)) {
+            hashes.sha1 = HashUtils::ToHexLower(digest);
+        }
         return hashes;
     }
 
@@ -1906,66 +2164,75 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         }
 
         // ====================================================================
-        // STAGE 4: FILE READ
+        // STAGE 4: FILE READ - through the original's handle, held from here to its
+        // removal in STAGE 8 (task 407). Every step from here acts on the file this
+        // opened, wherever a link swapped into the path afterwards would lead.
         // ====================================================================
 
-        std::vector<uint8_t> fileContent;
-        try {
-            std::ifstream file(request.filePath, std::ios::binary);
-            if (!file) {
-                if (lockersRemain) {
-                    // Held without read sharing by a process that was not stopped:
-                    // there is no content to vault, so nothing is removed either.
-                    SS_LOG_ERROR(L"QuarantineManager",
-                        L"QuarantineManager: Cannot read file held open by a process that was not stopped");
-                    result.status = QuarantineStatus::FileInUse;
-                    result.message = L"File is held open by a process that could not be stopped";
-                    return result;
-                }
-                SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Cannot open file for reading");
+        QuarantineOriginal original;
+        const DWORD openError = OpenQuarantineOriginal(request.filePath, original);
+        if (openError != ERROR_SUCCESS) {
+            if (openError == ERROR_REPARSE_POINT_ENCOUNTERED) {
+                SS_LOG_WARN(L"QuarantineManager",
+                    L"QuarantineManager: not quarantining %ls: the path leads to another location",
+                    request.filePath.c_str());
                 result.status = QuarantineStatus::AccessDenied;
-                result.message = L"Cannot open file";
+                result.message = L"A folder on this path, or the file itself, is a link to another "
+                                 L"location, so the file is not quarantined through it";
                 return result;
             }
-
-            file.seekg(0, std::ios::end);
-            const std::streamoff endPos = static_cast<std::streamoff>(file.tellg());
-            file.seekg(0, std::ios::beg);
-
-            // SECURITY: tellg() returns -1 on error; an unguarded cast to
-            // unsigned would yield SIZE_MAX and crash on the subsequent
-            // resize(). Reject any negative or out-of-range size.
-            if (endPos < 0 ||
-                static_cast<uint64_t>(endPos) > m_impl->m_config.maxFileSize)
-            {
-                SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: File size validation failed on read");
-                result.status = QuarantineStatus::FileTooLarge;
-                result.message = L"File exceeds maximum size on read";
+            if (openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND) {
+                SS_LOG_ERROR(L"QuarantineManager", L"File not found");
+                result.status = QuarantineStatus::FileNotFound;
+                result.message = L"File not found";
                 return result;
             }
-
-            size_t size = static_cast<size_t>(endPos);
-            fileContent.resize(size);
-            if (size > 0) {
-                file.read(reinterpret_cast<char*>(fileContent.data()), size);
-                if (static_cast<size_t>(file.gcount()) != size) {
-                    SS_LOG_ERROR(L"QuarantineManager",
-                        L"QuarantineManager: Short read (%zu of %zu bytes)",
-                        static_cast<size_t>(file.gcount()), size);
-                    result.status = QuarantineStatus::AccessDenied;
-                    result.message = L"Short read from source file";
-                    return result;
-                }
+            if (lockersRemain && openError == ERROR_SHARING_VIOLATION) {
+                // Held without read sharing by a process that was not stopped: there is no
+                // content to vault, so nothing is removed either.
+                SS_LOG_ERROR(L"QuarantineManager",
+                    L"QuarantineManager: Cannot read file held open by a process that was not stopped");
+                result.status = QuarantineStatus::FileInUse;
+                result.message = L"File is held open by a process that could not be stopped";
+                return result;
             }
+            SS_LOG_ERROR(L"QuarantineManager",
+                L"QuarantineManager: Cannot open file for reading (error %lu)", openError);
+            result.status = QuarantineStatus::AccessDenied;
+            result.message = L"Cannot open file";
+            return result;
+        }
 
-        } catch (const std::exception& e) {
-            // SECURITY: Clear any potentially sensitive data that was read
-            CryptoUtils::SecureWipeMemory(fileContent.data(), fileContent.size());
-
-            SS_LOG_ERROR(L"QuarantineManager", L"File read failed: %S", e.what());
+        std::vector<uint8_t> fileContent;
+        const DWORD readError =
+            ReadQuarantineOriginal(original, m_impl->m_config.maxFileSize, fileContent);
+        if (readError == ERROR_FILE_TOO_LARGE) {
+            SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: File size validation failed on read");
+            result.status = QuarantineStatus::FileTooLarge;
+            result.message = L"File exceeds maximum size on read";
+            return result;
+        }
+        if (readError != ERROR_SUCCESS) {
+            SS_LOG_ERROR(L"QuarantineManager",
+                L"QuarantineManager: File read failed (error %lu)", readError);
             result.status = QuarantineStatus::AccessDenied;
             result.message = L"Failed to read file";
             return result;
+        }
+
+        // THE ENTRY DESCRIBES THE BYTES VAULTED. They are what STAGE 2 hashed unless the
+        // file changed in between; then what was read is what is quarantined.
+        if (QuarantineHashes read = m_impl->CalculateHashesOf(fileContent); read.sha256 != hashes.sha256) {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: %ls changed between its hash and its read; quarantining the bytes read",
+                request.filePath.c_str());
+            if (!read.sha256.empty() && IsQuarantined(read.sha256)) {
+                CryptoUtils::SecureWipeMemory(fileContent.data(), fileContent.size());
+                result.status = QuarantineStatus::AlreadyQuarantined;
+                result.message = L"File already in quarantine";
+                return result;
+            }
+            hashes = std::move(read);
         }
 
         // ====================================================================
@@ -2158,7 +2425,7 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         // ====================================================================
 
         const OriginalRemoval removal = RemoveQuarantinedOriginal(
-            request.filePath, m_impl->m_config.secureWipeOriginal, ScheduleDeleteAtRestart);
+            original, request.filePath, m_impl->m_config.secureWipeOriginal, ScheduleDeleteAtRestart);
 
         if (removal == OriginalRemoval::NotRemoved) {
             // Neither deleted nor scheduled: undo this quarantine instead of
