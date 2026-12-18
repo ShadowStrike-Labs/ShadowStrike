@@ -2018,6 +2018,11 @@ private:
     
     /// @brief Add result to cache
     void AddToCache(const HashValue& hash, const LookupResult& result) const noexcept;
+
+    /// @brief Drop the cached lookup result for @p hash, so the next lookup reads
+    ///        the index. The cache is direct-mapped: one slot can hold that result.
+    /// @note Caller MUST hold m_globalLock before calling
+    void ForgetCachedLookupUnsafe(const HashValue& hash) noexcept;
     
     /// @brief Allocate new entry
     [[nodiscard]] WhitelistEntry* AllocateEntry() noexcept;

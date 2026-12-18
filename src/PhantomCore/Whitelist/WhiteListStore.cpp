@@ -1832,6 +1832,15 @@ StoreError WhitelistStore::AddHash(
     if (m_hashBloomFilter) {
         m_hashBloomFilter->Add(hash);
     }
+
+    // A lookup of this hash before it was added left "not whitelisted" in the
+    // query cache, which is consulted before the index - so the new entry was
+    // ignored for that hash until the slot was reused or the store reopened. A
+    // hash allowed when its file is restored from quarantine has always been
+    // looked up first, by the scan that detected it. Only this hash's slot is
+    // dropped: the imports add hashes one at a time, and clearing all 64K slots
+    // for each of them is what ClearCacheUnsafe would cost.
+    ForgetCachedLookupUnsafe(hash);
     
     // Increment entry count in header (thread-safe)
     auto* mutableHeader = const_cast<WhitelistDatabaseHeader*>(GetHeader());
@@ -5537,6 +5546,21 @@ void WhitelistStore::ClearCache() noexcept {
     
     std::unique_lock lock(m_globalLock);
     ClearCacheUnsafe();
+}
+
+void WhitelistStore::ForgetCachedLookupUnsafe(const HashValue& hash) noexcept {
+    if (m_queryCache.empty()) {
+        return;
+    }
+    // The same slot GetFromCache and AddToCache use. It is cleared whatever it
+    // holds: a result for another hash that shares the slot costs one miss, and
+    // comparing first would race a concurrent AddToCache for nothing.
+    auto& entry = m_queryCache[hash.FastHash() % m_queryCache.size()];
+    entry.BeginWrite();
+    entry.hash = HashValue{};
+    entry.result = LookupResult{};
+    entry.accessTime = 0;
+    entry.EndWrite();
 }
 
 void WhitelistStore::ClearCacheUnsafe() noexcept {

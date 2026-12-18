@@ -214,6 +214,41 @@ TEST_F(WhitelistStoreTest, AddHash_ValidEntry_Success) {
     EXPECT_EQ(result.reason, WhitelistReason::TrustedVendor);
 }
 
+TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_IsFound) {
+    // The lookup that misses caches "not whitelisted"; the hash added afterwards
+    // must still be found. A file restored from quarantine is allowed this way,
+    // and the scan that detected it has always looked its hash up first.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    HashValue hash = CreateHash("restored_after_detection");
+
+    ASSERT_FALSE(store->IsHashWhitelisted(hash).found);
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved, L"restored").IsSuccess());
+
+    const auto result = store->IsHashWhitelisted(hash);
+    EXPECT_TRUE(result.found) << "the miss cached before the hash was added is still served";
+    EXPECT_FALSE(result.cacheHit);
+    EXPECT_EQ(result.reason, WhitelistReason::UserApproved);
+}
+
+TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_LeavesOtherCachedResultsServed) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    HashValue present = CreateHash("present_before");
+    HashValue added = CreateHash("added_later");
+    // The cache is direct-mapped; two values sharing a slot would make this
+    // test about a collision instead.
+    ASSERT_NE(present.FastHash() % QUERY_CACHE_SIZE, added.FastHash() % QUERY_CACHE_SIZE);
+    ASSERT_TRUE(store->AddHash(present, WhitelistReason::TrustedVendor).IsSuccess());
+    ASSERT_TRUE(store->IsHashWhitelisted(present).found);   // cached now
+    ASSERT_FALSE(store->IsHashWhitelisted(added).found);
+
+    ASSERT_TRUE(store->AddHash(added, WhitelistReason::UserApproved).IsSuccess());
+
+    EXPECT_TRUE(store->IsHashWhitelisted(added).found);
+    const auto other = store->IsHashWhitelisted(present);
+    EXPECT_TRUE(other.found);
+    EXPECT_TRUE(other.cacheHit) << "adding one hash emptied the whole query cache";
+}
+
 TEST_F(WhitelistStoreTest, IsHashWhitelisted_NonExistent_ReturnsNotWhitelisted) {
     ASSERT_TRUE(store->Create(dbPath).IsSuccess());
     
