@@ -471,3 +471,16 @@ TEST(FeedUrlhausEndpoint, AKeyThatCouldAlterTheUrlDisablesTheFeed) {
     }
     EXPECT_TRUE(ThreatFeedConfig::IsUrlPathSafeKey(std::string(128, 'Z')));
 }
+
+// ============================================================================
+// AbuseIPDB (task 398): the free plan serves the blacklist 5 times a day.
+// ============================================================================
+
+TEST(FeedAbuseIpdbSchedule, ScheduledSyncsLeaveRoomInTheFreeDailyBlacklistQuota) {
+    const auto cfg = ThreatFeedConfig::CreateAbuseIPDB("test-key");
+    ASSERT_EQ("/api/v2/blacklist", cfg.endpoint.path) << "the quota below belongs to the blacklist endpoint";
+    EXPECT_LE(cfg.rateLimit.requestsPerDay, 5u) << "more than the free plan serves";
+    ASSERT_GT(cfg.syncIntervalSeconds, 0u);
+    EXPECT_LT(86400u / cfg.syncIntervalSeconds, cfg.rateLimit.requestsPerDay)
+        << "every request of the day is scheduled, so a failed sync has none left for its retry";
+}

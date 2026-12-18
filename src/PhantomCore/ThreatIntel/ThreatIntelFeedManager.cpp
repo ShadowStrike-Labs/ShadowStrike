@@ -612,7 +612,10 @@ ThreatFeedConfig ThreatFeedConfig::CreateAbuseIPDB(const std::string& apiKey) {
     config.auth.apiKeyHeader = "Key";
     
     config.rateLimit.requestsPerMinute = 60;
-    config.rateLimit.requestsPerDay = 1000;
+    // This feed downloads the blacklist, which the free plan serves 5 times a day with
+    // up to 10,000 addresses (abuseipdb.com/pricing, "Basic Blacklist"). The 1,000 a day
+    // the same plan lists are single-address checks, which this feed never makes.
+    config.rateLimit.requestsPerDay = 5;
     
     config.parser.iocPath = "$.data";
     config.parser.valuePath = "$.ipAddress";
@@ -621,7 +624,9 @@ ThreatFeedConfig ThreatFeedConfig::CreateAbuseIPDB(const std::string& apiKey) {
     // All entries are IPv4
     config.parser.typeMapping["ip"] = IOCType::IPv4;
     
-    config.syncIntervalSeconds = 3600;  // 1 hour
+    // Four scheduled downloads a day, one under the quota so a failed sync can be retried.
+    // Hourly syncs asked 24 times a day for a quota of 5.
+    config.syncIntervalSeconds = 21600;  // 6 hours
     config.allowedTypes = { IOCType::IPv4, IOCType::IPv6 };
     
     return config;

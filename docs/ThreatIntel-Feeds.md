@@ -12,7 +12,7 @@ bakes a key in.
 | abuse.ch (MalwareBazaar, ThreatFox, URLhaus) | `ABUSECH_AUTH_KEY` | abuse.ch Terms of Use, effective 2025-11-04. Section 3.1 limits free access to not-for-profit purposes. Section 4 says commercial use may need a paid subscription, managed by Spamhaus, now the primary licensee of the abuse.ch datasets. |
 | AlienVault OTX | `OTX_API_KEY` | The OTX EULA makes OTX free to end users for non-commercial use. |
 | VirusTotal | `VIRUSTOTAL_API_KEY` | VirusTotal's Public vs Premium API page says the Public API "must not be used in commercial products or services". It is also capped at 500 requests a day and 4 a minute. |
-| AbuseIPDB | `ABUSEIPDB_API_KEY` | The free tier is meant for individuals, at 1,000 checks a day. That is far too few for an endpoint product. |
+| AbuseIPDB | `ABUSEIPDB_API_KEY` | The free plan is for individuals. The feed downloads the blacklist, which that plan serves 5 times a day with up to 10,000 addresses, so the feed syncs every 6 hours. The 1,000 a day the plan also lists are single-address checks, which the product does not make. |
 
 These terms belong to the providers and can change. Check the current text before relying on
 this table for a commercial deployment.
