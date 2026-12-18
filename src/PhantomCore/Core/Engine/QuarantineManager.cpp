@@ -317,6 +317,166 @@ namespace {
     }
 }
 
+[[nodiscard]] bool ScheduleDeleteAtRestart(const std::wstring& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    if (::MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        return true;
+    }
+    SS_LOG_ERROR(L"QuarantineManager",
+        L"QuarantineManager: could not schedule '%ls' for deletion at restart (error %lu)",
+        path.c_str(), ::GetLastError());
+    return false;
+}
+
+[[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
+    const std::wstring& path,
+    bool secureWipe,
+    const std::function<bool(const std::wstring&)>& scheduleAtRestart) {
+    std::error_code ec;
+    try {
+        if (secureWipe) {
+            FileUtils::Error fErr{};
+            if (FileUtils::SecureEraseFile(path, FileUtils::SecureEraseMode::TriplePass, &fErr)) {
+                return OriginalRemoval::Removed;
+            }
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: secure erase of the original failed (%S), trying a plain delete",
+                fErr.message.c_str());
+        }
+        if (fs::remove(path, ec) || !fs::exists(path)) {
+            return OriginalRemoval::Removed;
+        }
+    } catch (const std::exception& e) {
+        SS_LOG_WARN(L"QuarantineManager",
+            L"QuarantineManager: delete of the original threw: %S", e.what());
+    }
+
+    // Still on disk - normally because a process holds it open without delete
+    // sharing (a running image, a loaded DLL). Its content is already safe in the
+    // vault, so Windows can delete it when it next starts.
+    SS_LOG_WARN(L"QuarantineManager",
+        L"QuarantineManager: original '%ls' is still on disk (%S); scheduling deletion at restart",
+        path.c_str(), ec ? ec.message().c_str() : "in use");
+    if (scheduleAtRestart && scheduleAtRestart(path)) {
+        return OriginalRemoval::ScheduledAtRestart;
+    }
+    return OriginalRemoval::NotRemoved;
+}
+
+namespace {
+
+// Session Manager stores names in NT form ("\??\C:\dir\file"); a caller may pass
+// the Win32 long-path form ("\\?\C:\dir\file"). Both compare as the drive path.
+[[nodiscard]] std::wstring_view WithoutNamespacePrefix(std::wstring_view name) noexcept {
+    if (name.starts_with(L"\\??\\") || name.starts_with(L"\\\\?\\")) {
+        name.remove_prefix(4);
+    }
+    return name;
+}
+
+[[nodiscard]] bool SameFileName(std::wstring_view a, std::wstring_view b) noexcept {
+    a = WithoutNamespacePrefix(a);
+    b = WithoutNamespacePrefix(b);
+    if (a.empty() || a.size() != b.size() ||
+        a.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    return ::CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+                                  b.data(), static_cast<int>(b.size()),
+                                  TRUE) == CSTR_EQUAL;
+}
+
+} // namespace
+
+[[nodiscard]] std::vector<PendingRestartOperation> ParsePendingRestartOperations(
+    std::wstring_view data) {
+    // Every NUL ends a name, and an empty name is significant: it is the
+    // destination of a delete. Splitting the way an ordinary REG_MULTI_SZ is read
+    // - stopping at the first empty string - would end the list at the first
+    // delete and hide every operation after it.
+    std::vector<std::wstring_view> names;
+    size_t start = 0;
+    while (start < data.size()) {
+        const size_t nul = data.find(L'\0', start);
+        const size_t end = (nul == std::wstring_view::npos) ? data.size() : nul;
+        names.push_back(data.substr(start, end - start));
+        start = end + 1;
+    }
+
+    std::vector<PendingRestartOperation> operations;
+    for (size_t i = 0; i + 1 < names.size(); i += 2) {
+        const std::wstring_view source = names[i];
+        std::wstring_view destination = names[i + 1];
+        if (source.empty()) {
+            continue;   // the terminating empty string, or padding after it
+        }
+        PendingRestartOperation op{};
+        op.source.assign(WithoutNamespacePrefix(source));
+        if (!destination.empty() && destination.front() == L'!') {
+            op.replacesExisting = true;
+            destination.remove_prefix(1);
+        }
+        op.destination.assign(WithoutNamespacePrefix(destination));
+        operations.push_back(std::move(op));
+    }
+    return operations;
+}
+
+[[nodiscard]] bool RestartOperationsChangePath(
+    const std::vector<PendingRestartOperation>& operations,
+    std::wstring_view path) noexcept {
+    for (const auto& op : operations) {
+        if (SameFileName(op.source, path)) {
+            return true;    // deleted, or renamed away
+        }
+        if (op.replacesExisting && SameFileName(op.destination, path)) {
+            return true;    // another file is renamed over it
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations() {
+    std::vector<PendingRestartOperation> operations;
+
+    RegistryUtils::RegistryKey key;
+    RegistryUtils::OpenOptions opts{};
+    opts.access = KEY_QUERY_VALUE;
+    RegistryUtils::Error err{};
+    if (!key.Open(HKEY_LOCAL_MACHINE,
+                  L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", opts, &err)) {
+        SS_LOG_WARN(L"QuarantineManager",
+            L"QuarantineManager: cannot read the operations queued for restart (error %lu)",
+            err.win32);
+        return operations;
+    }
+
+    for (const wchar_t* valueName : { L"PendingFileRenameOperations",
+                                      L"PendingFileRenameOperations2" }) {
+        std::vector<uint8_t> bytes;
+        RegistryUtils::Error readErr{};
+        if (!key.ReadValue(valueName, RegistryUtils::ValueType::MultiString, bytes, nullptr,
+                           &readErr)) {
+            if (readErr.win32 != ERROR_FILE_NOT_FOUND) {
+                SS_LOG_WARN(L"QuarantineManager",
+                    L"QuarantineManager: cannot read %ls (error %lu)", valueName, readErr.win32);
+            }
+            continue;
+        }
+        std::wstring text(bytes.size() / sizeof(wchar_t), L'\0');
+        if (!text.empty()) {
+            std::memcpy(text.data(), bytes.data(), text.size() * sizeof(wchar_t));
+        }
+        auto parsed = ParsePendingRestartOperations(text);
+        operations.insert(operations.end(),
+                          std::make_move_iterator(parsed.begin()),
+                          std::make_move_iterator(parsed.end()));
+    }
+    return operations;
+}
+
 [[nodiscard]] std::wstring GenerateQuarantineFileName(
     const std::string& hash,
     const std::wstring& originalExtension
@@ -1402,12 +1562,28 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         }
 
         // ====================================================================
-        // STAGE 3: PROCESS NEUTRALIZATION (enhanced with FileLockManager)
+        // STAGE 3: PROCESS NEUTRALIZATION
         // ====================================================================
+        //
+        // Stopping the processes that hold the file is the preferred way to
+        // release it, but it is not a precondition for quarantining it. A process
+        // this manager may not terminate (CanTerminateProcess: protected and
+        // system processes, the product itself) normally still leaves the content
+        // readable - a running image or a loaded DLL is shared for read - so the
+        // vault copy is still taken below and the original is removed at the next
+        // restart instead (STAGE 8).
+        //
+        // NO HANDLE IS CLOSED INSIDE ANOTHER PROCESS. The FileLockManager
+        // escalation that used to run here duplicated handles out of their owners
+        // with DUPLICATE_CLOSE_SOURCE - in a process just judged not terminable,
+        // which is left holding a dead or reused handle value - and its last
+        // resort scheduled the ORIGINAL for deletion before any vault copy
+        // existed, so a false positive was deleted with nothing left to restore.
 
         auto lockingProcesses = m_impl->GetLockingProcessesImpl(request.filePath);
 
-        // Enhanced: Use FileLockManager for APT-grade threat correlation on locks
+        // FileLockManager, when it runs, adds handle-level owners that Restart
+        // Manager does not report, and a lock-pattern threat assessment.
         auto& flm = ShadowStrike::Core::FileSystem::FileLockManager::Instance();
         auto lockInfo = flm.GetLockInfo(request.filePath);
         if (lockInfo.threatAssessment.requiresImmediateAction) {
@@ -1439,40 +1615,25 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
             }
         }
 
+        bool lockersRemain = false;
         if (!lockingProcesses.empty()) {
             SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: File locked by %zu processes", lockingProcesses.size());
 
             if (m_impl->m_config.autoTerminateProcesses) {
                 auto terminated = m_impl->TerminateLockingProcessesImpl(request.filePath);
                 result.processesTerminated = terminated;
-
-                if (terminated.size() < lockingProcesses.size()) {
-                    // Escalate to FileLockManager: handle close, process termination
-                    // where allowed, otherwise delete on reboot.
-                    SS_LOG_WARN(L"QuarantineManager", L"Not all processes terminated, escalating to FileLockManager");
-                    auto unlockResult = flm.ForceUnlockFile(request.filePath);
-                    if (unlockResult.result == ShadowStrike::Core::FileSystem::UnlockResult::Success) {
-                        SS_LOG_INFO(L"QuarantineManager", L"FileLockManager force-unlock succeeded");
-                    } else if (unlockResult.result == ShadowStrike::Core::FileSystem::UnlockResult::RequiresReboot) {
-                        SS_LOG_WARN(L"QuarantineManager", L"File scheduled for delete on reboot via FileLockManager");
-                        result.status = QuarantineStatus::ProcessKillFailed;
-                        result.message = L"File scheduled for reboot cleanup";
-                        result.rebootRequired = true;
-                        return result;
-                    } else {
-                        SS_LOG_WARN(L"QuarantineManager", L"FileLockManager force-unlock also failed");
-                        result.status = QuarantineStatus::ProcessKillFailed;
-                        result.message = L"Failed to terminate all locking processes";
-                        result.rebootRequired = true;
-                        return result;
-                    }
-                }
+                lockersRemain = terminated.size() < lockingProcesses.size();
             } else {
-                SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: File in use, auto-terminate disabled");
-                result.status = QuarantineStatus::FileInUse;
-                result.message = L"File is in use";
-                result.rebootRequired = true;
-                return result;
+                lockersRemain = true;
+            }
+
+            if (lockersRemain) {
+                SS_LOG_WARN(L"QuarantineManager",
+                    L"QuarantineManager: %zu of %zu locking process(es) of %ls were not stopped; "
+                    L"continuing - the content is vaulted and the original removed at restart "
+                    L"if it stays in use",
+                    lockingProcesses.size() - result.processesTerminated.size(),
+                    lockingProcesses.size(), request.filePath.c_str());
             }
         }
 
@@ -1502,6 +1663,15 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         try {
             std::ifstream file(request.filePath, std::ios::binary);
             if (!file) {
+                if (lockersRemain) {
+                    // Held without read sharing by a process that was not stopped:
+                    // there is no content to vault, so nothing is removed either.
+                    SS_LOG_ERROR(L"QuarantineManager",
+                        L"QuarantineManager: Cannot read file held open by a process that was not stopped");
+                    result.status = QuarantineStatus::FileInUse;
+                    result.message = L"File is held open by a process that could not be stopped";
+                    return result;
+                }
                 SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Cannot open file for reading");
                 result.status = QuarantineStatus::AccessDenied;
                 result.message = L"Cannot open file";
@@ -1680,44 +1850,12 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         }
 
         // ====================================================================
-        // STAGE 7: ORIGINAL DELETION
+        // STAGE 7: DATABASE STORAGE
         // ====================================================================
-
-        try {
-            if (m_impl->m_config.secureWipeOriginal) {
-                FileUtils::Error fErr{};
-                if (!FileUtils::SecureEraseFile(request.filePath,
-                        FileUtils::SecureEraseMode::TriplePass, &fErr))
-                {
-                    SS_LOG_WARN(L"QuarantineManager",
-                        L"QuarantineManager: Secure erase failed (%S), falling back to standard delete",
-                        fErr.message.c_str());
-                    fs::remove(request.filePath, ec);
-                    if (ec) {
-                        SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Fallback delete also failed: %S", ec.message().c_str());
-                        result.rebootRequired = true;
-                    }
-                } else {
-                    SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: Original file securely erased (triple-pass)");
-                }
-            } else {
-                fs::remove(request.filePath, ec);
-                if (ec) {
-                    SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Failed to delete original: %S", ec.message().c_str());
-                    result.rebootRequired = true;
-                } else {
-                    SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: Original file deleted");
-                }
-            }
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Delete failed: %S", e.what());
-            result.rebootRequired = true;
-        }
-
-        // ====================================================================
-        // STAGE 8: DATABASE STORAGE
-        // ====================================================================
+        //
+        // BEFORE THE ORIGINAL IS TOUCHED. The original used to be deleted first,
+        // so a failed database write left a vault file no entry pointed to and no
+        // original - a false positive that could not be restored from the UI.
 
         QuarantineEntry entry{};
         entry.entryId = m_impl->m_nextEntryId.fetch_add(1, std::memory_order_relaxed);
@@ -1751,6 +1889,10 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
             auto dbEntry = ToDBEntry(entry);
             int64_t dbId = m_impl->m_database->QuarantineFileDetailed(dbEntry, {});
             if (dbId < 0) {
+                // The original has not been touched yet; drop the vault copy so no
+                // orphan is left that no entry points to.
+                std::error_code rmEc;
+                fs::remove(quarantinePath, rmEc);
                 SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Database storage failed");
                 result.status = QuarantineStatus::DatabaseError;
                 result.message = L"Failed to store entry in database";
@@ -1760,6 +1902,47 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         }
 
         result.entryId = entry.entryId;
+
+        // ====================================================================
+        // STAGE 8: ORIGINAL REMOVAL
+        // ====================================================================
+
+        const OriginalRemoval removal = RemoveQuarantinedOriginal(
+            request.filePath, m_impl->m_config.secureWipeOriginal, ScheduleDeleteAtRestart);
+
+        if (removal == OriginalRemoval::NotRemoved) {
+            // Neither deleted nor scheduled: undo this quarantine instead of
+            // recording an entry whose original is still live. The file stays
+            // exactly as it was - still blocked on access by real-time protection -
+            // and a later attempt quarantines it from scratch. Leaving the entry
+            // would make every retry stop at AlreadyQuarantined with the original
+            // still on disk.
+            Database::DatabaseError rollbackErr{};
+            if (!m_impl->m_database->DeleteQuarantinedFile(
+                    static_cast<int64_t>(entry.entryId), L"QuarantineManager",
+                    L"rollback: the original could not be removed", &rollbackErr)) {
+                std::error_code rmEc;
+                fs::remove(quarantinePath, rmEc);
+                SS_LOG_ERROR(L"QuarantineManager",
+                    L"QuarantineManager: rollback of entry %llu failed in the database; vault file removed",
+                    static_cast<unsigned long long>(entry.entryId));
+            }
+            m_impl->m_stats.quarantineFailures.fetch_add(1, std::memory_order_relaxed);
+            result.entryId = 0;
+            result.quarantinePath.clear();
+            result.status = QuarantineStatus::FileInUse;
+            result.message = L"File is in use and could not be removed now or scheduled for removal at restart";
+            return result;
+        }
+
+        if (removal == OriginalRemoval::ScheduledAtRestart) {
+            result.rebootRequired = true;
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: %ls is vaulted as entry %llu; the original is deleted at the next restart",
+                request.filePath.c_str(), static_cast<unsigned long long>(entry.entryId));
+        } else {
+            SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: Original file removed");
+        }
 
         // Update cache
         m_impl->UpdateCache(entry);
@@ -1779,7 +1962,9 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         // ====================================================================
 
         result.status = QuarantineStatus::Success;
-        result.message = L"File quarantined successfully";
+        result.message = result.rebootRequired
+            ? L"File quarantined; the original is deleted when Windows restarts"
+            : L"File quarantined successfully";
         result.duration = duration_cast<milliseconds>(steady_clock::now() - opStart);
 
         SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: Quarantine complete - Entry ID: %llu, Duration: %lld ms", entry.entryId, result.duration.count());
@@ -2088,6 +2273,22 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
             : request.customPath;
 
         result.restoredPath = restorePath;
+
+        // A RESTORED FILE MUST SURVIVE THE NEXT RESTART. QuarantineFile has
+        // Windows delete an original that is still in use when Windows next
+        // starts (its STAGE 8). Written to that path before then, the restored
+        // file was deleted by the pending operation - after this entry was
+        // marked Restored, so it could no longer be restored from the UI.
+        if (RestartOperationsChangePath(ReadPendingRestartOperations(), restorePath)) {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: not restoring entry %llu to %ls: Windows deletes or "
+                L"replaces that path when it restarts",
+                static_cast<unsigned long long>(entry.entryId), restorePath.c_str());
+            result.status = QuarantineStatus::RebootRequired;
+            result.message = L"Windows removes the file at this location when it restarts. "
+                             L"Restart Windows, then restore the file.";
+            return result;
+        }
 
         try {
             // Check if file exists

@@ -1871,6 +1871,75 @@ private:
 [[nodiscard]] bool CanTerminateProcess(uint32_t processId) noexcept;
 
 /**
+ * @brief How the original of a quarantined file was removed.
+ */
+enum class OriginalRemoval : uint8_t {
+    Removed,             ///< deleted now
+    ScheduledAtRestart,  ///< still in use; Windows deletes it at the next restart
+    NotRemoved           ///< neither - the original is still on disk
+};
+
+/**
+ * @brief Remove the original of a file whose content is already in the vault.
+ *
+ * Deletes it now (triple-pass erase first when @p secureWipe), or, when it is
+ * still in use, asks @p scheduleAtRestart to have Windows delete it at the next
+ * restart. QuarantineFile calls this only after the vault copy and its database
+ * entry exist, so an original that cannot be removed now is never lost.
+ */
+[[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
+    const std::wstring& path,
+    bool secureWipe,
+    const std::function<bool(const std::wstring&)>& scheduleAtRestart);
+
+/**
+ * @brief Ask Windows to delete @p path when it next starts
+ *        (MoveFileExW with MOVEFILE_DELAY_UNTIL_REBOOT; needs LocalSystem or an
+ *        administrator).
+ */
+[[nodiscard]] bool ScheduleDeleteAtRestart(const std::wstring& path) noexcept;
+
+/**
+ * @brief A file operation Windows performs when it next starts, as queued by
+ *        MoveFileExW with MOVEFILE_DELAY_UNTIL_REBOOT.
+ */
+struct PendingRestartOperation {
+    std::wstring source;            ///< the file acted on
+    std::wstring destination;       ///< its new name; empty when it is deleted
+    bool replacesExisting = false;  ///< the rename overwrites a file already at destination
+};
+
+/**
+ * @brief Parse the data of a Session Manager PendingFileRenameOperations value.
+ *
+ * The data is a sequence of source/destination pairs of NUL-terminated names, an
+ * empty destination meaning "delete". Unlike an ordinary REG_MULTI_SZ, an empty
+ * string therefore does not end the list; only the data length does. The NT
+ * prefix (\??\) is removed from both names, and the leading '!' that makes a
+ * rename replace an existing file is reported in replacesExisting. Pairs with an
+ * empty source (the list terminator) and a source without a destination are
+ * skipped.
+ */
+[[nodiscard]] std::vector<PendingRestartOperation> ParsePendingRestartOperations(
+    std::wstring_view data);
+
+/**
+ * @brief True when one of @p operations deletes @p path, renames it, or renames
+ *        another file over it when Windows next starts. Names compare without
+ *        their \??\ or \\?\ prefix and without regard to case.
+ */
+[[nodiscard]] bool RestartOperationsChangePath(
+    const std::vector<PendingRestartOperation>& operations,
+    std::wstring_view path) noexcept;
+
+/**
+ * @brief The file operations Windows has queued for its next start
+ *        (PendingFileRenameOperations and PendingFileRenameOperations2).
+ *        Read only; an absent value contributes nothing.
+ */
+[[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations();
+
+/**
  * @brief Get process image path.
  */
 [[nodiscard]] std::wstring GetProcessImagePath(uint32_t processId) noexcept;
