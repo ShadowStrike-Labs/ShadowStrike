@@ -850,49 +850,6 @@ ThreatFeedConfig ThreatFeedConfig::CreateETOpen() {
     return config;
 }
 
-ThreatFeedConfig ThreatFeedConfig::CreatePhishTank(const std::string& apiKey) {
-    ThreatFeedConfig config = CreateDefault(ThreatIntelSource::PhishTank);
-    
-    config.feedId = "phishtank";
-    config.name = "PhishTank";
-    config.description = "Verified phishing URLs from PhishTank (Cisco Talos)";
-    config.protocol = FeedProtocol::JSON_HTTP;
-    config.priority = FeedPriority::Normal;
-    
-    // PhishTank JSON download endpoint
-    // With API key: https://data.phishtank.com/data/<KEY>/online-valid.json
-    // Without key: https://data.phishtank.com/data/online-valid.json (rate limited)
-    config.endpoint.baseUrl = "https://data.phishtank.com";
-    if (!apiKey.empty()) {
-        config.endpoint.path = "/data/" + apiKey + "/online-valid.json";
-        config.endpoint.pathContainsCredentials = true;  // API key embedded in URL
-    } else {
-        config.endpoint.path = "/data/online-valid.json";
-    }
-    config.endpoint.method = "GET";
-    config.endpoint.headers["Accept"] = "application/json";
-    
-    config.auth.method = AuthMethod::None;  // Key embedded in URL path
-    
-    // PhishTank rate limits: with key = faster, without = heavily limited
-    config.rateLimit.requestsPerMinute = apiKey.empty() ? 2 : 10;
-    
-    // PhishTank JSON structure: array of objects with "url", "verified", "target"
-    config.parser.iocPath = "$";          // Root is the array
-    config.parser.valuePath = "$.url";
-    config.parser.categoryPath = "$.target";
-    config.parser.firstSeenPath = "$.verification_time";
-    
-    config.syncIntervalSeconds = 3600;   // 1 hour
-    config.maxIOCsPerSync = 500000;      // PhishTank can be large
-    config.defaultConfidence = ConfidenceLevel::High;
-    config.defaultReputation = ReputationLevel::Malicious;
-    config.allowedTypes = { IOCType::URL };
-    config.defaultTags = { "phishing", "phishtank" };
-    
-    return config;
-}
-
 ThreatFeedConfig ThreatFeedConfig::CreateBotvrij() {
     ThreatFeedConfig config = CreateDefault(ThreatIntelSource::Botvrij);
     

@@ -31,6 +31,13 @@ so the engine does not; the Home product does (`HomeThreatFeeds.cpp`). Its FAQ a
 blocking on its lists alone, because they come from public reports. A match is therefore
 Suspicious: it is reported, and blocked only in the BLOCK_SUSPICIOUS protection mode.
 
+## Feeds the product does not use
+
+- **PhishTank.** Its registration page says new user registration is disabled, so no user can
+  obtain a key, and its key-free download answered HTTP 429 when checked on 2026-12-18. The
+  product has no PhishTank feed.
+- **VirusTotal.** Its terms rule this product out; see the first table.
+
 ## How the product meets them
 
 - **Every installation supplies its own keys.** `FeedCredentials`
