@@ -4,7 +4,9 @@
 // WriteRestoredFile puts a restored file back. RestoreFile used to write it with
 // an unchecked stream write: a write that failed was reported as a successful
 // restore, the entry was marked Restored, and a truncated file stood where the
-// user's had been.
+// user's had been. The write also followed any junction in the path, and the
+// service writes as LocalSystem, so a user who replaced a folder with a junction
+// could have a restore written into System32.
 //
 // Every test works in its own directory under %TEMP%.
 // ============================================================================
@@ -27,9 +29,10 @@ namespace {
 class TempDirectory {
 public:
     TempDirectory() {
-        wchar_t base[MAX_PATH] = {};
-        ::GetTempPathW(MAX_PATH, base);
-        m_path = std::filesystem::path(base) /
+        // The canonical form: a short (8.3) or linked component in %TEMP% itself
+        // would make the final-name checks of the writer refuse every test path.
+        const auto base = std::filesystem::canonical(std::filesystem::temp_directory_path());
+        m_path = base /
                  (L"ss_qrestore_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
                   std::to_wstring(::GetTickCount64()) + L"_" +
                   std::to_wstring(s_counter++));
@@ -53,6 +56,47 @@ private:
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
+
+// A directory junction made with mklink /J. Creating one needs no privilege at
+// all, which is what makes it a threat to a writer running as LocalSystem.
+class Junction {
+public:
+    Junction(const std::filesystem::path& link, const std::filesystem::path& target)
+        : m_link(link) {
+        std::wstring command = L"cmd.exe /c mklink /J \"" + link.wstring() + L"\" \"" +
+                               target.wstring() + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return;
+        }
+        DWORD exitCode = 1;
+        if (::WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) {
+            ::GetExitCodeProcess(pi.hProcess, &exitCode);
+        } else {
+            ::TerminateProcess(pi.hProcess, 1);
+        }
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+        const DWORD attributes = ::GetFileAttributesW(link.c_str());
+        m_made = exitCode == 0 && attributes != INVALID_FILE_ATTRIBUTES &&
+                 (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    ~Junction() {
+        // Removes the link only; the folder it points to is left alone.
+        ::RemoveDirectoryW(m_link.c_str());
+    }
+    Junction(const Junction&) = delete;
+    Junction& operator=(const Junction&) = delete;
+
+    [[nodiscard]] bool Made() const { return m_made; }
+
+private:
+    std::filesystem::path m_link;
+    bool m_made = false;
+};
 
 } // namespace
 
@@ -121,6 +165,38 @@ TEST(QuarantineRestoreWriteTest, ForwardSlashesAreAccepted) {
 
     ASSERT_EQ(static_cast<DWORD>(ERROR_SUCCESS), WriteRestoredFile(target, content));
     EXPECT_EQ(content, ReadAll(dir.Path() / L"slashed.bin"));
+}
+
+TEST(QuarantineRestoreWriteTest, AFolderThatIsAJunctionIsNotFollowed) {
+    TempDirectory dir;
+    const auto elsewhere = dir.Path() / L"elsewhere";
+    std::filesystem::create_directories(elsewhere);
+    const Junction downloads(dir.Path() / L"Downloads", elsewhere);
+    ASSERT_TRUE(downloads.Made()) << "mklink /J did not create the junction";
+    const std::vector<uint8_t> content{'p', 'l', 'a', 'n', 't', 'e', 'd'};
+    const auto untouched = std::filesystem::last_write_time(elsewhere);
+
+    EXPECT_EQ(static_cast<DWORD>(ERROR_REPARSE_POINT_ENCOUNTERED),
+              WriteRestoredFile((dir.Path() / L"Downloads" / L"version.dll").wstring(), content));
+    EXPECT_FALSE(std::filesystem::exists(elsewhere / L"version.dll"))
+        << "the restore was written through the junction";
+    EXPECT_EQ(untouched, std::filesystem::last_write_time(elsewhere))
+        << "a file was created through the junction, even if it was removed again";
+}
+
+TEST(QuarantineRestoreWriteTest, AJunctionHigherUpThePathIsNotFollowed) {
+    TempDirectory dir;
+    const auto elsewhere = dir.Path() / L"elsewhere";
+    std::filesystem::create_directories(elsewhere / L"tools");
+    const Junction user(dir.Path() / L"user", elsewhere);
+    ASSERT_TRUE(user.Made()) << "mklink /J did not create the junction";
+    const std::vector<uint8_t> content{'p', 'l', 'a', 'n', 't', 'e', 'd'};
+
+    EXPECT_EQ(static_cast<DWORD>(ERROR_REPARSE_POINT_ENCOUNTERED),
+              WriteRestoredFile((dir.Path() / L"user" / L"tools" / L"version.dll").wstring(),
+                                content));
+    EXPECT_FALSE(std::filesystem::exists(elsewhere / L"tools" / L"version.dll"))
+        << "the restore was written through a junction above its folder";
 }
 
 }  // namespace ShadowStrike::Core::Engine::Test

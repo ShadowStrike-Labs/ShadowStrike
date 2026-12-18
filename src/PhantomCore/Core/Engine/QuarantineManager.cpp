@@ -492,6 +492,57 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
     return OwnedHandle(h == INVALID_HANDLE_VALUE ? nullptr : h);
 }
 
+// True when the object @p handle refers to - after every junction, symbolic link
+// and mount point - is named @p expected, compared without the long-path prefix
+// and without regard to case.
+[[nodiscard]] bool FinalPathIs(HANDLE handle, const std::wstring& expected) {
+    constexpr DWORD kFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    std::wstring buffer(MAX_PATH, L'\0');
+    DWORD length = ::GetFinalPathNameByHandleW(
+        handle, buffer.data(), static_cast<DWORD>(buffer.size()), kFlags);
+    if (length >= buffer.size()) {
+        // Too small: the value returned is the size needed, terminator included.
+        buffer.assign(length, L'\0');
+        length = ::GetFinalPathNameByHandleW(
+            handle, buffer.data(), static_cast<DWORD>(buffer.size()), kFlags);
+        if (length >= buffer.size()) {
+            return false;
+        }
+    }
+    if (length == 0) {
+        return false;
+    }
+    buffer.resize(length);
+
+    std::wstring_view actual(buffer);
+    std::wstring unc;
+    if (actual.starts_with(L"\\\\?\\UNC\\")) {
+        unc = L"\\\\" + std::wstring(actual.substr(8));
+        actual = unc;
+    } else if (actual.starts_with(L"\\\\?\\")) {
+        actual.remove_prefix(4);
+    }
+    std::wstring_view want(expected);
+    if (want.starts_with(L"\\\\?\\")) {
+        want.remove_prefix(4);
+    }
+    // A drive root keeps its separator; anywhere else a trailing separator is not
+    // part of the name.
+    const auto trim = [](std::wstring_view s) {
+        while (s.size() > 3 && s.back() == L'\\') {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    actual = trim(actual);
+    want = trim(want);
+    return !actual.empty() && actual.size() == want.size() &&
+           actual.size() <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+           ::CompareStringOrdinal(actual.data(), static_cast<int>(actual.size()),
+                                  want.data(), static_cast<int>(want.size()),
+                                  TRUE) == CSTR_EQUAL;
+}
+
 } // namespace
 
 [[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
@@ -504,24 +555,60 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
         return ERROR_INVALID_NAME;
     }
     const std::wstring target = FileUtils::AddLongPathPrefix(name.wstring());
-    if (target.empty()) {
+    const std::wstring folderName = name.parent_path().wstring();
+    const std::wstring folderTarget = FileUtils::AddLongPathPrefix(folderName);
+    if (target.empty() || folderTarget.empty()) {
         return ERROR_INVALID_NAME;
     }
 
+    // THE SERVICE WRITES AS LOCALSYSTEM, SO THE PATH MUST LEAD WHERE IT SAYS. Any
+    // user can replace a folder of their own with a junction; a restore that
+    // followed one wrote content the user chose into a directory only the system
+    // may write, such as System32.
+    //
+    // The folder is opened, following links, and held with read access and no
+    // delete sharing until the write is done: while it is open, neither it nor a
+    // folder above it can be renamed or replaced. Its final name - after every
+    // junction, symbolic link and mount point - must be the name asked for.
+    OwnedHandle folder = Own(::CreateFileW(
+        folderTarget.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!folder) {
+        const DWORD openError = ::GetLastError();
+        return openError == ERROR_FILE_NOT_FOUND ? static_cast<DWORD>(ERROR_PATH_NOT_FOUND)
+                                                 : openError;
+    }
+    if (!FinalPathIs(folder.get(), folderName)) {
+        SS_LOG_WARN(L"QuarantineManager",
+            L"QuarantineManager: not restoring to %ls: its folder leads to another location",
+            path.c_str());
+        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    }
+
     // CREATE_NEW: an existing file is never replaced, and the existence check and
-    // the create are one operation. No sharing: nothing can read the file before
-    // it is complete. DELETE: a failed write is removed through this handle.
+    // the create are one operation. FILE_FLAG_OPEN_REPARSE_POINT: a dangling link
+    // at the name counts as an existing file instead of being followed to create
+    // its target. No sharing: nothing can read the file before it is complete.
+    // DELETE: a failed write is removed through this handle.
     OwnedHandle file = Own(::CreateFileW(
         target.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL, nullptr));
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!file) {
         return ::GetLastError();
     }
 
     DWORD error = ERROR_SUCCESS;
+    if (!FinalPathIs(file.get(), name.wstring())) {
+        SS_LOG_WARN(L"QuarantineManager",
+            L"QuarantineManager: not restoring to %ls: the file was created at another location",
+            path.c_str());
+        error = ERROR_REPARSE_POINT_ENCOUNTERED;
+    }
+
     constexpr size_t kChunk = 4u * 1024u * 1024u;
     size_t offset = 0;
-    while (offset < content.size()) {
+    while (error == ERROR_SUCCESS && offset < content.size()) {
         const DWORD request = static_cast<DWORD>(std::min(kChunk, content.size() - offset));
         DWORD written = 0;
         if (!::WriteFile(file.get(), content.data() + offset, request, &written, nullptr)) {
@@ -2386,6 +2473,11 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
                 case ERROR_HANDLE_DISK_FULL:
                     result.status = QuarantineStatus::StorageFull;
                     result.message = L"There is not enough disk space to restore the file";
+                    break;
+                case ERROR_REPARSE_POINT_ENCOUNTERED:
+                    result.status = QuarantineStatus::AccessDenied;
+                    result.message = L"A folder on this path is a link to another location, "
+                                     L"so the file is not restored through it";
                     break;
                 default:
                     result.status = QuarantineStatus::AccessDenied;

@@ -1943,8 +1943,14 @@ struct PendingRestartOperation {
  * is complete, and flushes it before reporting success. A write that fails is
  * removed through the handle that made it, so nothing partial is left at @p path.
  *
+ * The service runs as LocalSystem, so the write also refuses to go anywhere but
+ * @p path: a folder on the path that is a junction, symbolic link or mount point
+ * leading elsewhere, or a link at the name itself, stops it.
+ *
  * @return ERROR_SUCCESS, or the Win32 error that stopped the write
- *         (ERROR_FILE_EXISTS when something is already at @p path).
+ *         (ERROR_FILE_EXISTS when something is already at @p path,
+ *         ERROR_PATH_NOT_FOUND when its folder does not exist,
+ *         ERROR_REPARSE_POINT_ENCOUNTERED when the path leads elsewhere).
  */
 [[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
                                       std::span<const uint8_t> content);
