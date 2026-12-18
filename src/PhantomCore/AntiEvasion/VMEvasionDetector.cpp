@@ -2655,7 +2655,7 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         }
 
         // completed stays TRUE for a truncated run and that is deliberate, not sloppy.
-        // This function ends with eturn result.completed, and RealTimeProtection calls it
+        // This function ends with `return result.completed`, and RealTimeProtection calls it
         // inside a short-circuit condition, so returning false would DISCARD every technique
         // already found instead of deferring the remainder - losing detection to gain
         // latency, which is exactly what a bound must never do. truncated carries the
