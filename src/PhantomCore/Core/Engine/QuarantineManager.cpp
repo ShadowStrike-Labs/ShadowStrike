@@ -543,34 +543,21 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
                                   TRUE) == CSTR_EQUAL;
 }
 
-} // namespace
-
-[[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
-                                      std::span<const uint8_t> content) {
-    // The long-path prefix turns off Win32 name normalization, so the name must
-    // already be absolute and use backslashes.
-    fs::path name(path);
-    name.make_preferred();
-    if (!name.is_absolute() || !name.has_filename()) {
-        return ERROR_INVALID_NAME;
-    }
-    const std::wstring target = FileUtils::AddLongPathPrefix(name.wstring());
-    const std::wstring folderName = name.parent_path().wstring();
+// THE SERVICE WRITES AS LOCALSYSTEM, SO THE PATH MUST LEAD WHERE IT SAYS. Any user
+// can replace a folder of their own with a junction; a restore that followed one
+// wrote content the user chose into a directory only the system may write, such as
+// System32.
+//
+// The folder is opened, following links, and returned held with read access and no
+// delete sharing: while the handle is open, neither it nor a folder above it can be
+// renamed or replaced. Its final name - after every junction, symbolic link and
+// mount point - must be the name asked for.
+[[nodiscard]] DWORD OpenRestoreFolder(const std::wstring& folderName, OwnedHandle& folder) {
     const std::wstring folderTarget = FileUtils::AddLongPathPrefix(folderName);
-    if (target.empty() || folderTarget.empty()) {
+    if (folderTarget.empty()) {
         return ERROR_INVALID_NAME;
     }
-
-    // THE SERVICE WRITES AS LOCALSYSTEM, SO THE PATH MUST LEAD WHERE IT SAYS. Any
-    // user can replace a folder of their own with a junction; a restore that
-    // followed one wrote content the user chose into a directory only the system
-    // may write, such as System32.
-    //
-    // The folder is opened, following links, and held with read access and no
-    // delete sharing until the write is done: while it is open, neither it nor a
-    // folder above it can be renamed or replaced. Its final name - after every
-    // junction, symbolic link and mount point - must be the name asked for.
-    OwnedHandle folder = Own(::CreateFileW(
+    folder = Own(::CreateFileW(
         folderTarget.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS, nullptr));
@@ -580,10 +567,85 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
                                                  : openError;
     }
     if (!FinalPathIs(folder.get(), folderName)) {
-        SS_LOG_WARN(L"QuarantineManager",
-            L"QuarantineManager: not restoring to %ls: its folder leads to another location",
-            path.c_str());
+        folder.reset();
         return ERROR_REPARSE_POINT_ENCOUNTERED;
+    }
+    return ERROR_SUCCESS;
+}
+
+// The long-path prefix turns off Win32 name normalization, so a restore name must
+// already be absolute and use backslashes.
+[[nodiscard]] std::optional<fs::path> RestoreName(const std::wstring& path) {
+    fs::path name(path);
+    name.make_preferred();
+    if (!name.is_absolute() || !name.has_filename()) {
+        return std::nullopt;
+    }
+    return name;
+}
+
+[[nodiscard]] RestoreTarget TargetFromWriteError(DWORD error) noexcept {
+    switch (error) {
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS:            return RestoreTarget::Occupied;
+        case ERROR_PATH_NOT_FOUND:            return RestoreTarget::FolderMissing;
+        case ERROR_REPARSE_POINT_ENCOUNTERED: return RestoreTarget::FolderElsewhere;
+        default:                              return RestoreTarget::Unreachable;
+    }
+}
+
+// What the user is told, in one place for the check before the write and the write.
+void DescribeRefusal(RestoreTarget target, RestoreResult& result) {
+    switch (target) {
+        case RestoreTarget::ChangedAtRestart:
+            result.status = QuarantineStatus::RebootRequired;
+            result.message = L"Windows removes the file at this location when it restarts. "
+                             L"Restart Windows, then restore the file.";
+            break;
+        case RestoreTarget::Occupied:
+            result.status = QuarantineStatus::UnknownError;
+            result.message = L"A file already exists at this location";
+            break;
+        case RestoreTarget::FolderMissing:
+            result.status = QuarantineStatus::FileNotFound;
+            result.message = L"The destination folder does not exist";
+            break;
+        case RestoreTarget::FolderElsewhere:
+            result.status = QuarantineStatus::AccessDenied;
+            result.message = L"A folder on this path is a link to another location, "
+                             L"so the file is not restored through it";
+            break;
+        case RestoreTarget::Unreachable:
+        case RestoreTarget::Usable:
+            result.status = QuarantineStatus::AccessDenied;
+            result.message = L"The restored file could not be written";
+            break;
+    }
+}
+
+} // namespace
+
+[[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
+                                      std::span<const uint8_t> content) {
+    const auto name = RestoreName(path);
+    if (!name) {
+        return ERROR_INVALID_NAME;
+    }
+    const std::wstring target = FileUtils::AddLongPathPrefix(name->wstring());
+    if (target.empty()) {
+        return ERROR_INVALID_NAME;
+    }
+
+    // Held until the write is done (see OpenRestoreFolder).
+    OwnedHandle folder;
+    const DWORD folderError = OpenRestoreFolder(name->parent_path().wstring(), folder);
+    if (folderError != ERROR_SUCCESS) {
+        if (folderError == ERROR_REPARSE_POINT_ENCOUNTERED) {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: not restoring to %ls: its folder leads to another location",
+                path.c_str());
+        }
+        return folderError;
     }
 
     // CREATE_NEW: an existing file is never replaced, and the existence check and
@@ -599,7 +661,7 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
     }
 
     DWORD error = ERROR_SUCCESS;
-    if (!FinalPathIs(file.get(), name.wstring())) {
+    if (!FinalPathIs(file.get(), name->wstring())) {
         SS_LOG_WARN(L"QuarantineManager",
             L"QuarantineManager: not restoring to %ls: the file was created at another location",
             path.c_str());
@@ -635,6 +697,34 @@ using OwnedHandle = std::unique_ptr<void, HandleCloser>;
         }
     }
     return error;
+}
+
+[[nodiscard]] RestoreTarget CheckRestoreTarget(
+    const std::wstring& path, const std::vector<PendingRestartOperation>& pending) {
+    // A RESTORED FILE MUST SURVIVE THE NEXT RESTART. QuarantineFile has Windows
+    // delete an original that is still in use when Windows next starts (its STAGE
+    // 8). Written to that path before then, the restored file was deleted by the
+    // pending operation - after the entry was marked Restored, so it could no
+    // longer be restored from the UI.
+    if (RestartOperationsChangePath(pending, path)) {
+        return RestoreTarget::ChangedAtRestart;
+    }
+    const auto name = RestoreName(path);
+    if (!name) {
+        return RestoreTarget::Unreachable;
+    }
+    OwnedHandle folder;
+    const DWORD folderError = OpenRestoreFolder(name->parent_path().wstring(), folder);
+    if (folderError != ERROR_SUCCESS) {
+        return TargetFromWriteError(folderError);
+    }
+    // Attributes of the name itself, a link included: the write refuses a dangling
+    // link at the name as well.
+    const std::wstring target = FileUtils::AddLongPathPrefix(name->wstring());
+    if (::GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return RestoreTarget::Occupied;
+    }
+    return RestoreTarget::Usable;
 }
 
 [[nodiscard]] std::wstring GenerateQuarantineFileName(
@@ -2196,6 +2286,43 @@ std::vector<QuarantineResult> QuarantineManager::QuarantineFiles(
 // RESTORE OPERATIONS
 // ============================================================================
 
+RestoreResult QuarantineManager::CheckRestorable(const RestoreRequest& request) const {
+    RestoreResult result{};
+    result.entryId = request.entryId;
+
+    if (!IsInitialized()) {
+        result.status = QuarantineStatus::DatabaseError;
+        result.message = L"Manager not initialized";
+        return result;
+    }
+    if (!request.customPath.empty() && !IsValidQuarantinePath(request.customPath)) {
+        result.status = QuarantineStatus::AccessDenied;
+        result.message = L"Invalid restore path";
+        return result;
+    }
+    const auto entry = GetEntry(request.entryId);
+    if (!entry) {
+        result.status = QuarantineStatus::EntryNotFound;
+        result.message = L"Entry not found";
+        return result;
+    }
+    if (entry->state != QuarantineState::Active) {
+        result.status = QuarantineStatus::UnknownError;
+        result.message = L"Entry not active";
+        return result;
+    }
+
+    result.restoredPath = request.customPath.empty() ? entry->originalPath : request.customPath;
+    const RestoreTarget target = CheckRestoreTarget(result.restoredPath, ReadPendingRestartOperations());
+    if (target != RestoreTarget::Usable) {
+        DescribeRefusal(target, result);
+        return result;
+    }
+
+    result.status = QuarantineStatus::Success;
+    return result;
+}
+
 RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
     RestoreResult result{};
 
@@ -2245,6 +2372,23 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
             SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Entry not in active state");
             result.status = QuarantineStatus::UnknownError;
             result.message = L"Entry not active";
+            return result;
+        }
+
+        const std::wstring restorePath = request.customPath.empty()
+            ? entry.originalPath
+            : request.customPath;
+        result.restoredPath = restorePath;
+
+        // A target that cannot take the file is refused before the vault copy is
+        // decrypted - the same check CheckRestorable makes for the service.
+        const RestoreTarget target = CheckRestoreTarget(restorePath, ReadPendingRestartOperations());
+        if (target != RestoreTarget::Usable) {
+            DescribeRefusal(target, result);
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: not restoring entry %llu to %ls: %ls",
+                static_cast<unsigned long long>(entry.entryId), restorePath.c_str(),
+                result.message.c_str());
             return result;
         }
 
@@ -2428,28 +2572,6 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
         // STAGE 4: FILE WRITE
         // ====================================================================
 
-        std::wstring restorePath = request.customPath.empty()
-            ? entry.originalPath
-            : request.customPath;
-
-        result.restoredPath = restorePath;
-
-        // A RESTORED FILE MUST SURVIVE THE NEXT RESTART. QuarantineFile has
-        // Windows delete an original that is still in use when Windows next
-        // starts (its STAGE 8). Written to that path before then, the restored
-        // file was deleted by the pending operation - after this entry was
-        // marked Restored, so it could no longer be restored from the UI.
-        if (RestartOperationsChangePath(ReadPendingRestartOperations(), restorePath)) {
-            SS_LOG_WARN(L"QuarantineManager",
-                L"QuarantineManager: not restoring entry %llu to %ls: Windows deletes or "
-                L"replaces that path when it restarts",
-                static_cast<unsigned long long>(entry.entryId), restorePath.c_str());
-            result.status = QuarantineStatus::RebootRequired;
-            result.message = L"Windows removes the file at this location when it restarts. "
-                             L"Restart Windows, then restore the file.";
-            return result;
-        }
-
         // THE WRITE IS CHECKED. The stream write used here was not: a write that
         // failed - a full disk - was reported as a successful restore, the entry
         // was marked Restored, and a truncated file stood where the user's had.
@@ -2459,30 +2581,11 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
             SS_LOG_ERROR(L"QuarantineManager",
                 L"QuarantineManager: restore of entry %llu to %ls failed (error %lu)",
                 static_cast<unsigned long long>(entry.entryId), restorePath.c_str(), writeError);
-            switch (writeError) {
-                case ERROR_FILE_EXISTS:
-                case ERROR_ALREADY_EXISTS:
-                    result.status = QuarantineStatus::UnknownError;
-                    result.message = L"A file already exists at this location";
-                    break;
-                case ERROR_PATH_NOT_FOUND:
-                    result.status = QuarantineStatus::FileNotFound;
-                    result.message = L"The destination folder does not exist";
-                    break;
-                case ERROR_DISK_FULL:
-                case ERROR_HANDLE_DISK_FULL:
-                    result.status = QuarantineStatus::StorageFull;
-                    result.message = L"There is not enough disk space to restore the file";
-                    break;
-                case ERROR_REPARSE_POINT_ENCOUNTERED:
-                    result.status = QuarantineStatus::AccessDenied;
-                    result.message = L"A folder on this path is a link to another location, "
-                                     L"so the file is not restored through it";
-                    break;
-                default:
-                    result.status = QuarantineStatus::AccessDenied;
-                    result.message = L"The restored file could not be written";
-                    break;
+            if (writeError == ERROR_DISK_FULL || writeError == ERROR_HANDLE_DISK_FULL) {
+                result.status = QuarantineStatus::StorageFull;
+                result.message = L"There is not enough disk space to restore the file";
+            } else {
+                DescribeRefusal(TargetFromWriteError(writeError), result);
             }
             return result;
         }

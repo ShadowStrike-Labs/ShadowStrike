@@ -599,6 +599,7 @@
     <ClCompile Include="tests\unit\core_engine_unit\QuarantineTermination_Tests.cpp" />
     <ClCompile Include="tests\unit\core_engine_unit\QuarantineOriginalRemoval_Tests.cpp" />
     <ClCompile Include="tests\unit\core_engine_unit\QuarantineRestoreWrite_Tests.cpp" />
+    <ClCompile Include="tests\unit\core_engine_unit\ScanEngineRestoreAllow_Tests.cpp" />
     <ClCompile Include="tests\unit\core_engine_unit\PolymorphicDetector_Tests.cpp" />
     <ClCompile Include="tests\unit\core_engine_unit\SandboxAnalyzer_Tests.cpp" />
     <ClCompile Include="tests\unit\core_engine_unit\ThreatDetector_Tests.cpp" />

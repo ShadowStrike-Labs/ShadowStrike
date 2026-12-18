@@ -1454,6 +1454,20 @@ public:
     [[nodiscard]] RestoreResult RestoreFile(const RestoreRequest& request);
 
     /**
+     * @brief Whether RestoreFile would refuse @p request, decided without writing.
+     *
+     * Applies RestoreFile's own preconditions - the entry is active, the path is not
+     * changed by Windows at the next restart, nothing is at it, its folder exists and
+     * leads where it says - for a caller that acts before the file is written: the
+     * service allows the restored bytes first, and must not allow them for a restore
+     * that cannot happen while the original may still be on disk. RestoreFile checks
+     * again; Success here does not guarantee the restore.
+     *
+     * @return Success, or the RestoreResult RestoreFile would return.
+     */
+    [[nodiscard]] RestoreResult CheckRestorable(const RestoreRequest& request) const;
+
+    /**
      * @brief Restore a file.
      * @param entryId Entry ID.
      * @param restorePath Optional custom path.
@@ -1954,6 +1968,31 @@ struct PendingRestartOperation {
  */
 [[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
                                       std::span<const uint8_t> content);
+
+/**
+ * @brief Whether a restore can write to a path now.
+ */
+enum class RestoreTarget : uint8_t {
+    Usable,            ///< nothing at the path; its folder exists and leads where it says
+    ChangedAtRestart,  ///< Windows deletes, renames or replaces the path when it next starts
+    Occupied,          ///< something - a file, a folder, a link - is already at the path
+    FolderMissing,     ///< the folder the path names does not exist
+    FolderElsewhere,   ///< a folder on the path is a junction, link or mount point to elsewhere
+    Unreachable        ///< the path is not absolute, or its folder cannot be opened
+};
+
+/**
+ * @brief Check, without writing anything, whether a restore to @p path can happen now.
+ *
+ * The conditions WriteRestoredFile and RestoreFile refuse, checked up front: a restore
+ * that cannot happen is refused before the vault copy is decrypted, and before the
+ * service allows the restored bytes (QuarantineManager::CheckRestorable). The write
+ * checks again; Usable here does not guarantee it.
+ *
+ * @param pending The operations queued for the next start (ReadPendingRestartOperations).
+ */
+[[nodiscard]] RestoreTarget CheckRestoreTarget(
+    const std::wstring& path, const std::vector<PendingRestartOperation>& pending);
 
 /**
  * @brief Get process image path.

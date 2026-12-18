@@ -5722,6 +5722,116 @@ void ScanEngine::ClearCache() {
     SS_LOG_INFO(L"ScanEngine", L"Cache cleared");
 }
 
+namespace {
+
+// The result cache is keyed by the lowercase hex digest (ToHexLower).
+[[nodiscard]] std::optional<std::string> RestoredContentKey(const std::string& sha256Hex) {
+    if (sha256Hex.size() != 64 ||
+        !std::all_of(sha256Hex.begin(), sha256Hex.end(),
+                     [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+        return std::nullopt;
+    }
+    std::string key(sha256Hex);
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return key;
+}
+
+} // namespace
+
+ContentAllowance ScanEngine::AllowRestoredContent(const std::string& sha256Hex,
+                                                  std::wstring_view reason) {
+    if (!m_impl || !m_impl->m_whitelistStore) {
+        SS_LOG_ERROR(L"ScanEngine",
+            L"Cannot allow restored content: the whitelist store is not available");
+        return ContentAllowance::Refused;
+    }
+    const auto key = RestoredContentKey(sha256Hex);
+    if (!key) {
+        SS_LOG_ERROR(L"ScanEngine", L"Cannot allow restored content: not a SHA-256 hex digest");
+        return ContentAllowance::Refused;
+    }
+
+    // The result cache is consulted BEFORE stage 1, so a verdict cached for these
+    // bytes would outlive the allow entry until it expired.
+    const auto dropCachedVerdict = [this, &key]() {
+        std::lock_guard lock(m_impl->m_cacheMutex);
+        m_impl->m_resultCache.erase(*key);
+    };
+
+    const auto added = m_impl->m_whitelistStore->AddHash(
+        *key, Whitelist::HashAlgorithm::SHA256, Whitelist::WhitelistReason::UserApproved, reason);
+    if (!added) {
+        // Restoring the same content twice is not a failure - provided the entry
+        // that is already there really allows it: a withdrawn entry still counts
+        // as a duplicate.
+        if (added.code == Whitelist::WhitelistStoreError::DuplicateEntry &&
+            m_impl->m_whitelistStore->IsHashWhitelisted(*key, Whitelist::HashAlgorithm::SHA256).found) {
+            dropCachedVerdict();
+            return ContentAllowance::AlreadyAllowed;
+        }
+        SS_LOG_ERROR(L"ScanEngine", L"Could not allow restored content %hs: %hs",
+            key->substr(0, 16).c_str(), added.message.c_str());
+        return ContentAllowance::Refused;
+    }
+    dropCachedVerdict();
+
+    const auto saved = m_impl->m_whitelistStore->Save();
+    if (!saved) {
+        SS_LOG_ERROR(L"ScanEngine",
+            L"Allowed restored content %hs for this session, but the whitelist could not be "
+            L"saved (%hs); the allow is lost when the service restarts",
+            key->substr(0, 16).c_str(), saved.message.c_str());
+        return ContentAllowance::AddedNotSaved;
+    }
+
+    SS_LOG_WARN(L"ScanEngine",
+        L"Restored content %hs is now allowed (UserApproved): these exact bytes are no longer "
+        L"detected by file scans", key->substr(0, 16).c_str());
+    return ContentAllowance::Added;
+}
+
+bool ScanEngine::DisallowRestoredContent(const std::string& sha256Hex) {
+    if (!m_impl || !m_impl->m_whitelistStore) {
+        return false;
+    }
+    const auto key = RestoredContentKey(sha256Hex);
+    std::optional<Whitelist::HashValue> hash;
+    if (key) {
+        hash = Whitelist::Format::ParseHashString(*key, Whitelist::HashAlgorithm::SHA256);
+    }
+    if (!hash) {
+        SS_LOG_ERROR(L"ScanEngine", L"Cannot withdraw an allow: not a SHA-256 hex digest");
+        return false;
+    }
+
+    const auto removed = m_impl->m_whitelistStore->RemoveHash(*hash);
+    if (!removed && removed.code != Whitelist::WhitelistStoreError::EntryNotFound) {
+        SS_LOG_ERROR(L"ScanEngine", L"Could not withdraw the allow for %hs: %hs",
+            key->substr(0, 16).c_str(), removed.message.c_str());
+        return false;
+    }
+    {
+        // A clean verdict cached while the allow was in place must not outlive it.
+        std::lock_guard lock(m_impl->m_cacheMutex);
+        m_impl->m_resultCache.erase(*key);
+    }
+
+    const auto saved = m_impl->m_whitelistStore->Save();
+    if (!saved) {
+        SS_LOG_ERROR(L"ScanEngine",
+            L"Withdrew the allow for %hs in memory, but the whitelist could not be saved (%hs); "
+            L"it returns when the service restarts", key->substr(0, 16).c_str(),
+            saved.message.c_str());
+        return false;
+    }
+
+    SS_LOG_INFO(L"ScanEngine",
+        L"The allow for %hs was withdrawn: the restore it was added for did not happen",
+        key->substr(0, 16).c_str());
+    return true;
+}
+
 void ScanEngine::OptimizeForWorkload(ScanProfile profile) {
     if (!m_impl) return;
 

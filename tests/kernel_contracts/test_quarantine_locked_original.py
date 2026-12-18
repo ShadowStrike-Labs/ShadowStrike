@@ -131,25 +131,43 @@ class RestoreRefusesAPathWindowsChangesAtRestart(unittest.TestCase):
         cls.code = strip_comments(CPP.read_text(encoding="utf-8", errors="surrogateescape"))
         cls.body = function_body(
             cls.code, "RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request)")
+        cls.precheck = function_body(
+            cls.code, "RestoreResult QuarantineManager::CheckRestorable(const RestoreRequest& request) const")
+        cls.target = function_body(cls.code, "RestoreTarget CheckRestoreTarget(")
+        cls.describe = function_body(cls.code, "void DescribeRefusal(RestoreTarget target, RestoreResult& result)")
 
-    def test_function_found(self):
+    def test_functions_found(self):
         self.assertTrue(self.body, "RestoreFile(const RestoreRequest&) not found")
+        self.assertTrue(self.precheck, "CheckRestorable not found")
+        self.assertTrue(self.target, "CheckRestoreTarget not found")
+        self.assertTrue(self.describe, "DescribeRefusal not found")
 
-    def test_the_restore_path_is_checked_before_anything_is_written(self):
-        guard = re.search(
-            r"RestartOperationsChangePath\s*\(\s*ReadPendingRestartOperations\s*\(\s*\)\s*,"
-            r"\s*restorePath\s*\)", self.body)
-        self.assertIsNotNone(guard, "RestoreFile no longer checks the restore path against the "
-                                    "operations queued for restart")
-        branch = self.body[guard.end():guard.end() + 700]
-        self.assertIn("QuarantineStatus::RebootRequired", branch,
+    def test_the_restart_queue_is_consulted_first(self):
+        self.assertRegex(self.target, r"^\{\s*if\s*\(\s*RestartOperationsChangePath\s*\(\s*pending\s*,\s*path\s*\)\s*\)",
+                         "CheckRestoreTarget no longer starts from the operations queued for restart")
+        self.assertIn("RestoreTarget::ChangedAtRestart", self.target)
+        changed = self.describe.find("case RestoreTarget::ChangedAtRestart:")
+        self.assertGreater(changed, 0)
+        self.assertIn("QuarantineStatus::RebootRequired", self.describe[changed:changed + 300],
                       "a path Windows changes at restart is not refused as RebootRequired")
-        self.assertIn("return result;", branch)
-        write = self.body.find("WriteRestoredFile(")
-        self.assertGreater(write, 0, "the restored file is no longer written")
-        self.assertLess(guard.start(), write, "the file is written before the restart check")
-        self.assertLess(guard.start(), self.body.find("QuarantineState::Restored"),
-                        "the entry is marked Restored before the restart check")
+
+    def test_restore_checks_its_target_before_decrypting_or_writing(self):
+        check = self.body.find("CheckRestoreTarget(restorePath, ReadPendingRestartOperations())")
+        self.assertGreater(check, 0, "RestoreFile no longer checks its target against the "
+                                     "operations queued for restart")
+        for later in ("DecryptContent(", "WriteRestoredFile(", "QuarantineState::Restored"):
+            at = self.body.find(later)
+            self.assertGreater(at, 0, later + " not found in RestoreFile")
+            self.assertLess(check, at, "the target is checked after " + later)
+        refusal = self.body[check:check + 600]
+        self.assertIn("DescribeRefusal(target, result);", refusal)
+        self.assertIn("return result;", refusal)
+
+    def test_the_service_precheck_applies_the_same_check(self):
+        self.assertIn("CheckRestoreTarget(result.restoredPath, ReadPendingRestartOperations())",
+                      self.precheck,
+                      "CheckRestorable no longer applies RestoreFile's target check")
+        self.assertNotIn("WriteRestoredFile(", self.precheck, "the precheck writes")
 
     def test_both_queues_are_read(self):
         reader = function_body(self.code,

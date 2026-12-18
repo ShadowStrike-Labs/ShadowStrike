@@ -657,6 +657,16 @@ using ScanErrorCallback = std::function<void(const std::wstring& error, uint32_t
 // ============================================================================
 
 /**
+ * @brief What ScanEngine::AllowRestoredContent did.
+ */
+enum class ContentAllowance : uint8_t {
+    Added,           ///< a new entry allows the bytes, and the store was saved
+    AlreadyAllowed,  ///< an entry already allowed the bytes; nothing was changed
+    AddedNotSaved,   ///< a new entry allows the bytes until the service restarts
+    Refused          ///< nothing allows the bytes
+};
+
+/**
  * @class ScanEngine
  * @brief The primary interface for all scanning logic.
  *
@@ -1091,6 +1101,37 @@ public:
      * @brief Clear result cache.
      */
     void ClearCache();
+
+    /**
+     * @brief Allow exactly these bytes because the operator restored them from quarantine.
+     *
+     * Restoring a quarantined file is the operator saying the detection was wrong. Without
+     * an allow entry the restored file was detected again on its next access, blocked, and
+     * quarantined again, so a false positive could never be recovered. The entry is a
+     * UserApproved SHA-256 hash in the whitelist store, which scan stage 1 consults before
+     * any detection stage; a file with different bytes is scanned normally, and behavioural
+     * detection does not consult the store at all.
+     *
+     * Call it BEFORE the restored file is written: an access in between - Explorer
+     * reads a new executable for its icon - would otherwise be detected, blocked and
+     * quarantined again.
+     *
+     * @param sha256Hex  SHA-256 of the restored content, 64 hex digits.
+     * @param reason     Audit text stored with the entry.
+     */
+    [[nodiscard]] ContentAllowance AllowRestoredContent(const std::string& sha256Hex,
+                                                        std::wstring_view reason);
+
+    /**
+     * @brief Withdraw an allow AllowRestoredContent added for a restore that then failed.
+     *
+     * Only an entry this restore added may be withdrawn (ContentAllowance::Added or
+     * AddedNotSaved); one that was already there belongs to an earlier decision.
+     * A verdict cached while the allow was in place is dropped with it.
+     *
+     * @return true when no entry allows the bytes any more, on disk as in memory.
+     */
+    [[nodiscard]] bool DisallowRestoredContent(const std::string& sha256Hex);
 
     /**
      * @brief Optimize engine for current workload.

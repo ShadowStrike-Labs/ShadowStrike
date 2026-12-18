@@ -1853,6 +1853,7 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
 
         auto& qm = QuarantineManager::Instance();
         bool  ok = false;
+        std::optional<bool> restoreAllowed;
 
         const auto ParseEntryId = [&j]() -> std::optional<std::uint64_t> {
             if (const auto numericId = Field<std::uint64_t>(j, "id")) {
@@ -1880,40 +1881,86 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
                     MakeErrorResponse("missing_field", "id required for restore").dump());
                 return;
             }
-            // Read the entry BEFORE restoring. Restoring it is what makes the
-            // hash needed, and a successful restore may remove the record that
-            // carries it.
+            // Read the entry BEFORE restoring: its hash is what the allow below
+            // needs, and a successful restore may remove the record that carries it.
             const auto entryBeforeRestore = qm.GetEntry(*id);
+            if (!entryBeforeRestore) {
+                svc.SendResponseEnvelope(clientId, CommandType::QuarantineAction, requestId,
+                    MakeErrorResponse("not_found", "No quarantine entry has that id").dump());
+                return;
+            }
+            const std::string& sha256 = entryBeforeRestore->hashes.sha256;
 
             RestoreRequest req;
             req.entryId = *id;
-            ok = qm.RestoreFile(req).IsSuccess();
 
-            if (ok && entryBeforeRestore &&
-                !entryBeforeRestore->hashes.sha256.empty()) {
-                // A RESTORE IS AN OPERATOR SAYING THE DETECTION WAS WRONG, and it
-                // does not take effect while the verdict stays cached: the next
-                // access serves the same threat verdict from memory and the file
-                // is quarantined again without being re-examined.
-                //
-                // QuarantineManager cannot do this itself without inverting the
-                // layering - it lives under Core::Engine and RealTimeProtection is
-                // above it - so the service layer, whose job is exactly to
-                // coordinate the two, does it here. RealTimeProtection has carried
-                // InvalidateCacheEntry for this purpose with no production caller
-                // at all.
-                try {
-                    RealTime::RealTimeProtection::Instance()
-                        .InvalidateCacheEntry(entryBeforeRestore->hashes.sha256);
-                } catch (const std::exception& ex) {
-                    // The restore itself succeeded and must still be reported as
-                    // such. A failure to clear the cache degrades to the previous
-                    // behaviour rather than undoing the operator's action.
+            // A RESTORE THAT CANNOT HAPPEN ALLOWS NOTHING. The allow below must be in
+            // place before the file is written, so a restore RestoreFile would refuse
+            // - the original still in use and deleted at the next restart, a file
+            // already at the path, a folder gone or linked elsewhere - is refused
+            // here first. Allowing and then withdrawing would leave the bytes allowed
+            // in between, with the original possibly still on disk.
+            const RestoreResult precheck = qm.CheckRestorable(req);
+            if (!precheck.IsSuccess()) {
+                SS_LOG_INFO(kLogCat,
+                    L"QuarantineAction restore: entry %llu cannot be restored now: %ls",
+                    static_cast<unsigned long long>(*id), precheck.message.c_str());
+            } else {
+                // THE ALLOW COMES FIRST. Without it the restored file was detected on
+                // its next access, blocked, and quarantined again by the deferred
+                // scan, so a false positive could not be recovered from this page.
+                // In effect before the write, it also covers the deferred scan of an
+                // access made while the file is being put back. It covers exactly the
+                // restored bytes; a file with different content is still scanned.
+                auto& engine = ScanEngine::Instance();
+                const ContentAllowance allowance = sha256.empty()
+                    ? ContentAllowance::Refused
+                    : engine.AllowRestoredContent(sha256,
+                          L"Restored from quarantine by the user (" +
+                              entryBeforeRestore->threatName + L")");
+                if (allowance == ContentAllowance::Refused) {
                     SS_LOG_WARN(kLogCat,
-                        L"QuarantineAction restore: could not invalidate the cached "
-                        L"verdict for entry %llu: %hs",
-                        static_cast<unsigned long long>(*id), ex.what());
+                        L"QuarantineAction restore: entry %llu could not be allowed; once "
+                        L"restored it may be detected and quarantined again",
+                        static_cast<unsigned long long>(*id));
                 }
+
+                ok = qm.RestoreFile(req).IsSuccess();
+
+                const bool addedNow = allowance == ContentAllowance::Added ||
+                                      allowance == ContentAllowance::AddedNotSaved;
+                if (!ok && addedNow) {
+                    // Nothing was restored, so nothing stays allowed on its account.
+                    if (!engine.DisallowRestoredContent(sha256)) {
+                        SS_LOG_WARN(kLogCat,
+                            L"QuarantineAction restore: entry %llu was not restored, and the "
+                            L"allow added for it could not be withdrawn",
+                            static_cast<unsigned long long>(*id));
+                    }
+                }
+
+                if (ok && !sha256.empty()) {
+                    // Real-time protection caches verdicts by hash and serves the next
+                    // access from that cache without a scan, so the restore takes
+                    // effect only once the threat verdict is gone. Only after the file
+                    // is back: when the restore fails the detection stands, and the
+                    // cached verdict may come from a detector a file scan cannot
+                    // reproduce. QuarantineManager cannot clear it without inverting
+                    // the layering - it lives under Core::Engine and RealTimeProtection
+                    // is above it - so the service layer does.
+                    try {
+                        RealTime::RealTimeProtection::Instance().InvalidateCacheEntry(sha256);
+                    } catch (const std::exception& ex) {
+                        // The restore itself succeeded and must still be reported as
+                        // such; the allow above keeps the deferred scan from undoing it.
+                        SS_LOG_WARN(kLogCat,
+                            L"QuarantineAction restore: could not invalidate the cached "
+                            L"verdict for entry %llu: %hs",
+                            static_cast<unsigned long long>(*id), ex.what());
+                    }
+                }
+                restoreAllowed = ok && (allowance == ContentAllowance::Added ||
+                                        allowance == ContentAllowance::AlreadyAllowed);
             }
         } else if (*action == "delete") {
             const auto id = ParseEntryId();
@@ -1933,6 +1980,10 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         }
 
         nlohmann::json resp{{"ok", ok}};
+        if (restoreAllowed.has_value()) {
+            // Tells the UI whether the restored file stays restored.
+            resp["allowed"] = *restoreAllowed;
+        }
         if (!ok) {
             resp["error"] = {{"code","operation_failed"},
                              {"message","Quarantine operation failed"}};

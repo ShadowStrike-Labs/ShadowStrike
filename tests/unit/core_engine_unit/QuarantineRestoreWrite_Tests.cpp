@@ -6,7 +6,8 @@
 // restore, the entry was marked Restored, and a truncated file stood where the
 // user's had been. The write also followed any junction in the path, and the
 // service writes as LocalSystem, so a user who replaced a folder with a junction
-// could have a restore written into System32.
+// could have a restore written into System32. CheckRestoreTarget makes the same
+// refusals before anything is written or decrypted.
 //
 // Every test works in its own directory under %TEMP%.
 // ============================================================================
@@ -197,6 +198,53 @@ TEST(QuarantineRestoreWriteTest, AJunctionHigherUpThePathIsNotFollowed) {
                                 content));
     EXPECT_FALSE(std::filesystem::exists(elsewhere / L"tools" / L"version.dll"))
         << "the restore was written through a junction above its folder";
+}
+
+// ---------------------------------------------------------------------------
+// CheckRestoreTarget: the same refusals, decided before anything is written
+// ---------------------------------------------------------------------------
+
+TEST(QuarantineRestoreTargetTest, AnEmptyPlaceInARealFolderIsUsable) {
+    TempDirectory dir;
+    EXPECT_EQ(RestoreTarget::Usable, CheckRestoreTarget((dir.Path() / L"new.bin").wstring(), {}));
+}
+
+TEST(QuarantineRestoreTargetTest, AnOccupiedPathIsRefused) {
+    TempDirectory dir;
+    const auto target = dir.Path() / L"present.txt";
+    std::ofstream(target, std::ios::binary) << "keep";
+
+    EXPECT_EQ(RestoreTarget::Occupied, CheckRestoreTarget(target.wstring(), {}));
+}
+
+TEST(QuarantineRestoreTargetTest, AMissingFolderIsRefused) {
+    TempDirectory dir;
+    EXPECT_EQ(RestoreTarget::FolderMissing,
+              CheckRestoreTarget((dir.Path() / L"gone" / L"new.bin").wstring(), {}));
+}
+
+TEST(QuarantineRestoreTargetTest, AFolderThatIsAJunctionIsRefused) {
+    TempDirectory dir;
+    const auto elsewhere = dir.Path() / L"elsewhere";
+    std::filesystem::create_directories(elsewhere);
+    const Junction downloads(dir.Path() / L"Downloads", elsewhere);
+    ASSERT_TRUE(downloads.Made()) << "mklink /J did not create the junction";
+
+    EXPECT_EQ(RestoreTarget::FolderElsewhere,
+              CheckRestoreTarget((dir.Path() / L"Downloads" / L"version.dll").wstring(), {}));
+}
+
+TEST(QuarantineRestoreTargetTest, APathWindowsChangesAtRestartIsRefusedFirst) {
+    TempDirectory dir;
+    const std::wstring target = (dir.Path() / L"setup.exe").wstring();
+    // The operation RemoveQuarantinedOriginal schedules for an original in use.
+    const std::vector<PendingRestartOperation> pending{{target, L"", false}};
+
+    EXPECT_EQ(RestoreTarget::ChangedAtRestart, CheckRestoreTarget(target, pending));
+}
+
+TEST(QuarantineRestoreTargetTest, ARelativePathIsUnreachable) {
+    EXPECT_EQ(RestoreTarget::Unreachable, CheckRestoreTarget(L"sub\\new.bin", {}));
 }
 
 }  // namespace ShadowStrike::Core::Engine::Test
