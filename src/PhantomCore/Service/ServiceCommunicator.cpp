@@ -39,6 +39,7 @@
 
 #include "ServiceCommunicator.hpp"
 #include "BootTrace.hpp"          // ShadowStrikeAppendBootTrace - startup stall localisation
+#include "IpcClientIdentity.hpp"  // which processes may use the pipe
 #include "../Utils/ThreadPool.hpp"
 
 // Standard library includes
@@ -217,6 +218,10 @@ private:
     // Internal methods
     void ListenLoop();
     void HandleClient(std::shared_ptr<ClientContext> client);
+    // True when the connected process is one of the product's own pipe clients.
+    [[nodiscard]] bool AdmitClient(const ClientContext& client);
+    // Removes a client from the active list once its connection ends.
+    void ForgetClient(uint64_t clientId);
     bool ProcessMessage(CommandType cmd, const std::vector<uint8_t>& data, std::vector<uint8_t>& response);
     void ProcessV2Message(uint64_t clientId, uint32_t sessionId, CommandType cmd, uint64_t requestId, std::string_view json);
     bool CreatePipeSecurityDescriptor();
@@ -305,6 +310,13 @@ private:
     // or otherwise unavailable pipe name is visible to SCM instead of becoming
     // a silent RUNNING-without-IPC service state.
     ScopedHandle m_primedPipe;
+
+    // Refused clients are reported at most once per interval: a refused process can
+    // simply connect again, and a loop of it must not flood the log.
+    static constexpr uint64_t kRefusalLogIntervalMs = 30000;
+    std::atomic<uint64_t> m_lastRefusalLogTick{ 0 };
+    std::atomic<uint64_t> m_refusalsSinceLog{ 0 };
+    std::atomic<bool>     m_unsignedBuildReported{ false };
 };
 
 // ----------------------------------------------------------------------------
@@ -778,7 +790,66 @@ bool ServiceCommunicatorImpl::TimedWrite(HANDLE pipe,
     return bytesWritten == size;
 }
 
+bool ServiceCommunicatorImpl::AdmitClient(const ClientContext& client) {
+    ULONG processId = 0;
+    IpcClientIdentity::Identity identity{};
+    if (::GetNamedPipeClientProcessId(client.pipeHandle.handle, &processId) && processId != 0) {
+        identity = IpcClientIdentity::Verify(processId);
+    }
+
+    if (IpcClientIdentity::Admits(identity.verdict)) {
+        if (identity.verdict == IpcClientIdentity::Verdict::TrustedUnsignedBuild &&
+            !m_unsignedBuildReported.exchange(true)) {
+            SS_LOG_WARN(L"IPC",
+                L"The service image is not signed (a developer build): pipe clients are "
+                L"identified by name and install directory only");
+        }
+        SS_LOG_INFO(L"IPC", L"Client %llu admitted: PID %lu, %ls",
+            client.clientId, processId, identity.imagePath.c_str());
+        return true;
+    }
+
+    m_stats.authFailures++;
+    const uint64_t now = ::GetTickCount64();
+    uint64_t last = m_lastRefusalLogTick.load(std::memory_order_relaxed);
+    if ((last == 0 || now - last >= kRefusalLogIntervalMs) &&
+        m_lastRefusalLogTick.compare_exchange_strong(last, now == 0 ? 1 : now)) {
+        const uint64_t unreported = m_refusalsSinceLog.exchange(0);
+        SS_LOG_WARN(L"IPC",
+            L"Refused pipe client %llu: PID %lu, image '%ls' - %ls "
+            L"(%llu refusal(s) since the last report not logged)",
+            client.clientId, processId, identity.imagePath.c_str(),
+            IpcClientIdentity::Describe(identity.verdict),
+            static_cast<unsigned long long>(unreported));
+    } else {
+        m_refusalsSinceLog.fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+}
+
+void ServiceCommunicatorImpl::ForgetClient(uint64_t clientId) {
+    {
+        std::lock_guard<std::mutex> lock(m_clientsMutex);
+        m_activeClients.erase(
+            std::remove_if(m_activeClients.begin(), m_activeClients.end(),
+                [clientId](const auto& c) { return c->id == clientId; }),
+            m_activeClients.end()
+        );
+    }
+    m_stats.activeConnections--;
+}
+
 void ServiceCommunicatorImpl::HandleClient(std::shared_ptr<ClientContext> client) {
+    // ONLY THE PRODUCT'S OWN UI AND TRAY MAY USE THIS PIPE, decided before a single
+    // byte is read. The DACL admits every interactive and authenticated user and the
+    // session token is readable by every process of the session user, so neither
+    // tells the product's clients from any other program the user runs
+    // (IpcClientIdentity.hpp).
+    if (!AdmitClient(*client)) {
+        ForgetClient(client->clientId);
+        return;
+    }
+
     // Message loop
     std::vector<uint8_t> accumulator;
 
@@ -1053,15 +1124,7 @@ void ServiceCommunicatorImpl::HandleClient(std::shared_ptr<ClientContext> client
 disconnect:
     CloseHandle(hEvent);
     // Remove from active clients; auth is revoked implicitly by removal.
-    {
-        std::lock_guard<std::mutex> lock(m_clientsMutex);
-        m_activeClients.erase(
-            std::remove_if(m_activeClients.begin(), m_activeClients.end(),
-                [id = client->clientId](const auto& c) { return c->id == id; }),
-            m_activeClients.end()
-        );
-    }
-    m_stats.activeConnections--;
+    ForgetClient(client->clientId);
     SS_LOG_INFO(L"IPC", L"Client %llu disconnected.", client->clientId);
 }
 

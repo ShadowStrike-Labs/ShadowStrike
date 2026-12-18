@@ -1046,6 +1046,7 @@
     <ClCompile Include="src\PhantomCore\SelfProtection\SelfDefense.cpp" />
     <ClCompile Include="src\PhantomCore\SelfProtection\TamperProtection.cpp" />
     <ClCompile Include="src\PhantomCore\Service\AntivirusService.cpp" />
+    <ClCompile Include="src\PhantomCore\Service\IpcClientIdentity.cpp" />
     <ClCompile Include="src\PhantomCore\Service\ProductExtensions.cpp" />
     <!-- Service\PerformanceProfiler.cpp does not exist -->
     <ClCompile Include="src\PhantomCore\Service\ServiceCommunicator.cpp" />
@@ -1655,6 +1656,7 @@
     <ClInclude Include="src\PhantomCore\SelfProtection\SelfDefense.hpp" />
     <ClInclude Include="src\PhantomCore\SelfProtection\TamperProtection.hpp" />
     <ClInclude Include="src\PhantomCore\Service\AntivirusService.hpp" />
+    <ClInclude Include="src\PhantomCore\Service\IpcClientIdentity.hpp" />
     <ClInclude Include="src\PhantomCore\Service\ProductExtensions.hpp" />
     <ClInclude Include="src\PhantomCore\Service\ServiceCommunicator.hpp" />
     <ClInclude Include="src\PhantomCore\Service\ServiceController.hpp" />

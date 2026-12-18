@@ -642,6 +642,9 @@
     <ClCompile Include="src\PhantomCore\Service\AntivirusService.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\PhantomCore\Service\IpcClientIdentity.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\PhantomCore\Service\ServiceCommunicator.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -2514,6 +2517,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\PhantomCore\Service\AntivirusService.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\PhantomCore\Service\IpcClientIdentity.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\PhantomCore\Service\ServiceCommunicator.hpp">

@@ -316,6 +316,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="src\PhantomCore\Service\IpcAuthToken.cpp" />
+    <ClCompile Include="src\PhantomCore\Service\IpcClientIdentity.cpp" />
     <ClCompile Include="src\PhantomCore\Service\ProductExtensions.cpp" />
     <ClCompile Include="src\PhantomCore\Service\ServiceCommunicator.cpp" />
     <ClCompile Include="src\PhantomCore\Service\ServiceController.cpp" />
