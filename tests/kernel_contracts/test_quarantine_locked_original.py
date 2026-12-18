@@ -145,7 +145,7 @@ class RestoreRefusesAPathWindowsChangesAtRestart(unittest.TestCase):
         self.assertIn("QuarantineStatus::RebootRequired", branch,
                       "a path Windows changes at restart is not refused as RebootRequired")
         self.assertIn("return result;", branch)
-        write = self.body.find("outFile.write(")
+        write = self.body.find("WriteRestoredFile(")
         self.assertGreater(write, 0, "the restored file is no longer written")
         self.assertLess(guard.start(), write, "the file is written before the restart check")
         self.assertLess(guard.start(), self.body.find("QuarantineState::Restored"),

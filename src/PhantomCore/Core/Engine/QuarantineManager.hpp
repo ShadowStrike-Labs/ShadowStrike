@@ -1010,9 +1010,6 @@ struct RestoreRequest {
     /// @brief Verify integrity
     bool verifyIntegrity = true;
     
-    /// @brief Override existing file
-    bool overrideExisting = false;
-    
     /// @brief Restore metadata
     bool restoreMetadata = true;
     
@@ -1938,6 +1935,19 @@ struct PendingRestartOperation {
  *        Read only; an absent value contributes nothing.
  */
 [[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations();
+
+/**
+ * @brief Write the content of a restored file to @p path, where nothing exists yet.
+ *
+ * Never replaces an existing file, lets no other process open the file until it
+ * is complete, and flushes it before reporting success. A write that fails is
+ * removed through the handle that made it, so nothing partial is left at @p path.
+ *
+ * @return ERROR_SUCCESS, or the Win32 error that stopped the write
+ *         (ERROR_FILE_EXISTS when something is already at @p path).
+ */
+[[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
+                                      std::span<const uint8_t> content);
 
 /**
  * @brief Get process image path.

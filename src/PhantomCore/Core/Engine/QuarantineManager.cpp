@@ -477,6 +477,79 @@ namespace {
     return operations;
 }
 
+namespace {
+
+struct HandleCloser {
+    void operator()(HANDLE h) const noexcept {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h);
+        }
+    }
+};
+using OwnedHandle = std::unique_ptr<void, HandleCloser>;
+
+[[nodiscard]] OwnedHandle Own(HANDLE h) noexcept {
+    return OwnedHandle(h == INVALID_HANDLE_VALUE ? nullptr : h);
+}
+
+} // namespace
+
+[[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
+                                      std::span<const uint8_t> content) {
+    // The long-path prefix turns off Win32 name normalization, so the name must
+    // already be absolute and use backslashes.
+    fs::path name(path);
+    name.make_preferred();
+    if (!name.is_absolute() || !name.has_filename()) {
+        return ERROR_INVALID_NAME;
+    }
+    const std::wstring target = FileUtils::AddLongPathPrefix(name.wstring());
+    if (target.empty()) {
+        return ERROR_INVALID_NAME;
+    }
+
+    // CREATE_NEW: an existing file is never replaced, and the existence check and
+    // the create are one operation. No sharing: nothing can read the file before
+    // it is complete. DELETE: a failed write is removed through this handle.
+    OwnedHandle file = Own(::CreateFileW(
+        target.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file) {
+        return ::GetLastError();
+    }
+
+    DWORD error = ERROR_SUCCESS;
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    size_t offset = 0;
+    while (offset < content.size()) {
+        const DWORD request = static_cast<DWORD>(std::min(kChunk, content.size() - offset));
+        DWORD written = 0;
+        if (!::WriteFile(file.get(), content.data() + offset, request, &written, nullptr)) {
+            error = ::GetLastError();
+            break;
+        }
+        if (written == 0) {
+            error = ERROR_WRITE_FAULT;
+            break;
+        }
+        offset += written;
+    }
+    if (error == ERROR_SUCCESS && !::FlushFileBuffers(file.get())) {
+        error = ::GetLastError();
+    }
+
+    if (error != ERROR_SUCCESS) {
+        FILE_DISPOSITION_INFO dispose{ TRUE };
+        if (!::SetFileInformationByHandle(file.get(), FileDispositionInfo,
+                                          &dispose, sizeof(dispose))) {
+            SS_LOG_ERROR(L"QuarantineManager",
+                L"QuarantineManager: a partially restored file could not be removed and is "
+                L"left at %ls (error %lu)", path.c_str(), ::GetLastError());
+        }
+    }
+    return error;
+}
+
 [[nodiscard]] std::wstring GenerateQuarantineFileName(
     const std::string& hash,
     const std::wstring& originalExtension
@@ -2290,38 +2363,39 @@ RestoreResult QuarantineManager::RestoreFile(const RestoreRequest& request) {
             return result;
         }
 
-        try {
-            // Check if file exists
-            std::error_code ec;
-            if (fs::exists(restorePath, ec) && !request.overrideExisting) {
-                SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: File already exists");
-                result.status = QuarantineStatus::UnknownError;
-                result.message = L"File already exists";
-                return result;
-            }
-
-            // Write file
-            std::ofstream outFile(restorePath, std::ios::binary);
-            if (!outFile) {
-                SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Cannot create restored file");
-                result.status = QuarantineStatus::AccessDenied;
-                result.message = L"Cannot create file";
-                return result;
-            }
-
-            outFile.write(reinterpret_cast<const char*>(fileContent.data()),
-                         fileContent.size());
-            outFile.close();
-
-            SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: File restored to: %ls", restorePath.c_str());
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Restore write failed: %S", e.what());
+        // THE WRITE IS CHECKED. The stream write used here was not: a write that
+        // failed - a full disk - was reported as a successful restore, the entry
+        // was marked Restored, and a truncated file stood where the user's had.
+        const DWORD writeError = WriteRestoredFile(restorePath, fileContent);
+        if (writeError != ERROR_SUCCESS) {
             m_impl->m_stats.restoreFailures.fetch_add(1, std::memory_order_relaxed);
-            result.status = QuarantineStatus::AccessDenied;
-            result.message = L"Failed to write restored file";
+            SS_LOG_ERROR(L"QuarantineManager",
+                L"QuarantineManager: restore of entry %llu to %ls failed (error %lu)",
+                static_cast<unsigned long long>(entry.entryId), restorePath.c_str(), writeError);
+            switch (writeError) {
+                case ERROR_FILE_EXISTS:
+                case ERROR_ALREADY_EXISTS:
+                    result.status = QuarantineStatus::UnknownError;
+                    result.message = L"A file already exists at this location";
+                    break;
+                case ERROR_PATH_NOT_FOUND:
+                    result.status = QuarantineStatus::FileNotFound;
+                    result.message = L"The destination folder does not exist";
+                    break;
+                case ERROR_DISK_FULL:
+                case ERROR_HANDLE_DISK_FULL:
+                    result.status = QuarantineStatus::StorageFull;
+                    result.message = L"There is not enough disk space to restore the file";
+                    break;
+                default:
+                    result.status = QuarantineStatus::AccessDenied;
+                    result.message = L"The restored file could not be written";
+                    break;
+            }
             return result;
         }
+
+        SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: File restored to: %ls", restorePath.c_str());
 
         // ====================================================================
         // STAGE 5: DATABASE UPDATE
@@ -3001,7 +3075,6 @@ bool QuarantineManager::ExtractForAnalysis(
         rr.entryId = entryId;
         rr.customPath = destPath;
         rr.verifyIntegrity = true;
-        rr.overrideExisting = false;
 
         auto result = RestoreFile(rr);
         if (!result.IsSuccess()) {
