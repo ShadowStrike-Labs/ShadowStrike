@@ -34,7 +34,6 @@
  * - Signature validation (Authenticode)
  * - Hash-based integrity monitoring
  * - Automatic backup and recovery
- * - Ransomware behavior detection
  * - Access control enforcement
  *
  * @author ShadowStrike Security Team
@@ -224,7 +223,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
             config.enableSignatureValidation = false;
             config.enableIntegrityMonitoring = false;
             config.enableAutoBackup = false;
-            config.enableRansomwareProtection = false;
             config.enableRealTimeMonitoring = false;
             config.defaultResponse = FileProtectionResponse::None;
             break;
@@ -234,7 +232,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
             config.enableSignatureValidation = true;
             config.enableIntegrityMonitoring = true;
             config.enableAutoBackup = false;
-            config.enableRansomwareProtection = true;
             config.enableRealTimeMonitoring = true;
             config.defaultResponse = FileProtectionResponse::Passive;
             break;
@@ -244,7 +241,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
             config.enableSignatureValidation = true;
             config.enableIntegrityMonitoring = true;
             config.enableAutoBackup = true;
-            config.enableRansomwareProtection = true;
             config.enableRealTimeMonitoring = true;
             config.defaultResponse = FileProtectionResponse::Active;
             break;
@@ -255,7 +251,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
             config.requireShadowStrikeSignature = true;
             config.enableIntegrityMonitoring = true;
             config.enableAutoBackup = true;
-            config.enableRansomwareProtection = true;
             config.enableRealTimeMonitoring = true;
             config.defaultResponse = FileProtectionResponse::Aggressive;
             break;
@@ -274,9 +269,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
             break;
         case FileProtectionEventType::IntegrityViolation:
             oss << "Integrity violation on ";
-            break;
-        case FileProtectionEventType::RansomwareDetected:
-            oss << "Ransomware detected targeting ";
             break;
         default:
             oss << "Event on ";
@@ -326,7 +318,6 @@ FileProtectionConfiguration FileProtectionConfiguration::FromMode(FileProtection
     oss << "\"totalIntegrityChecks\":" << totalIntegrityChecks << ",";
     oss << "\"integrityViolations\":" << integrityViolations << ",";
     oss << "\"signatureViolations\":" << signatureViolations << ",";
-    oss << "\"ransomwareDetections\":" << ransomwareDetections << ",";
     oss << "\"backupsCreated\":" << backupsCreated << ",";
     oss << "\"filesRestored\":" << filesRestored << ",";
     oss << "\"uptimeMs\":" << uptimeMs;
@@ -404,13 +395,6 @@ public:
     [[nodiscard]] std::wstring GetBackupStoragePath() const;
     [[nodiscard]] bool SetBackupStoragePath(std::wstring_view path);
 
-    // Ransomware protection
-    [[nodiscard]] bool EnableRansomwareProtection();
-    void DisableRansomwareProtection(std::string_view authorizationToken);
-    [[nodiscard]] bool IsRansomwareProtectionEnabled() const;
-    [[nodiscard]] std::vector<RansomwareDetection> GetRansomwareDetections() const;
-    void SetRansomwareCallback(RansomwareCallback callback);
-
     // Whitelist management
     [[nodiscard]] bool AddToWhitelist(std::wstring_view processName,
                                       std::string_view authorizationToken);
@@ -452,10 +436,8 @@ private:
 
     void NotifyEvent(const FileProtectionEvent& event);
     void NotifyIntegrityViolation(const ProtectedFile& file);
-    void NotifyRansomware(const RansomwareDetection& detection);
 
     void IntegrityMonitorThread();
-    void RansomwareMonitorThread();
     void StartMonitoringThreads();
     void StopMonitoringThreads();
 
@@ -464,8 +446,6 @@ private:
     [[nodiscard]] ProtectionType GetEffectiveProtection(std::wstring_view path) const;
 
     void RecordEvent(const FileProtectionEvent& event);
-    void TrackFileModification(std::wstring_view path, uint32_t processId);
-    [[nodiscard]] bool DetectRansomwareBehavior(uint32_t processId);
 
     // ========================================================================
     // CONSTANTS
@@ -477,10 +457,6 @@ private:
     // CRIT-02 FIX: HMAC-based authorization — prefix is validated against
     // a per-session secret generated at initialization time.
     static constexpr size_t AUTH_TOKEN_SIZE = 64;
-
-    // MED-01 FIX: Cap tracked PIDs for ransomware detection to prevent DoS.
-    static constexpr size_t MAX_TRACKED_PIDS = 4096;
-    static constexpr size_t MAX_MODS_PER_PID = 200;
 
     // ========================================================================
     // INTERNAL ATOMIC STATISTICS (non-copyable, stays inside PIMPL)
@@ -494,7 +470,6 @@ private:
         std::atomic<uint64_t> totalIntegrityChecks{0};
         std::atomic<uint64_t> integrityViolations{0};
         std::atomic<uint64_t> signatureViolations{0};
-        std::atomic<uint64_t> ransomwareDetections{0};
         std::atomic<uint64_t> backupsCreated{0};
         std::atomic<uint64_t> filesRestored{0};
         TimePoint startTime = Clock::now();
@@ -508,7 +483,6 @@ private:
             totalIntegrityChecks.store(0, std::memory_order_relaxed);
             integrityViolations.store(0, std::memory_order_relaxed);
             signatureViolations.store(0, std::memory_order_relaxed);
-            ransomwareDetections.store(0, std::memory_order_relaxed);
             backupsCreated.store(0, std::memory_order_relaxed);
             filesRestored.store(0, std::memory_order_relaxed);
             startTime = Clock::now();
@@ -524,7 +498,6 @@ private:
             s.totalIntegrityChecks     = totalIntegrityChecks.load(std::memory_order_relaxed);
             s.integrityViolations      = integrityViolations.load(std::memory_order_relaxed);
             s.signatureViolations      = signatureViolations.load(std::memory_order_relaxed);
-            s.ransomwareDetections     = ransomwareDetections.load(std::memory_order_relaxed);
             s.backupsCreated           = backupsCreated.load(std::memory_order_relaxed);
             s.filesRestored            = filesRestored.load(std::memory_order_relaxed);
             s.startTime                = startTime;
@@ -564,11 +537,6 @@ private:
     std::wstring m_backupStoragePath;
     std::unordered_map<std::wstring, std::vector<FileBackup>> m_backups;
 
-    // Ransomware detection
-    std::atomic<bool> m_ransomwareProtectionEnabled{false};
-    std::vector<RansomwareDetection> m_ransomwareDetections;
-    std::unordered_map<uint32_t, std::vector<std::pair<TimePoint, std::wstring>>> m_modificationTracking;
-
     // Event history
     std::deque<FileProtectionEvent> m_eventHistory;
     std::atomic<uint64_t> m_nextEventId{1};
@@ -576,12 +544,10 @@ private:
     // Callbacks
     std::unordered_map<uint64_t, FileProtectionEventCallback> m_eventCallbacks;
     std::unordered_map<uint64_t, FileIntegrityCallback> m_integrityCallbacks;
-    RansomwareCallback m_ransomwareCallback;
     std::atomic<uint64_t> m_nextCallbackId{1};
 
     // Monitoring threads
     std::thread m_integrityThread;
-    std::thread m_ransomwareThread;
     std::atomic<bool> m_monitoringActive{false};
 
     // Installation path
@@ -790,7 +756,6 @@ void FileProtectionImpl::Shutdown(std::string_view authorizationToken) {
         std::unique_lock lock(m_mutex);
         m_eventCallbacks.clear();
         m_integrityCallbacks.clear();
-        m_ransomwareCallback = nullptr;
     }
 
     m_status.store(ModuleStatus::Stopped);
@@ -1742,36 +1707,6 @@ void FileProtectionImpl::CleanupOldBackups() {
     }
 }
 
-[[nodiscard]] bool FileProtectionImpl::EnableRansomwareProtection() {
-    m_ransomwareProtectionEnabled.store(true);
-    SS_LOG_INFO(L"FileProtection", L"Ransomware protection enabled");
-    return true;
-}
-
-void FileProtectionImpl::DisableRansomwareProtection(std::string_view authorizationToken) {
-    if (!VerifyAuthorizationToken(authorizationToken)) {
-        SS_LOG_WARN(L"FileProtection", L"Unauthorized attempt to disable ransomware protection");
-        return;
-    }
-
-    m_ransomwareProtectionEnabled.store(false);
-    SS_LOG_INFO(L"FileProtection", L"Ransomware protection disabled");
-}
-
-[[nodiscard]] bool FileProtectionImpl::IsRansomwareProtectionEnabled() const {
-    return m_ransomwareProtectionEnabled.load();
-}
-
-[[nodiscard]] std::vector<RansomwareDetection> FileProtectionImpl::GetRansomwareDetections() const {
-    std::shared_lock lock(m_mutex);
-    return m_ransomwareDetections;
-}
-
-void FileProtectionImpl::SetRansomwareCallback(RansomwareCallback callback) {
-    std::unique_lock lock(m_mutex);
-    m_ransomwareCallback = std::move(callback);
-}
-
 [[nodiscard]] bool FileProtectionImpl::AddToWhitelist(std::wstring_view processName,
                                                        std::string_view authorizationToken) {
     if (!VerifyAuthorizationToken(authorizationToken)) {
@@ -1947,8 +1882,7 @@ void FileProtectionImpl::ClearEventHistory(std::string_view authorizationToken) 
     oss << "  \"statistics\": " << m_stats.Snapshot().ToJson() << ",\n";
     oss << "  \"protectedFilesCount\": " << m_protectedFiles.size() << ",\n";
     oss << "  \"protectedDirectoriesCount\": " << m_protectedDirectories.size() << ",\n";
-    oss << "  \"whitelistedProcessesCount\": " << m_whitelistedProcesses.size() << ",\n";
-    oss << "  \"ransomwareDetectionsCount\": " << m_ransomwareDetections.size() << "\n";
+    oss << "  \"whitelistedProcessesCount\": " << m_whitelistedProcesses.size() << "\n";
     oss << "}";
 
     return oss.str();
@@ -2358,22 +2292,6 @@ void FileProtectionImpl::NotifyIntegrityViolation(const ProtectedFile& file) {
     }
 }
 
-void FileProtectionImpl::NotifyRansomware(const RansomwareDetection& detection) {
-    RansomwareCallback callbackCopy;
-    {
-        std::shared_lock lock(m_mutex);
-        callbackCopy = m_ransomwareCallback;
-    }
-
-    if (callbackCopy) {
-        try {
-            callbackCopy(detection);
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileProtection", L"Ransomware callback exception: %hs", e.what());
-        }
-    }
-}
-
 void FileProtectionImpl::IntegrityMonitorThread() {
     SS_LOG_INFO(L"FileProtection", L"Integrity monitor thread started");
 
@@ -2398,82 +2316,6 @@ void FileProtectionImpl::IntegrityMonitorThread() {
     SS_LOG_INFO(L"FileProtection", L"Integrity monitor thread stopped");
 }
 
-void FileProtectionImpl::RansomwareMonitorThread() {
-    SS_LOG_INFO(L"FileProtection", L"Ransomware monitor thread started");
-
-    while (m_monitoringActive.load() && !m_shutdownRequested.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-        if (!m_monitoringActive.load() || !m_ransomwareProtectionEnabled.load()) continue;
-
-        // Collect detections under lock, then notify outside lock
-        std::vector<RansomwareDetection> pendingDetections;
-
-        {
-            std::unique_lock lock(m_mutex);
-            auto now = Clock::now();
-
-            for (auto it = m_modificationTracking.begin();
-                 it != m_modificationTracking.end();) {
-
-                uint32_t pid = it->first;
-                auto& modifications = it->second;
-
-                // Remove old entries outside detection window
-                modifications.erase(
-                    std::remove_if(modifications.begin(), modifications.end(),
-                                  [now](const auto& entry) {
-                                      return std::chrono::duration_cast<Milliseconds>(
-                                                 now - entry.first).count() >
-                                             static_cast<int64_t>(
-                                                 FileProtectionConstants::RANSOMWARE_DETECTION_WINDOW_MS);
-                                  }),
-                    modifications.end());
-
-                // Check threshold
-                if (modifications.size() >=
-                    FileProtectionConstants::RANSOMWARE_MODIFICATION_THRESHOLD) {
-
-                    RansomwareDetection detection;
-                    detection.timestamp = now;
-                    detection.processId = pid;
-                    detection.modificationCount =
-                        static_cast<uint32_t>(modifications.size());
-                    detection.confidence = std::min(
-                        100u, static_cast<uint32_t>(modifications.size()) * 10);
-
-                    for (const auto& mod : modifications) {
-                        detection.affectedFiles.push_back(mod.second);
-                    }
-
-                    m_ransomwareDetections.push_back(detection);
-                    m_stats.ransomwareDetections.fetch_add(1, std::memory_order_relaxed);
-                    pendingDetections.push_back(std::move(detection));
-
-                    modifications.clear();
-
-                    SS_LOG_WARN(L"FileProtection",
-                                L"Ransomware behavior detected from PID %u (%u mods)",
-                                pid, pendingDetections.back().modificationCount);
-                }
-
-                if (modifications.empty()) {
-                    it = m_modificationTracking.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        } // lock released
-
-        // Notify callbacks outside lock to avoid deadlock
-        for (const auto& det : pendingDetections) {
-            NotifyRansomware(det);
-        }
-    }
-
-    SS_LOG_INFO(L"FileProtection", L"Ransomware monitor thread stopped");
-}
-
 void FileProtectionImpl::StartMonitoringThreads() {
     // MED-02 FIX: Use atomic exchange to prevent double-start race condition.
     // Two threads calling StartMonitoringThreads() concurrently could both pass
@@ -2486,10 +2328,6 @@ void FileProtectionImpl::StartMonitoringThreads() {
     if (m_config.enableIntegrityMonitoring) {
         m_integrityThread = std::thread(&FileProtectionImpl::IntegrityMonitorThread, this);
     }
-
-    if (m_config.enableRansomwareProtection) {
-        m_ransomwareThread = std::thread(&FileProtectionImpl::RansomwareMonitorThread, this);
-    }
 }
 
 void FileProtectionImpl::StopMonitoringThreads() {
@@ -2497,10 +2335,6 @@ void FileProtectionImpl::StopMonitoringThreads() {
 
     if (m_integrityThread.joinable()) {
         m_integrityThread.join();
-    }
-
-    if (m_ransomwareThread.joinable()) {
-        m_ransomwareThread.join();
     }
 }
 
@@ -2560,48 +2394,6 @@ void FileProtectionImpl::RecordEvent(const FileProtectionEvent& event) {
 
     auto ns = event.timestamp.time_since_epoch().count();
     m_stats.lastEventTimeNs.store(static_cast<uint64_t>(ns), std::memory_order_relaxed);
-}
-
-void FileProtectionImpl::TrackFileModification(std::wstring_view path, uint32_t processId) {
-    std::unique_lock lock(m_mutex);
-
-    // MED-01 FIX: Cap tracked PIDs to prevent unbounded memory growth (DoS vector).
-    // Attacker could spawn thousands of PIDs to exhaust agent memory.
-    if (m_modificationTracking.size() >= MAX_TRACKED_PIDS &&
-        m_modificationTracking.find(processId) == m_modificationTracking.end()) {
-        // Evict the entry with the oldest last-access time.
-        // If all entries have empty vectors, just evict the first one.
-        auto oldest = m_modificationTracking.begin();
-        bool foundNonEmpty = false;
-        for (auto it = m_modificationTracking.begin(); it != m_modificationTracking.end(); ++it) {
-            if (it->second.empty()) continue;
-            if (!foundNonEmpty || it->second.back().first < oldest->second.back().first) {
-                oldest = it;
-                foundNonEmpty = true;
-            }
-        }
-        m_modificationTracking.erase(oldest);
-    }
-
-    auto& entries = m_modificationTracking[processId];
-
-    // Cap per-PID entries too
-    if (entries.size() >= MAX_MODS_PER_PID) {
-        entries.erase(entries.begin());
-    }
-
-    entries.emplace_back(Clock::now(), std::wstring(path));
-}
-
-[[nodiscard]] bool FileProtectionImpl::DetectRansomwareBehavior(uint32_t processId) {
-    std::shared_lock lock(m_mutex);
-
-    auto it = m_modificationTracking.find(processId);
-    if (it == m_modificationTracking.end()) {
-        return false;
-    }
-
-    return it->second.size() >= FileProtectionConstants::RANSOMWARE_MODIFICATION_THRESHOLD;
 }
 
 // ============================================================================
@@ -2855,26 +2647,6 @@ void FileProtection::CleanupOldBackups() {
 
 [[nodiscard]] bool FileProtection::SetBackupStoragePath(std::wstring_view path) {
     return m_impl->SetBackupStoragePath(path);
-}
-
-[[nodiscard]] bool FileProtection::EnableRansomwareProtection() {
-    return m_impl->EnableRansomwareProtection();
-}
-
-void FileProtection::DisableRansomwareProtection(std::string_view authorizationToken) {
-    m_impl->DisableRansomwareProtection(authorizationToken);
-}
-
-[[nodiscard]] bool FileProtection::IsRansomwareProtectionEnabled() const {
-    return m_impl->IsRansomwareProtectionEnabled();
-}
-
-[[nodiscard]] std::vector<RansomwareDetection> FileProtection::GetRansomwareDetections() const {
-    return m_impl->GetRansomwareDetections();
-}
-
-void FileProtection::SetRansomwareCallback(RansomwareCallback callback) {
-    m_impl->SetRansomwareCallback(std::move(callback));
 }
 
 [[nodiscard]] bool FileProtection::AddToWhitelist(std::wstring_view processName,

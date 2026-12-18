@@ -546,7 +546,6 @@ public:
             Security::FileProtectionConfiguration fpConfig;
             fpConfig.mode = Security::FileProtectionMode::Protect;
             fpConfig.enableIntegrityMonitoring = true;
-            fpConfig.enableRansomwareProtection = true;
             fpConfig.enableSignatureValidation = true;
             if (!Security::FileProtection::Instance().Initialize(fpConfig)) {
                 SS_LOG_WARN(LOG_CATEGORY, L"Failed to initialize FileProtection");

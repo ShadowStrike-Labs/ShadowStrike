@@ -92,7 +92,6 @@ TEST(FileProtectionTests, StatisticsAndHelperNamesExposeStableContracts) {
     stats.totalProtectedDirectories = 2;
     stats.totalOperations = 90;
     stats.totalBlocked = 7;
-    stats.ransomwareDetections = 1;
     stats.filesRestored = 2;
 
     const json payload = ParseJson(stats.ToJson());

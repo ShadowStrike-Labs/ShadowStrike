@@ -79,12 +79,6 @@
  *    - Shadow copy integration
  *    - Restore point creation
  *
- * 8. RANSOMWARE PROTECTION
- *    - Encryption detection
- *    - Mass modification detection
- *    - Extension change monitoring
- *    - Entropy analysis
- *    - Honeypot file monitoring
  *
  * PROTECTED FILE CATEGORIES:
  * ==========================
@@ -228,24 +222,8 @@ namespace FileProtectionConstants {
     /// @brief Integrity check interval (milliseconds)
     inline constexpr uint32_t INTEGRITY_CHECK_INTERVAL_MS = 60000;
     
-    /// @brief Ransomware detection window (milliseconds)
-    inline constexpr uint32_t RANSOMWARE_DETECTION_WINDOW_MS = 5000;
-    
     /// @brief Minimum interval between file change alerts
     inline constexpr uint32_t CHANGE_ALERT_INTERVAL_MS = 1000;
-
-    // ========================================================================
-    // RANSOMWARE DETECTION
-    // ========================================================================
-    
-    /// @brief Modifications threshold for ransomware detection
-    inline constexpr uint32_t RANSOMWARE_MODIFICATION_THRESHOLD = 10;
-    
-    /// @brief Entropy threshold for encryption detection
-    inline constexpr double ENCRYPTION_ENTROPY_THRESHOLD = 7.5;
-    
-    /// @brief Maximum file extensions to track for ransomware
-    inline constexpr size_t MAX_EXTENSION_TRACKING = 1000;
 
     // ========================================================================
     // HASH SIZES
@@ -384,8 +362,6 @@ enum class FileProtectionEventType : uint32_t {
     FileDeleted             = 0x00000040,
     FileModified            = 0x00000080,
     FileRenamed             = 0x00000100,
-    RansomwareDetected      = 0x00000200,
-    MassModification        = 0x00000400,
     BackupCreated           = 0x00000800,
     FileRestored            = 0x00001000,
     
@@ -451,9 +427,6 @@ struct FileProtectionConfiguration {
     
     /// @brief Maximum backup versions
     uint32_t maxBackupVersions = FileProtectionConstants::MAX_BACKUP_VERSIONS;
-    
-    /// @brief Enable ransomware protection
-    bool enableRansomwareProtection = true;
     
     /// @brief Enable real-time monitoring
     bool enableRealTimeMonitoring = true;
@@ -683,41 +656,6 @@ struct FileBackup {
 };
 
 /**
- * @brief Ransomware detection info
- */
-struct RansomwareDetection {
-    /// @brief Detection timestamp
-    TimePoint timestamp = Clock::now();
-    
-    /// @brief Suspected process ID
-    uint32_t processId = 0;
-    
-    /// @brief Process name
-    std::wstring processName;
-    
-    /// @brief Process path
-    std::wstring processPath;
-    
-    /// @brief Number of modifications in window
-    uint32_t modificationCount = 0;
-    
-    /// @brief Affected files
-    std::vector<std::wstring> affectedFiles;
-    
-    /// @brief Changed extensions
-    std::vector<std::wstring> changedExtensions;
-    
-    /// @brief Average entropy of modified files
-    double averageEntropy = 0.0;
-    
-    /// @brief Detection confidence (0-100)
-    uint32_t confidence = 0;
-    
-    /// @brief Response taken
-    FileProtectionResponse responseTaken = FileProtectionResponse::None;
-};
-
-/**
  * @brief File protection statistics snapshot (copyable, no atomics).
  *        Public API always returns this by value — safe for cross-thread use.
  */
@@ -729,7 +667,6 @@ struct FileProtectionStatistics {
     uint64_t totalIntegrityChecks     = 0;
     uint64_t integrityViolations      = 0;
     uint64_t signatureViolations      = 0;
-    uint64_t ransomwareDetections     = 0;
     uint64_t backupsCreated           = 0;
     uint64_t filesRestored            = 0;
 
@@ -749,9 +686,6 @@ struct FileProtectionStatistics {
 /// @brief Callback for protection events
 using FileProtectionEventCallback = std::function<void(const FileProtectionEvent&)>;
 
-/// @brief Callback for ransomware detection
-using RansomwareCallback = std::function<void(const RansomwareDetection&)>;
-
 /// @brief Callback for integrity violations
 using FileIntegrityCallback = std::function<void(const ProtectedFile&)>;
 
@@ -764,7 +698,7 @@ using FileIntegrityCallback = std::function<void(const ProtectedFile&)>;
  * @brief Enterprise-grade file protection engine
  *
  * Provides comprehensive file protection including directory lockdown,
- * signature validation, integrity monitoring, and ransomware protection.
+ * signature validation and integrity monitoring.
  *
  * THREAD SAFETY: All public methods are thread-safe.
  *
@@ -774,7 +708,6 @@ using FileIntegrityCallback = std::function<void(const ProtectedFile&)>;
  *     
  *     FileProtectionConfiguration config;
  *     config.mode = FileProtectionMode::Protect;
- *     config.enableRansomwareProtection = true;
  *     
  *     if (!fileProtection.Initialize(config)) {
  *         LOG_ERROR("Failed to initialize file protection");
@@ -1034,35 +967,6 @@ public:
      * @brief Set backup storage path
      */
     [[nodiscard]] bool SetBackupStoragePath(std::wstring_view path);
-    
-    // ========================================================================
-    // RANSOMWARE PROTECTION
-    // ========================================================================
-    
-    /**
-     * @brief Enable ransomware protection
-     */
-    [[nodiscard]] bool EnableRansomwareProtection();
-    
-    /**
-     * @brief Disable ransomware protection
-     */
-    void DisableRansomwareProtection(std::string_view authorizationToken);
-    
-    /**
-     * @brief Check if ransomware protection is enabled
-     */
-    [[nodiscard]] bool IsRansomwareProtectionEnabled() const;
-    
-    /**
-     * @brief Get ransomware detections
-     */
-    [[nodiscard]] std::vector<RansomwareDetection> GetRansomwareDetections() const;
-    
-    /**
-     * @brief Set ransomware callback
-     */
-    void SetRansomwareCallback(RansomwareCallback callback);
     
     // ========================================================================
     // WHITELIST MANAGEMENT
