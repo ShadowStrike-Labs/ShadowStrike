@@ -33,7 +33,6 @@
  * - Thread-safe singleton with PIMPL pattern
  * - Polling-based integrity monitoring (user-mode)
  * - Snapshot-based rollback capability
- * - Process whitelist management
  * - Comprehensive statistics tracking
  * - JSON serialization for diagnostics
  *
@@ -53,7 +52,6 @@
 #include "../Communication/IPCManager.hpp"
 #include "../Communication/AlertSystem.hpp"
 #include "../Communication/TelemetryCollector.hpp"
-#include "DigitalSignatureValidator.hpp"
 #include "ProductExecutables.hpp"
 
 #include <algorithm>
@@ -301,18 +299,6 @@ public:
                 !AddProtectedKeyInternal(keyPath, KeyProtectionType::Full, true)) {
                 SS_LOG_WARN(LOG_CATEGORY, L"Failed to add default protected key: %ls", keyPath.c_str());
             }
-        }
-
-        // Initialize whitelisted processes
-        for (const auto& process : config.whitelistedProcesses) {
-            m_whitelistedProcesses.insert(process);
-        }
-
-        // Add the product's own executables to the whitelist. A name only nominates a
-        // process; IsProcessWhitelisted also requires the image to live in our install
-        // directory and carry a valid signature.
-        for (const auto executable : ProductExecutables::kNames) {
-            m_whitelistedProcesses.insert(std::wstring(executable));
         }
 
         // Start monitoring if enabled
@@ -1405,60 +1391,6 @@ public:
     }
 
     // ========================================================================
-    // WHITELIST MANAGEMENT
-    // ========================================================================
-
-    [[nodiscard]] bool AddToWhitelist(std::wstring_view processName,
-                                      std::string_view authorizationToken) {
-        if (!VerifyAuthToken(authorizationToken)) {
-            return false;
-        }
-
-        std::unique_lock lock(m_mutex);
-        m_whitelistedProcesses.insert(std::wstring(processName));
-        SS_LOG_INFO(LOG_CATEGORY, L"Process added to whitelist: %ls",
-            std::wstring(processName).c_str());
-        return true;
-    }
-
-    [[nodiscard]] bool RemoveFromWhitelist(std::wstring_view processName,
-                                           std::string_view authorizationToken) {
-        if (!VerifyAuthToken(authorizationToken)) {
-            return false;
-        }
-
-        std::unique_lock lock(m_mutex);
-        const auto erased = m_whitelistedProcesses.erase(std::wstring(processName));
-        if (erased > 0) {
-            SS_LOG_INFO(LOG_CATEGORY, L"Process removed from whitelist: %ls",
-                std::wstring(processName).c_str());
-        }
-        return erased > 0;
-    }
-
-    [[nodiscard]] bool IsWhitelisted(std::wstring_view processName) const {
-        std::shared_lock lock(m_mutex);
-        for (const auto& whitelisted : m_whitelistedProcesses) {
-            if (Utils::StringUtils::IEquals(processName, whitelisted)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool IsWhitelisted(uint32_t processId) const {
-        // The full identity test, not the name alone: answering by name told a caller
-        // that any process renamed to a whitelisted name was trusted.
-        return IsProcessWhitelisted(processId);
-    }
-
-    [[nodiscard]] std::vector<std::wstring> GetWhitelistedProcesses() const {
-        std::shared_lock lock(m_mutex);
-        return std::vector<std::wstring>(m_whitelistedProcesses.begin(),
-                                         m_whitelistedProcesses.end());
-    }
-
-    // ========================================================================
     // CALLBACKS
     // ========================================================================
 
@@ -1569,7 +1501,6 @@ public:
             std::shared_lock lock(m_mutex);
             json << "  \"protectedKeysCount\": " << m_protectedKeys.size() << ",\n";
             json << "  \"protectedValuesCount\": " << m_protectedValues.size() << ",\n";
-            json << "  \"whitelistedProcessesCount\": " << m_whitelistedProcesses.size() << ",\n";
             json << "  \"snapshotsCount\": " << m_snapshots.size() << "\n";
         }
 
@@ -1940,62 +1871,6 @@ private:
             pv.expectedHash = pv.currentHash;
         }
 
-        return true;
-    }
-
-    [[nodiscard]] bool IsProcessWhitelisted(uint32_t processId) const {
-        const auto processInfo = GetProcessInfoFromPid(processId);
-        if (processInfo.first.empty()) {
-            return false;
-        }
-
-        // Check whitelist under shared lock, copy match result before unlock
-        bool nameMatched = false;
-        {
-            std::shared_lock lock(m_mutex);
-            for (const auto& whitelisted : m_whitelistedProcesses) {
-                if (Utils::StringUtils::IEquals(processInfo.first, whitelisted)) {
-                    nameMatched = true;
-                    break;
-                }
-            }
-        }
-        // Lock released here by RAII — safe for I/O below
-
-        if (!nameMatched) {
-            return false;
-        }
-
-        // A product name is only ours when the image runs from our install directory.
-        // A valid signature alone proves nothing about who the process is: a renamed
-        // copy of any signed binary - reg.exe included - carries one, and until this
-        // check it bypassed every protected key.
-        if (ProductExecutables::IsProductName(processInfo.first) &&
-            !ProductExecutables::IsInsideInstallDirectory(processInfo.second)) {
-            SS_LOG_WARN(LOG_CATEGORY,
-                L"Whitelist bypass attempt: process '%ls' (PID %u) uses a product name outside the install directory",
-                processInfo.second.c_str(), processId);
-            return false;
-        }
-
-        // Verify code signature to prevent whitelist bypass via name spoofing.
-        // An attacker can rename any executable to match a whitelisted name;
-        // without signature verification this would bypass all registry protection.
-        try {
-            auto& validator = Security::DigitalSignatureValidator::Instance();
-            auto sigInfo = validator.VerifyFile(processInfo.second);
-            if (!sigInfo.isValid) {
-                SS_LOG_WARN(LOG_CATEGORY,
-                    L"Whitelist bypass attempt: process '%ls' (PID %u) matches name but has invalid signature",
-                    processInfo.second.c_str(), processId);
-                return false;
-            }
-        } catch (...) {
-            SS_LOG_WARN(LOG_CATEGORY,
-                L"Signature verification failed for whitelisted process '%ls' (PID %u), denying whitelist",
-                processInfo.second.c_str(), processId);
-            return false;
-        }
         return true;
     }
 
@@ -2531,7 +2406,6 @@ private:
     std::unordered_map<std::wstring, ProtectedKey> m_protectedKeys;
     std::unordered_map<std::wstring, ProtectedValue> m_protectedValues;
     std::unordered_map<std::wstring, std::vector<KeySnapshot>> m_snapshots;
-    std::unordered_set<std::wstring> m_whitelistedProcesses;
 
     // Callbacks
     std::unordered_map<uint64_t, RegistryEventCallback> m_eventCallbacks;
@@ -2743,28 +2617,6 @@ bool RegistryProtection::RollbackValue(std::wstring_view keyPath, std::wstring_v
 
 void RegistryProtection::CleanupOldSnapshots() {
     m_impl->CleanupOldSnapshots();
-}
-
-bool RegistryProtection::AddToWhitelist(std::wstring_view processName,
-                                        std::string_view authorizationToken) {
-    return m_impl->AddToWhitelist(processName, authorizationToken);
-}
-
-bool RegistryProtection::RemoveFromWhitelist(std::wstring_view processName,
-                                             std::string_view authorizationToken) {
-    return m_impl->RemoveFromWhitelist(processName, authorizationToken);
-}
-
-bool RegistryProtection::IsWhitelisted(std::wstring_view processName) const {
-    return m_impl->IsWhitelisted(processName);
-}
-
-bool RegistryProtection::IsWhitelisted(uint32_t processId) const {
-    return m_impl->IsWhitelisted(processId);
-}
-
-std::vector<std::wstring> RegistryProtection::GetWhitelistedProcesses() const {
-    return m_impl->GetWhitelistedProcesses();
 }
 
 uint64_t RegistryProtection::RegisterEventCallback(RegistryEventCallback callback) {

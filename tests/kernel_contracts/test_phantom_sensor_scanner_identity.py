@@ -29562,13 +29562,13 @@ class ProductExecutablesAreOneListTests(unittest.TestCase):
             for ghost in ("ShadowStrikeUI.exe", "ShadowStrikeUpdater.exe"):
                 self.assertNotIn(ghost, source, "%s names %s, which is not installed" % (path.name, ghost))
 
-    def test_registry_protection_guards_and_whitelists_from_the_list(self):
+    def test_registry_protection_guards_from_the_list(self):
         source = strip_c_comments(read_source(REGISTRY_PROTECTION_CPP_PATH))
         init = source[source.index("bool Initialize(const RegistryProtectionConfiguration& config)"):]
         init = init[:init.index("void Shutdown(")]
-        self.assertGreaterEqual(init.count("ProductExecutables::kNames"), 2,
-                                "Initialize no longer protects the IFEO key and whitelists the name of "
-                                "every product executable from the shared list")
+        self.assertGreaterEqual(init.count("ProductExecutables::kNames"), 1,
+                                "Initialize no longer protects the IFEO key of every product "
+                                "executable from the shared list")
         self.assertIn("ImageExecutionOptionsKeyFor(executable)", init)
         self.assertIn("ProductExecutables::kNames", extract_c_function(source, "ProtectIFEOKeys"))
         process = strip_c_comments(read_source(self.PROCESS_PROTECTION))
@@ -29579,18 +29579,20 @@ class ProductExecutablesAreOneListTests(unittest.TestCase):
         self.assertIn("ProductExecutables::IsInsideInstallDirectory(imagePath)", component)
 
     def test_a_product_name_is_trusted_only_from_the_install_directory(self):
-        source = strip_c_comments(read_source(REGISTRY_PROTECTION_CPP_PATH))
-        body = extract_c_function(source, "IsProcessWhitelisted")
-        location = body.find("ProductExecutables::IsInsideInstallDirectory(processInfo.second)")
+        # RegistryProtection's whitelist, which applied this rule, lost its only reader
+        # with the FilterOperation gate (task 163) and was removed (task 399).
+        # ProcessProtection is where a product name is still trusted.
+        process = strip_c_comments(read_source(self.PROCESS_PROTECTION))
+        component = extract_c_function(process, "ProcessProtectionImpl::IsShadowStrikeComponent")
+        name = component.find("ProductExecutables::IsProductName(processName)")
+        location = component.find("ProductExecutables::IsInsideInstallDirectory(imagePath)")
+        self.assertNotEqual(-1, name)
         self.assertNotEqual(-1, location,
-                            "the whitelist no longer requires a product name to run from the install "
-                            "directory, so any renamed signed binary is trusted again")
-        self.assertLess(location, body.index("VerifyFile("),
-                        "the location check must decide before the signature check can accept")
-        match = re.search(r"bool IsWhitelisted\(uint32_t processId\) const \{(.*?)\n    \}", source, re.S)
-        self.assertIsNotNone(match, "IsWhitelisted(uint32_t) is gone")
-        self.assertIn("return IsProcessWhitelisted(processId);", match.group(1),
-                      "the public PID query answers by name alone again")
+                            "a product name no longer has to run from the install directory, so "
+                            "any renamed signed binary is trusted again")
+        self.assertNotIn("IsProcessWhitelisted",
+                         strip_c_comments(read_source(REGISTRY_PROTECTION_CPP_PATH)),
+                         "RegistryProtection has a whitelist again, and no decision reads it")
 
 
 class RegistryKeyPathFoldsTheWholeSubkeyTests(unittest.TestCase):

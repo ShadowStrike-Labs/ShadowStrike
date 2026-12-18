@@ -4,7 +4,6 @@
 #include <nlohmann/json.hpp>
 #include "../../../src/PhantomCore/SelfProtection/RegistryProtection.hpp"
 #include "../../../src/PhantomCore/SelfProtection/ProductExecutables.hpp"
-#include "../../../src/PhantomCore/SelfProtection/DigitalSignatureValidator.hpp"
 
 #include <array>
 #include <filesystem>
@@ -195,56 +194,11 @@ private:
     static inline int s_counter = 0;
 };
 
-// A renamed copy of a Microsoft-signed binary, running. waitfor.exe waits for a signal
-// that never comes, so the process stays alive until the destructor ends it.
-class RunningCopy {
-public:
-    RunningCopy(const std::filesystem::path& directory, const std::wstring& fileName) : dir(directory) {
-        std::filesystem::create_directories(dir);
-        image = dir / fileName;
-        wchar_t system[MAX_PATH]{};
-        const UINT length = ::GetSystemDirectoryW(system, MAX_PATH);
-        source = std::filesystem::path(std::wstring(system, length)) / L"waitfor.exe";
-        std::error_code ec;
-        std::filesystem::copy_file(source, image, std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) {
-            return;
-        }
-        std::wstring commandLine = L"\"" + image.wstring() + L"\" /t 120 ShadowStrikeRegistryProtectionTest" +
-                                   std::to_wstring(::GetCurrentProcessId());
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        if (::CreateProcessW(image.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                             nullptr, nullptr, &si, &pi)) {
-            ::CloseHandle(pi.hThread);
-            pi.hThread = nullptr;
-        }
-    }
-    ~RunningCopy() {
-        if (pi.hProcess) {
-            ::TerminateProcess(pi.hProcess, 0);
-            ::WaitForSingleObject(pi.hProcess, 5000);
-            ::CloseHandle(pi.hProcess);
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-    bool Running() const { return pi.hProcess != nullptr; }
-    uint32_t Pid() const { return pi.dwProcessId; }
-
-    std::filesystem::path dir;
-    std::filesystem::path source;
-    std::filesystem::path image;
-    PROCESS_INFORMATION pi{};
-};
-
 class RegistryProtectionLiveTest : public ::testing::Test {
 protected:
     static RegistryProtection& Module() { return RegistryProtection::Instance(); }
 
     static void SetUpTestSuite() {
-        s_validatorReady = ShadowStrike::Security::DigitalSignatureValidator::Instance().Initialize() ||
-                           ShadowStrike::Security::DigitalSignatureValidator::Instance().IsInitialized();
         RegistryProtectionConfiguration config =
             RegistryProtectionConfiguration::FromMode(RegistryProtectionMode::Protect);
         config.enableKernelCallbacks = false;
@@ -263,11 +217,9 @@ protected:
 
     void SetUp() override {
         ASSERT_TRUE(s_initialized) << "RegistryProtection did not initialise";
-        ASSERT_TRUE(s_validatorReady) << "DigitalSignatureValidator did not initialise";
     }
 
     static inline bool s_initialized = false;
-    static inline bool s_validatorReady = false;
 };
 
 // Task 346: the IFEO guard named ShadowStrikeUI.exe and ShadowStrikeUpdater.exe, which the
@@ -280,29 +232,6 @@ TEST_F(RegistryProtectionLiveTest, EveryInstalledExecutableHasItsImageExecutionO
     EXPECT_FALSE(Module().IsKeyProtected(RegistryProtection::ImageExecutionOptionsKeyFor(L"ShadowStrikeUI.exe")));
     EXPECT_FALSE(
         Module().IsKeyProtected(RegistryProtection::ImageExecutionOptionsKeyFor(L"ShadowStrikeUpdater.exe")));
-}
-
-TEST_F(RegistryProtectionLiveTest, ARenamedSignedBinaryOutsideTheInstallDirectoryIsNotWhitelisted) {
-    RunningCopy impostor(std::filesystem::temp_directory_path() /
-                             (L"ss_regprot_" + std::to_wstring(::GetCurrentProcessId())),
-                         L"ShadowStrikePhantomService.exe");
-    ASSERT_TRUE(impostor.Running());
-    // The premise: the copy carries a valid signature, which is all the whitelist used to ask.
-    ASSERT_TRUE(ShadowStrike::Security::DigitalSignatureValidator::Instance().VerifyFile(impostor.image.wstring())
-                    .isValid)
-        << "a copy of waitfor.exe no longer verifies, so this case no longer tests the bypass";
-
-    EXPECT_FALSE(Module().IsWhitelisted(impostor.Pid()));
-}
-
-TEST_F(RegistryProtectionLiveTest, TheSameImageInsideTheInstallDirectoryIsWhitelisted) {
-    ASSERT_FALSE(ProductExecutables::InstallDirectory().empty());
-    RunningCopy component(std::filesystem::path(ProductExecutables::InstallDirectory()) /
-                              (L"ss_regprot_" + std::to_wstring(::GetCurrentProcessId())),
-                          L"ShadowStrikePhantomService.exe");
-    ASSERT_TRUE(component.Running());
-
-    EXPECT_TRUE(Module().IsWhitelisted(component.Pid()));
 }
 
 // Task 347: abbreviating the root moved the separator, and the subkey was folded from the
@@ -323,6 +252,23 @@ TEST_F(RegistryProtectionLiveTest, AProtectedKeyIsRecognisedUnderTheLongRootName
     std::wstring upper = L"HKEY_CURRENT_USER\\" + key.subKey;
     std::transform(upper.begin(), upper.end(), upper.begin(), ::towupper);
     EXPECT_TRUE(Module().IsKeyProtected(upper));
+}
+
+// A product name is ours only when the image runs from the install directory: a
+// renamed copy of any signed binary carries a valid signature too (task 346). The rule
+// lives here and ProcessProtectionImpl::IsShadowStrikeComponent applies it.
+TEST(ProductExecutablesTests, AProductNameCountsOnlyInsideTheInstallDirectory) {
+    const std::wstring install = ProductExecutables::InstallDirectory();
+    ASSERT_FALSE(install.empty());
+    const std::filesystem::path inside = std::filesystem::path(install) / L"ShadowStrikePhantomService.exe";
+    const std::filesystem::path outside = std::filesystem::temp_directory_path() /
+                                          (L"ss_regprot_" + std::to_wstring(::GetCurrentProcessId())) /
+                                          L"ShadowStrikePhantomService.exe";
+
+    EXPECT_TRUE(ProductExecutables::IsProductName(L"ShadowStrikePhantomService.exe"));
+    EXPECT_TRUE(ProductExecutables::IsInsideInstallDirectory(inside.wstring()));
+    EXPECT_FALSE(ProductExecutables::IsInsideInstallDirectory(outside.wstring()))
+        << "a product name outside the install directory would be trusted again";
 }
 
 TEST(ProductExecutablesTests, DirectoryContainmentRequiresTheSeparator) {

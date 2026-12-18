@@ -461,9 +461,6 @@ struct RegistryProtectionConfiguration {
     /// @brief Protected key paths
     std::vector<std::wstring> protectedKeys;
     
-    /// @brief Whitelisted processes
-    std::vector<std::wstring> whitelistedProcesses;
-    
     /// @brief Verbose logging
     bool verboseLogging = false;
     
@@ -987,37 +984,6 @@ public:
      * @brief Delete old snapshots
      */
     void CleanupOldSnapshots();
-    
-    // ========================================================================
-    // WHITELIST MANAGEMENT
-    // ========================================================================
-    
-    /**
-     * @brief Add process to whitelist
-     */
-    [[nodiscard]] bool AddToWhitelist(std::wstring_view processName,
-                                      std::string_view authorizationToken);
-    
-    /**
-     * @brief Remove process from whitelist
-     */
-    [[nodiscard]] bool RemoveFromWhitelist(std::wstring_view processName,
-                                           std::string_view authorizationToken);
-    
-    /**
-     * @brief Check if process is whitelisted
-     */
-    [[nodiscard]] bool IsWhitelisted(std::wstring_view processName) const;
-    
-    /**
-     * @brief Check if process ID is whitelisted
-     */
-    [[nodiscard]] bool IsWhitelisted(uint32_t processId) const;
-    
-    /**
-     * @brief Get all whitelisted processes
-     */
-    [[nodiscard]] std::vector<std::wstring> GetWhitelistedProcesses() const;
     
     // ========================================================================
     // CALLBACKS

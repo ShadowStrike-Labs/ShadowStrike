@@ -20,6 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FP_CPP = ROOT / "src/PhantomCore/SelfProtection/FileProtection.cpp"
 FP_HPP = ROOT / "src/PhantomCore/SelfProtection/FileProtection.hpp"
+RP_CPP = ROOT / "src/PhantomCore/SelfProtection/RegistryProtection.cpp"
+RP_HPP = ROOT / "src/PhantomCore/SelfProtection/RegistryProtection.hpp"
+PROCESS_PROTECTION = ROOT / "src/PhantomCore/SelfProtection/ProcessProtection.cpp"
+REGISTRY_CALLBACK = ROOT / "PhantomSensor/PhantomSensor/Callbacks/Registry/RegistryCallback.c"
 SERVICE = ROOT / "src/PhantomCore/Service/AntivirusService.cpp"
 PRECREATE = ROOT / "PhantomSensor/PhantomSensor/Callbacks/FileSystem/PreCreate.c"
 
@@ -82,6 +86,34 @@ class FileProtectionKeepsNoNameWhitelist(unittest.TestCase):
         self.assertRegex(precreate,
                          r"if\s*\(\s*ShadowStrikeIsProcessProtected\s*\(\s*RequestorPid\s*,\s*NULL\s*\)\s*\)",
                          "PreCreate no longer recognises the product's protected processes")
+
+
+class RegistryProtectionKeepsNoNameWhitelist(unittest.TestCase):
+    """RegistryProtection's whitelist (with the install-directory identity check of task
+    346) was read only by the FilterOperation gate removed in task 163, and by the public
+    IsWhitelisted that only its tests called. The kernel decides protected-key writes
+    itself (ShadowStrikeShouldBlockRegistryAccess). The identity rule stays where a
+    product name is still trusted: ProcessProtectionImpl::IsShadowStrikeComponent."""
+
+    def test_no_whitelist_api_or_state_remains(self):
+        source = read(RP_CPP) + read(RP_HPP)
+        for name in ("AddToWhitelist", "RemoveFromWhitelist", "IsWhitelisted", "IsProcessWhitelisted",
+                     "GetWhitelistedProcesses", "m_whitelistedProcesses", "whitelistedProcesses"):
+            self.assertNotIn(name, source,
+                             "RegistryProtection has a process whitelist again, and no decision "
+                             "reads it")
+
+    def test_the_kernel_decides_protected_key_writes(self):
+        self.assertIn("ShadowStrikeShouldBlockRegistryAccess(", read(REGISTRY_CALLBACK),
+                      "the registry callback no longer blocks writes to protected keys itself")
+
+    def test_the_identity_rule_stays_where_a_product_name_is_trusted(self):
+        process = read(PROCESS_PROTECTION)
+        start = process.find("bool ProcessProtectionImpl::IsShadowStrikeComponent(")
+        self.assertGreater(start, 0, "ProcessProtectionImpl::IsShadowStrikeComponent is gone")
+        body = process[start:process.find("\n}\n", start)]
+        self.assertIn("ProductExecutables::IsInsideInstallDirectory(imagePath)", body,
+                      "a product name no longer has to run from the install directory")
 
 
 if __name__ == "__main__":
