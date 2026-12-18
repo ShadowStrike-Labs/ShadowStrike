@@ -567,7 +567,9 @@ struct ThreatFeedConfig {
     /// @brief Create PhishTank feed config (phishing URLs, optional free API key)
     [[nodiscard]] static ThreatFeedConfig CreatePhishTank(const std::string& apiKey = "");
     
-    /// @brief Create Botvrij.eu OSINT feed config (MISP-format IOCs, no auth)
+    /// @brief Create the Botvrij.eu OSINT feed config: SHA-256 file hashes, no auth.
+    /// Botvrij.eu's terms forbid reselling its data, on its own or as part of a larger
+    /// package: only a product that is given away may register it (task 398).
     [[nodiscard]] static ThreatFeedConfig CreateBotvrij();
     
     /// @brief Create MISP feed config

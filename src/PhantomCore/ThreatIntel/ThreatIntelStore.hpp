@@ -1029,6 +1029,19 @@ public:
      *       reputation with no data while nothing reports an error.
      */
     uint32_t RegisterCredentialedFeeds() noexcept;
+
+    /**
+     * @brief Register one feed built by a ThreatFeedConfig factory.
+     *
+     * For a feed a product adds to the ones RegisterDefaultFeeds registers (see
+     * ProductExtensions). The factory's endpoint, parser and default reputation reach
+     * the feed manager unchanged, as they do for the default feeds; FeedConfiguration
+     * would describe the feed a second time and lose them (task 259). When feed updates
+     * are already running, the feed's first sync is scheduled at once.
+     *
+     * @return true when the feed manager accepted the feed.
+     */
+    [[nodiscard]] bool RegisterFeed(const ThreatFeedConfig& config) noexcept;
     
     // =========================================================================
     // IOC Lookups

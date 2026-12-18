@@ -184,6 +184,7 @@
   </ImportGroup>
   <ItemGroup>
     <ClCompile Include="src\Products\Community\PhantomHome\HomeProductEntry.cpp" />
+    <ClCompile Include="src\Products\Community\PhantomHome\ThreatIntel\HomeThreatFeeds.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Backup\BackupWiring.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Banking\wiring\BankingTrojanDetectorWiring.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Banking\wiring\SecureBrowserWiring.cpp" />

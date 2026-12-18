@@ -39,6 +39,7 @@
 
 #include "HomeProductOrchestrator.hpp"
 #include "Config/HomeConfigRegistration.hpp"
+#include "ThreatIntel/HomeThreatFeeds.hpp"
 
 #include "../../../PhantomCore/Service/ProductExtensions.hpp"
 #include "../../../PhantomCore/Utils/Logger.hpp"
@@ -109,7 +110,12 @@ struct HomeProductRegistrar final {
                     // Foundation-phase bridge (ApplyProtectionPolicies) ran
                     // earlier, before the engine existed, so settings that live
                     // in ScanEngine's EngineConfig are applied from here.
+                    //
+                    // The feeds only a free product may use are added here too, to
+                    // the ones the engine registered and started. Registration logs
+                    // its own outcome and does not decide this hook's result.
                     try {
+                        (void)ShadowStrike::Products::Home::ThreatIntel::RegisterHomeFeeds();
                         namespace Cfg = ShadowStrike::Products::PhantomHome::Config;
                         return Cfg::ApplyEngineConfigPolicies();
                     } catch (const std::exception& e) {

@@ -776,6 +776,7 @@
     <ClCompile Include="src\Products\Community\PhantomHome\HomeProductOrchestrator.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\ModeThresholds.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\HomeProductEntry.cpp" />
+    <ClCompile Include="src\Products\Community\PhantomHome\ThreatIntel\HomeThreatFeeds.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Backup\BackupWiring.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Banking\wiring\BankingTrojanDetectorWiring.cpp" />
     <ClCompile Include="src\Products\Community\PhantomHome\Banking\wiring\SecureBrowserWiring.cpp" />
@@ -1968,6 +1969,7 @@
     <ClInclude Include="src\Products\Community\PhantomHome\Privacy\PrivacyCleaner.hpp" />
     <ClInclude Include="src\Products\Community\PhantomHome\Privacy\WebcamProtector.hpp" />
     <ClInclude Include="src\Products\Community\PhantomHome\ThreatIntel\ThreatIntelManager.hpp" />
+    <ClInclude Include="src\Products\Community\PhantomHome\ThreatIntel\HomeThreatFeeds.hpp" />
     <ClInclude Include="src\Products\Community\PhantomHome\USB_Protection\BadUSBDetector.hpp" />
     <ClInclude Include="src\Products\Community\PhantomHome\USB_Protection\DeviceControlManager.hpp" />
     <ClInclude Include="src\Products\Community\PhantomHome\USB_Protection\USBAutorunBlocker.hpp" />

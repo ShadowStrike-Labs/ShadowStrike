@@ -898,29 +898,33 @@ ThreatFeedConfig ThreatFeedConfig::CreateBotvrij() {
     
     config.feedId = "botvrij-osint";
     config.name = "Botvrij.eu OSINT";
-    config.description = "Dutch OSINT threat intel feed (hash blocklist)";
+    config.description = "SHA-256 hashes of files named in public threat reports (Botvrij.eu)";
     config.protocol = FeedProtocol::CSV_HTTP;
     config.priority = FeedPriority::Low;
     
-    // Botvrij.eu publishes MISP-format JSON event feeds
+    // The SHA-256 list Botvrij.eu exports from its OSINT MISP events, one hash per line,
+    // regenerated daily. The /data/feed-osint/hashes.txt this factory once named answers
+    // 404.
     config.endpoint.baseUrl = "https://www.botvrij.eu";
-    config.endpoint.path = "/data/feed-osint/hashes.txt";
+    config.endpoint.path = "/data/misp.sha256.ADMIN.txt";
     config.endpoint.method = "GET";
     
     config.auth.method = AuthMethod::None;
     
     config.rateLimit.requestsPerMinute = 5;
     
-    // hashes.txt is a plain-text hash list (one hash per line, SHA256/MD5 mixed)
-    // '\0' sentinel: no field splitting, whole line is field[0]
+    // '\0' sentinel: no field splitting, the whole line is field[0]
     config.parser.csvDelimiter = '\0';
     config.parser.csvHasHeader = false;
     config.parser.csvValueColumn = 0;
     config.parser.trimWhitespace = true;
     config.parser.skipInvalid = true;
     
-    config.syncIntervalSeconds = 7200;  // 2 hours (updated periodically)
+    config.syncIntervalSeconds = 43200;  // 12 hours; the list changes once a day
     config.defaultConfidence = ConfidenceLevel::Medium;
+    // SUSPICIOUS, NOT MALICIOUS. Botvrij.eu advises against blocking on its lists alone,
+    // because they are drawn from public reports: use them to raise an alert, then
+    // investigate. A Suspicious match is reported and blocks only at BLOCK_SUSPICIOUS.
     config.defaultReputation = ReputationLevel::Suspicious;
     config.allowedTypes = { IOCType::FileHash };
     config.defaultTags = { "osint", "botvrij" };

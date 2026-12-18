@@ -484,3 +484,69 @@ TEST(FeedAbuseIpdbSchedule, ScheduledSyncsLeaveRoomInTheFreeDailyBlacklistQuota)
     EXPECT_LT(86400u / cfg.syncIntervalSeconds, cfg.rateLimit.requestsPerDay)
         << "every request of the day is scheduled, so a failed sync has none left for its retry";
 }
+
+// ============================================================================
+// Botvrij.eu (task 398): the SHA-256 list it publishes, stored as Suspicious.
+// ============================================================================
+
+namespace {
+// The first two lines of https://www.botvrij.eu/data/misp.sha256.ADMIN.txt as served on
+// 2026-12-18: one lower-case SHA-256 per line, LF line ends, no header.
+constexpr const char* kBotvrijFirst = "6ea86b944c8b5a9b02adc7aac80e0f33217b28103b70153710c1f6da76e36081";
+constexpr const char* kBotvrijSecond = "71be8bb45dfe360ee6076ed34fde12a382fe9d7922bd11b179ca773be12fa54c";
+}  // namespace
+
+TEST(FeedBotvrij, ThePublishedSha256ListIsRequestedWithoutAKey) {
+    const auto cfg = ThreatFeedConfig::CreateBotvrij();
+    EXPECT_EQ("https://www.botvrij.eu/data/misp.sha256.ADMIN.txt", cfg.endpoint.GetFullUrl())
+        << "the hashes.txt the factory named answers 404";
+    EXPECT_EQ(AuthMethod::None, cfg.auth.method);
+    EXPECT_EQ(std::vector<IOCType>{IOCType::FileHash}, cfg.allowedTypes);
+}
+
+TEST(FeedBotvrij, AListedFileIsStoredAsSuspiciousNotMalicious) {
+    // Botvrij.eu advises against blocking on its lists alone. A Suspicious match is
+    // reported, and blocked only at BLOCK_SUSPICIOUS.
+    ScratchDir dir;
+    auto store = OpenStore(dir);
+    ASSERT_TRUE(store);
+    auto http = std::make_shared<ScriptedHttpClient>(
+        200, std::string(kBotvrijFirst) + "\n" + kBotvrijSecond + "\n");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    mgr->SetTargetStore(store);
+    const auto cfg = ThreatFeedConfig::CreateBotvrij();
+    ASSERT_TRUE(mgr->AddFeed(cfg));
+
+    const auto result = mgr->SyncFeed(cfg.feedId);
+    ASSERT_TRUE(result.success) << result.errorMessage;
+    EXPECT_EQ(2u, result.newIOCs);
+
+    const auto hit = store->LookupHash("SHA256", kBotvrijSecond);
+    ASSERT_TRUE(hit.found) << "a listed hash is not in the store";
+    EXPECT_EQ(ReputationLevel::Suspicious, hit.reputation);
+    EXPECT_FALSE(hit.IsMalicious()) << "a match would be convicted as malware";
+    EXPECT_TRUE(hit.IsSuspicious());
+    EXPECT_FALSE(store->LookupHash("SHA256", std::string(64, 'a')).found);
+
+    mgr.reset();
+    store->Shutdown();
+}
+
+TEST(FeedBotvrij, AFeedAProductRegistersOnceUpdatesRunIsScheduledSoon) {
+    ScratchDir dir;
+    auto store = OpenStore(dir);
+    ASSERT_TRUE(store);
+    ASSERT_GE(store->RegisterDefaultFeeds(), 2u);
+    store->StartFeedUpdates();
+
+    ASSERT_TRUE(store->RegisterFeed(ThreatFeedConfig::CreateBotvrij()));
+    const auto status = store->GetFeedStatus("botvrij-osint");
+    ASSERT_TRUE(status.has_value()) << "the feed was not registered";
+    const auto wait = std::chrono::duration_cast<std::chrono::seconds>(
+        status->nextUpdateTime - std::chrono::system_clock::now()).count();
+    EXPECT_GE(wait, 30) << "the feed was registered but its first sync never scheduled";
+    EXPECT_LE(wait, 125) << "the first sync of a feed added while updates run is " << wait << " s away";
+    EXPECT_FALSE(store->RegisterFeed(ThreatFeedConfig::CreateBotvrij())) << "registered twice";
+    store->Shutdown();
+}

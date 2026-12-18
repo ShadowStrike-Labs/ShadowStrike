@@ -1749,6 +1749,9 @@
     <ClCompile Include="src\Products\Community\PhantomHome\HomeProductEntry.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\Products\Community\PhantomHome\ThreatIntel\HomeThreatFeeds.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\Products\Community\PhantomHome\Backup\BackupWiring.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -3792,6 +3795,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\Products\Community\PhantomHome\ThreatIntel\ThreatIntelManager.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Products\Community\PhantomHome\ThreatIntel\HomeThreatFeeds.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\Products\Community\PhantomHome\UI\SystemTray.hpp">

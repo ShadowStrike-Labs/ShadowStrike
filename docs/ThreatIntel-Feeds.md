@@ -17,6 +17,20 @@ bakes a key in.
 These terms belong to the providers and can change. Check the current text before relying on
 this table for a commercial deployment.
 
+## Feeds that need no key
+
+| Feed | Indicators | Registered by | Interval | A match is |
+|---|---|---|---|---|
+| Feodo Tracker (abuse.ch) | botnet command-and-control IP addresses | every product | 2 hours | Malicious |
+| ET Open compromised IPs (Proofpoint) | IP addresses | every product | 6 hours | Suspicious |
+| Botvrij.eu OSINT | SHA-256 hashes of files named in public threat reports | the free Home product only | 12 hours | Suspicious |
+
+Botvrij.eu lets anyone use its data and forbids reselling it, "on its own or as part of a
+larger package" (botvrij.eu, terms of use). Only a product that is given away may register it,
+so the engine does not; the Home product does (`HomeThreatFeeds.cpp`). Its FAQ advises against
+blocking on its lists alone, because they come from public reports. A match is therefore
+Suspicious: it is reported, and blocked only in the BLOCK_SUSPICIOUS protection mode.
+
 ## How the product meets them
 
 - **Every installation supplies its own keys.** `FeedCredentials`

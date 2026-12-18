@@ -1181,6 +1181,27 @@ uint32_t ThreatIntelStore::RegisterCredentialedFeeds() noexcept {
     return registered;
 }
 
+bool ThreatIntelStore::RegisterFeed(const ThreatFeedConfig& config) noexcept {
+    if (!IsInitialized() || !m_impl->feedManager) {
+        Utils::Logger::Warn(
+            "[ThreatIntel] Feed '{}' not registered: the store is not open", config.feedId);
+        return false;
+    }
+    try {
+        if (m_impl->feedManager->AddFeed(config)) {
+            Utils::Logger::Info("[ThreatIntel] Registered feed '{}' ({}h interval)",
+                                config.feedId, config.syncIntervalSeconds / 3600);
+            return true;
+        }
+        Utils::Logger::Warn("[ThreatIntel] Could not register feed '{}'", config.feedId);
+    } catch (const std::exception& ex) {
+        Utils::Logger::Error("[ThreatIntel] Registering feed '{}' threw: {}", config.feedId, ex.what());
+    } catch (...) {
+        Utils::Logger::Error("[ThreatIntel] Registering feed '{}' threw", config.feedId);
+    }
+    return false;
+}
+
 void ThreatIntelStore::Shutdown() {
     if (!m_isInitialized.load(std::memory_order_acquire)) {
         return;
