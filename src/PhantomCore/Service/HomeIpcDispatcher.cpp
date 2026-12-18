@@ -1854,6 +1854,9 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
         auto& qm = QuarantineManager::Instance();
         bool  ok = false;
         std::optional<bool> restoreAllowed;
+        // Why a restore did not happen, in the protocol's terms: a wire code a
+        // client can branch on and the message QuarantineManager wrote for people.
+        std::optional<std::pair<std::string, std::string>> restoreFailure;
 
         const auto ParseEntryId = [&j]() -> std::optional<std::uint64_t> {
             if (const auto numericId = Field<std::uint64_t>(j, "id")) {
@@ -1905,6 +1908,8 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
                 SS_LOG_INFO(kLogCat,
                     L"QuarantineAction restore: entry %llu cannot be restored now: %ls",
                     static_cast<unsigned long long>(*id), precheck.message.c_str());
+                restoreFailure.emplace(ScanDetections::QuarantineOutcomeCode(precheck.status),
+                                       WideToNarrow(precheck.message));
             } else {
                 // THE ALLOW COMES FIRST. Without it the restored file was detected on
                 // its next access, blocked, and quarantined again by the deferred
@@ -1925,7 +1930,12 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
                         static_cast<unsigned long long>(*id));
                 }
 
-                ok = qm.RestoreFile(req).IsSuccess();
+                const RestoreResult restored = qm.RestoreFile(req);
+                ok = restored.IsSuccess();
+                if (!ok) {
+                    restoreFailure.emplace(ScanDetections::QuarantineOutcomeCode(restored.status),
+                                           WideToNarrow(restored.message));
+                }
 
                 const bool addedNow = allowance == ContentAllowance::Added ||
                                       allowance == ContentAllowance::AddedNotSaved;
@@ -1984,7 +1994,13 @@ void HomeIpcDispatcher::Install(ServiceCommunicator& svc) {
             // Tells the UI whether the restored file stays restored.
             resp["allowed"] = *restoreAllowed;
         }
-        if (!ok) {
+        if (restoreFailure) {
+            // The page shows this message. "Quarantine operation failed" was all a
+            // user saw before, whether the file was in use until a restart, the
+            // folder was gone, or a file already stood in its place.
+            resp["error"] = {{"code", restoreFailure->first},
+                             {"message", restoreFailure->second}};
+        } else if (!ok) {
             resp["error"] = {{"code","operation_failed"},
                              {"message","Quarantine operation failed"}};
         }

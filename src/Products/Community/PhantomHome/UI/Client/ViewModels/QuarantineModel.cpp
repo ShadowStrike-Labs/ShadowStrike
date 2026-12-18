@@ -221,6 +221,15 @@ void QuarantineModel::sendAction(const QString& id, const QString& action)
                 self->endRemoveRows();
             }
             emit self->actionCompleted(id, action);
+            // The file is back, but the service could not record it as allowed, so
+            // it can be detected and quarantined again; the user must know that.
+            if (action == QLatin1String("restore") &&
+                r.payload.value(QLatin1String("allowed")).toBool(true) == false) {
+                emit self->requestError(
+                    QStringLiteral("restored_not_allowed"),
+                    QStringLiteral("The file was restored, but it could not be marked as "
+                                   "allowed. It may be detected and quarantined again."));
+            }
         });
 }
 

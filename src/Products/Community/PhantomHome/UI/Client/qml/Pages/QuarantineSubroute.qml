@@ -17,6 +17,8 @@
  *     roles: itemId, name, path, threat, size, quarantinedAt, source
  *     Q_INVOKABLEs: refresh(), restore(id), deletePermanently(id), deleteAll()
  *     signals: actionCompleted(id, action), requestError(code, message)
+ *       requestError is shown above the list until the next request succeeds
+ *       or the user dismisses it.
  */
 
 import QtQuick
@@ -63,6 +65,9 @@ PageHost {
     /// "none" | "deleteAll" | "bulkDelete"
     property string _confirmAction: "none"
 
+    /// Why the last request did not do what was asked; empty when it did.
+    property string lastError: ""
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
@@ -102,6 +107,15 @@ PageHost {
         ignoreUnknownSignals: true
         function onActionCompleted(itemId, action) {
             root._clearSelection()
+            root.lastError = ""
+        }
+        // A restore that did not happen used to leave its row in place and say
+        // nothing - whether the file was in use until a restart, its folder was
+        // gone, or another file already stood where it belonged.
+        function onRequestError(code, message) {
+            root.lastError = message && message.length > 0
+                             ? message
+                             : qsTr("The quarantine request failed (%1).").arg(code)
         }
     }
 
@@ -132,11 +146,54 @@ PageHost {
             }
         }
 
+        // Why the last request did not do what was asked
+        Rectangle {
+            id:           errorBanner
+            x:            Theme.spacingL
+            width:        parent.width - Theme.spacingL * 2
+            height:       visible ? errorText.implicitHeight + Theme.spacingM * 2 : 0
+            visible:      root.lastError.length > 0
+            radius:       Theme.radiusMedium
+            color:        Qt.rgba(Theme.crit.r, Theme.crit.g, Theme.crit.b, 0.12)
+            border.color: Theme.crit
+            border.width: 1
+
+            Text {
+                id: errorText
+                anchors {
+                    left:           parent.left
+                    right:          dismissError.left
+                    margins:        Theme.spacingM
+                    verticalCenter: parent.verticalCenter
+                }
+                text:           root.lastError
+                color:          Theme.textPrimary
+                font.family:    Theme.fontFamily
+                font.pixelSize: Theme.fontSizeLabel
+                wrapMode:       Text.WordWrap
+            }
+
+            IconButton {
+                id:         dismissError
+                anchors {
+                    right:          parent.right
+                    rightMargin:    Theme.spacingS
+                    verticalCenter: parent.verticalCenter
+                }
+                iconSource: "qrc:/icons/close.svg"
+                tooltip:    qsTr("Dismiss")
+                onClicked:  root.lastError = ""
+            }
+
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: root.lastError
+        }
+
         // Quarantine list
         Item {
             id:     listHost
             width:  parent.width
-            height: parent.height - topBar.implicitHeight -
+            height: parent.height - topBar.implicitHeight - errorBanner.height -
                     (root._selectedCount > 0 ? bulkBar.height : 0)
 
             // Empty state
