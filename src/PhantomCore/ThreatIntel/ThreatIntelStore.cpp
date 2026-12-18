@@ -479,6 +479,20 @@ public:
     std::atomic<uint64_t> periodicFlushCount{0};   // observable for the 382 test
 
     // ========================================================================
+    // Feed sync history (task 413)
+    // ========================================================================
+    std::wstring feedStatePath;                    // <database>.feedstate.json
+    std::string databaseId;                        // header databaseUuid, hex
+    std::mutex feedStateMutex;                     // serializes the writes below
+    std::string lastWrittenFeedState;              // guarded by feedStateMutex
+    bool feedStateWriteFailing = false;            // guarded by feedStateMutex; logs once per run of failures
+
+    /// Write the history captured before a successful database flush. Unchanged history
+    /// is not rewritten; a failed write leaves the previous file, which is older and so
+    /// only makes a feed sync sooner.
+    void WriteFeedState(const std::string& feeds) noexcept;
+
+    // ========================================================================
     // Helper Methods
     // ========================================================================
 
@@ -925,6 +939,39 @@ bool ThreatIntelStore::Initialize(const StoreConfig& config) {
         m_impl->feedManager->SetTargetStore(
             std::shared_ptr<ThreatIntelStore>(std::shared_ptr<ThreatIntelStore>{}, this));
 
+        // FEED SYNC HISTORY (task 413). Restored before RegisterDefaultFeeds adds a feed,
+        // so a feed that synced less than one interval ago keeps its regular schedule
+        // instead of downloading again at every start.
+        {
+            m_impl->databaseId = DatabaseIdentity(header->databaseUuid);
+            m_impl->feedStatePath = FeedStatePathFor(config.databasePath);
+            {
+                std::lock_guard<std::mutex> stateLock(m_impl->feedStateMutex);
+                m_impl->lastWrittenFeedState.clear();
+                m_impl->feedStateWriteFailing = false;
+            }
+
+            constexpr uintmax_t kMaxFeedStateBytes = 1024 * 1024;
+            std::error_code stateError;
+            const uintmax_t stateSize = std::filesystem::file_size(m_impl->feedStatePath, stateError);
+            if (!stateError && stateSize > 0 && stateSize <= kMaxFeedStateBytes) {
+                std::string document(static_cast<size_t>(stateSize), '\0');
+                std::ifstream in(std::filesystem::path(m_impl->feedStatePath), std::ios::binary);
+                in.read(document.data(), static_cast<std::streamsize>(document.size()));
+                document.resize(static_cast<size_t>(in.gcount()));
+                const auto feeds = FeedStateFromDocument(document, m_impl->databaseId);
+                if (feeds && m_impl->feedManager->RestoreState(*feeds)) {
+                    Utils::Logger::Info("[ThreatIntel] Feed sync history restored from {}",
+                                        Utils::StringUtils::ToNarrow(m_impl->feedStatePath));
+                } else {
+                    Utils::Logger::Info(
+                        "[ThreatIntel] Feed sync history at {} does not describe this database; "
+                        "every feed syncs at start",
+                        Utils::StringUtils::ToNarrow(m_impl->feedStatePath));
+                }
+            }
+        }
+
         // Initialize statistics
         m_impl->stats.createdAt = std::chrono::system_clock::now();
         m_impl->stats.lastUpdateAt = m_impl->stats.createdAt;
@@ -1022,6 +1069,108 @@ std::shared_ptr<ThreatIntelStore> ThreatIntelStore::Shared() {
     }
 
     return s_instance;
+}
+
+std::wstring FeedStatePathFor(const std::wstring& databasePath) {
+    return databasePath + L".feedstate.json";
+}
+
+std::string DatabaseIdentity(const std::array<uint8_t, 16>& databaseUuid) {
+    if (std::all_of(databaseUuid.begin(), databaseUuid.end(), [](uint8_t b) { return b == 0; })) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string identity;
+    identity.reserve(databaseUuid.size() * 2);
+    for (const uint8_t byte : databaseUuid) {
+        identity.push_back(kHex[byte >> 4]);
+        identity.push_back(kHex[byte & 0x0F]);
+    }
+    return identity;
+}
+
+std::string FeedStateDocument(std::string_view databaseId, std::string_view feeds) {
+    try {
+        nlohmann::json document = nlohmann::json::object();
+        document["database"] = std::string(databaseId);
+        document["feeds"] = nlohmann::json::parse(feeds.begin(), feeds.end());
+        return document.dump();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::optional<std::string> FeedStateFromDocument(std::string_view document, std::string_view databaseId) {
+    try {
+        const nlohmann::json parsed = nlohmann::json::parse(document.begin(), document.end());
+        if (databaseId.empty() || !parsed.is_object()) {
+            return std::nullopt;
+        }
+        const auto database = parsed.find("database");
+        const auto feeds = parsed.find("feeds");
+        if (database == parsed.end() || !database->is_string() ||
+            database->get<std::string>() != databaseId ||
+            feeds == parsed.end() || !feeds->is_object()) {
+            return std::nullopt;
+        }
+        return feeds->dump();
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+void ThreatIntelStore::Impl::WriteFeedState(const std::string& feeds) noexcept {
+    if (feedStatePath.empty() || databaseId.empty() || feeds.empty()) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(feedStateMutex);
+        if (feeds == lastWrittenFeedState) {
+            return;
+        }
+        const std::string document = FeedStateDocument(databaseId, feeds);
+        if (document.empty()) {
+            return;
+        }
+
+        // Written whole to a temporary file, flushed, then moved over the old one, so a
+        // reader sees the previous document or this one and never a torn file.
+        const std::wstring temporary = feedStatePath + L".tmp";
+        DWORD error = ERROR_SUCCESS;
+        HANDLE file = ::CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            error = ::GetLastError();
+        } else {
+            DWORD written = 0;
+            const bool complete =
+                ::WriteFile(file, document.data(), static_cast<DWORD>(document.size()), &written, nullptr) &&
+                written == document.size() && ::FlushFileBuffers(file);
+            if (!complete) {
+                error = ::GetLastError();
+            }
+            ::CloseHandle(file);
+            if (complete && !::MoveFileExW(temporary.c_str(), feedStatePath.c_str(),
+                                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                error = ::GetLastError();
+            }
+            if (error != ERROR_SUCCESS) {
+                (void)::DeleteFileW(temporary.c_str());
+            }
+        }
+
+        if (error == ERROR_SUCCESS) {
+            lastWrittenFeedState = feeds;
+            feedStateWriteFailing = false;
+        } else if (!feedStateWriteFailing) {
+            feedStateWriteFailing = true;
+            Utils::Logger::Warn(
+                "[ThreatIntel] Feed sync history could not be written to {} (Win32 {}); the "
+                "next start syncs every feed at once",
+                Utils::StringUtils::ToNarrow(feedStatePath), static_cast<unsigned long>(error));
+        }
+    } catch (...) {
+    }
 }
 
 uint32_t ThreatIntelStore::RegisterDefaultFeeds() noexcept {
@@ -1207,6 +1356,11 @@ void ThreatIntelStore::Shutdown() {
         return;
     }
 
+    // Captured before the feed manager's Shutdown clears its feeds, and so before the
+    // final flush below - the same order Flush() keeps (task 413).
+    const std::string feedState =
+        m_impl->feedManager ? m_impl->feedManager->CaptureState() : std::string{};
+
     // Stop the feed manager BEFORE taking the store lock: a sync in progress writes
     // through BulkAddIOCsWithStats, which takes that lock, so stopping it under the lock
     // would leave its worker waiting while Stop waits for the worker.
@@ -1238,8 +1392,8 @@ void ThreatIntelStore::Shutdown() {
     );
 
     // Flush pending changes
-    if (m_impl->database && m_impl->database->IsOpen()) {
-        m_impl->database->Flush();
+    if (m_impl->database && m_impl->database->IsOpen() && m_impl->database->Flush()) {
+        m_impl->WriteFeedState(feedState);
     }
 
     // Shutdown subsystems in reverse order
@@ -4420,12 +4574,20 @@ void ThreatIntelStore::Flush() noexcept {
         return;
     }
 
+    // The feed history is captured BEFORE the database is written: a sync that ends
+    // after this point is recorded by the next flush, never ahead of its indicators.
+    // Captured outside rwLock, which a running sync takes while the feed manager holds
+    // its own lock.
+    const std::string feedState =
+        m_impl->feedManager ? m_impl->feedManager->CaptureState() : std::string{};
+
     // Use unique_lock since Flush operations may write to disk
     // and require exclusive access to prevent data corruption
     std::unique_lock<std::shared_mutex> lock(m_impl->rwLock);
 
+    bool databaseFlushed = false;
     if (m_impl->database && m_impl->database->IsOpen()) {
-        m_impl->database->Flush();
+        databaseFlushed = m_impl->database->Flush();
     }
 
     if (m_impl->index) {
@@ -4441,6 +4603,11 @@ void ThreatIntelStore::Flush() noexcept {
                 flushResult.GetFullMessage().c_str()
             );
         }
+    }
+
+    lock.unlock();
+    if (databaseFlushed) {
+        m_impl->WriteFeedState(feedState);
     }
 }
 

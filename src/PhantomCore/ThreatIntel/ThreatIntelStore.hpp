@@ -616,6 +616,31 @@ struct FeedConfiguration {
 [[nodiscard]] std::optional<ThreatFeedConfig> ToFeedManagerConfig(const FeedConfiguration& config);
 
 /**
+ * @brief Feed sync history kept next to a database (task 413).
+ *
+ * Every service start used to download every feed again: the feed manager's sync history
+ * lived only in memory. The store now keeps it in <database>.feedstate.json, written after
+ * each database flush from a history captured BEFORE the flush, so the file never claims a
+ * sync whose indicators are not yet on disk. The document names the database it describes
+ * (the header's databaseUuid), and history for any other database - a replaced, recreated
+ * or set-aside one - is not restored, so a feed whose indicators are gone syncs at once.
+ */
+[[nodiscard]] std::wstring FeedStatePathFor(const std::wstring& databasePath);
+
+/// The identity a feed-state document names a database by: the header's databaseUuid in
+/// lower-case hex. Empty for a database created before databases were given one (all
+/// zero, task 416) - no history is kept for it, since every such database looks alike.
+[[nodiscard]] std::string DatabaseIdentity(const std::array<uint8_t, 16>& databaseUuid);
+
+/// The feed-state document for @p databaseId holding @p feeds (ThreatIntelFeedManager::CaptureState).
+[[nodiscard]] std::string FeedStateDocument(std::string_view databaseId, std::string_view feeds);
+
+/// The feeds' history in @p document when it describes the database @p databaseId; nullopt
+/// for another database's document or one that is not a feed-state document.
+[[nodiscard]] std::optional<std::string> FeedStateFromDocument(std::string_view document,
+                                                               std::string_view databaseId);
+
+/**
  * @brief Status of a feed
  */
 struct FeedStatus {

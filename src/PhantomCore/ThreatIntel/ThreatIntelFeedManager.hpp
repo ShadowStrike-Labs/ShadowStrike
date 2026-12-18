@@ -1629,14 +1629,22 @@ public:
     [[nodiscard]] bool LoadConfigs(const std::filesystem::path& path);
     
     /**
-     * @brief Save feed state (last sync times, etc.)
+     * @brief Every feed's sync history - last success, success count, indicator count -
+     *        as a JSON object keyed by feed id, for the store to keep with its database.
      */
-    [[nodiscard]] bool SaveState(const std::filesystem::path& path) const;
+    [[nodiscard]] std::string CaptureState() const;
     
     /**
-     * @brief Load feed state
+     * @brief Restore sync history that CaptureState produced in an earlier process.
+     *
+     * A feed already added takes its entry at once; a feed added later takes it when
+     * AddFeed adds it. Either way a feed that synced less than one interval ago keeps
+     * its regular schedule instead of downloading again at every start (task 413). A
+     * last success later than now is not restored.
+     *
+     * @return false when @p json is not such an object; nothing is restored then.
      */
-    [[nodiscard]] bool LoadState(const std::filesystem::path& path);
+    bool RestoreState(std::string_view json);
     
     /**
      * @brief Export configuration to JSON
@@ -1660,6 +1668,13 @@ private:
         std::atomic<bool> cancelRequested{false};
         std::atomic<bool> syncInProgress{false};
         std::chrono::steady_clock::time_point lastSyncStart;
+    };
+    
+    /// Sync history from an earlier process (RestoreState).
+    struct RestoredFeedState {
+        uint64_t lastSuccessfulSync = 0;
+        uint64_t totalSuccessfulSyncs = 0;
+        uint64_t totalIOCsFetched = 0;
     };
     
     struct SyncTask {
@@ -1760,6 +1775,10 @@ private:
     ///        consecutive failure, capped at the feed's interval).
     void ScheduleRetryAfterFailure(FeedContext& context);
     
+    /// @brief Give a feed the sync history RestoreState read for it, unless it already
+    ///        synced in this run. Caller holds m_feedsMutex.
+    static void ApplyRestoredState(FeedContext& context, const RestoredFeedState& restored);
+    
     /// @brief Give parsed entries the feed's identity: source, default reputation, confidence and
     ///        TTL where the parser set none, dropping entries outside allowedTypes and string
     ///        indicators the feed path cannot store. Returns the number dropped.
@@ -1782,6 +1801,10 @@ private:
     /// RemoveFeed erases the map entry concurrently.
     std::unordered_map<std::string, std::shared_ptr<FeedContext>> m_feeds;
     mutable std::shared_mutex m_feedsMutex;
+    
+    /// @brief Restored sync history of feeds not added yet (RestoreState), taken by AddFeed.
+    /// Guarded by m_feedsMutex.
+    std::unordered_map<std::string, RestoredFeedState> m_restoredState;
     
     /// @brief Sync task queue
     std::priority_queue<SyncTask> m_taskQueue;

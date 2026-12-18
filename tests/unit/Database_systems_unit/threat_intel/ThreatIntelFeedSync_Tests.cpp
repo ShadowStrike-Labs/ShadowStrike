@@ -24,11 +24,16 @@
 #include "PhantomCore/ThreatIntel/ThreatIntelFeedManager.hpp"
 #include "PhantomCore/ThreatIntel/ThreatIntelStore.hpp"
 
+#include "nlohmann/json.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -548,5 +553,197 @@ TEST(FeedBotvrij, AFeedAProductRegistersOnceUpdatesRunIsScheduledSoon) {
     EXPECT_GE(wait, 30) << "the feed was registered but its first sync never scheduled";
     EXPECT_LE(wait, 125) << "the first sync of a feed added while updates run is " << wait << " s away";
     EXPECT_FALSE(store->RegisterFeed(ThreatFeedConfig::CreateBotvrij())) << "registered twice";
+    store->Shutdown();
+}
+
+// ============================================================================
+// Feed sync history across a restart (task 413): every start used to download every feed.
+// ============================================================================
+
+namespace {
+std::string ReadAll(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void WriteAll(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+}
+
+/// Seconds until the store's next sync of @p feedId; very negative when none is scheduled.
+long long SecondsToNextSync(ThreatIntelStore& store, const char* feedId) {
+    const auto status = store.GetFeedStatus(feedId);
+    if (!status) {
+        return -1000000;
+    }
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        status->nextUpdateTime - std::chrono::system_clock::now()).count();
+}
+
+/// A store that registered its default feeds and shut down, its history then edited by
+/// @p edit (the first run never synced, so the test gives Feodo the success a run that
+/// did sync would have left), reopened with its default feeds registered and running.
+std::shared_ptr<ThreatIntelStore> ReopenedWithHistory(const ScratchDir& dir,
+                                                      const std::function<void(nlohmann::json&)>& edit) {
+    const std::filesystem::path state = FeedStatePathFor((dir.path / "ti.db").wstring());
+    {
+        auto first = OpenStore(dir);
+        if (!first || first->RegisterDefaultFeeds() < 2) {
+            return nullptr;
+        }
+        first->Shutdown();
+    }
+    if (!std::filesystem::exists(state)) {
+        ADD_FAILURE() << "shutting down wrote no feed history";
+        return nullptr;
+    }
+    auto document = nlohmann::json::parse(ReadAll(state));
+    if (!document.contains("feeds") || !document["feeds"].contains("feodotracker")) {
+        ADD_FAILURE() << "the written history does not name the registered feeds: " << document.dump();
+        return nullptr;
+    }
+    edit(document);
+    WriteAll(state, document.dump());
+
+    auto store = OpenStore(dir);
+    if (!store || store->RegisterDefaultFeeds() < 2) {
+        return nullptr;
+    }
+    store->StartFeedUpdates();
+    return store;
+}
+}  // namespace
+
+TEST(FeedSyncHistory, ARestoredSuccessKeepsTheRegularScheduleInTheNextProcess) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    std::string history;
+    {
+        auto first = StartedManager(http);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(first->AddFeed(Feodo(7200)));
+        ASSERT_TRUE(first->SyncFeed("feodotracker").success);
+        history = first->CaptureState();
+    }
+
+    auto next = StartedManager(http);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->RestoreState(history));
+    ASSERT_TRUE(next->AddFeed(Feodo(7200)));  // added after the restore, as the store does
+    ASSERT_TRUE(next->Start());
+    const auto* stats = next->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_GE(stats->nextScheduledSync.load(), Now() + 7000)
+        << "a feed that synced before the restart downloads again at start";
+    EXPECT_EQ(1u, stats->totalSuccessfulSyncs.load());
+    (void)next->Stop(5000);
+}
+
+TEST(FeedSyncHistory, AFeedAddedBeforeTheRestoreTakesItToo) {
+    auto mgr = StartedManager(std::make_shared<ScriptedHttpClient>(200, kFeodoBody));
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo(7200)));
+    const uint64_t synced = Now() - 60;
+    ASSERT_TRUE(mgr->RestoreState(R"({"feodotracker":{"lastSync":)" + std::to_string(synced) + "}}"));
+    EXPECT_EQ(synced, mgr->GetFeedStats("feodotracker")->lastSuccessfulSync.load());
+}
+
+TEST(FeedSyncHistory, HistoryThatCannotBeTrueIsNotRestored) {
+    auto mgr = StartedManager(std::make_shared<ScriptedHttpClient>(200, kFeodoBody));
+    ASSERT_TRUE(mgr);
+    EXPECT_FALSE(mgr->RestoreState("[1,2]"));
+    EXPECT_FALSE(mgr->RestoreState("not json"));
+    ASSERT_TRUE(mgr->RestoreState(R"({"feodotracker":{"lastSync":)" + std::to_string(Now() + 86400) + "}}"));
+    ASSERT_TRUE(mgr->AddFeed(Feodo(7200)));
+    EXPECT_EQ(0u, mgr->GetFeedStats("feodotracker")->lastSuccessfulSync.load())
+        << "a success in the future would hold the next sync back indefinitely";
+}
+
+TEST(FeedSyncHistory, TheDocumentIsReadOnlyForTheDatabaseItDescribes) {
+    const std::string document = FeedStateDocument("0011", R"({"feodotracker":{"lastSync":5}})");
+    ASSERT_FALSE(document.empty());
+    const auto same = FeedStateFromDocument(document, "0011");
+    ASSERT_TRUE(same.has_value());
+    EXPECT_NE(std::string::npos, same->find("feodotracker"));
+    EXPECT_FALSE(FeedStateFromDocument(document, "0012").has_value()) << "another database's history";
+    EXPECT_FALSE(FeedStateFromDocument(document, "").has_value());
+    EXPECT_FALSE(FeedStateFromDocument("{}", "0011").has_value());
+    EXPECT_FALSE(FeedStateFromDocument("garbage", "0011").has_value());
+}
+
+TEST(FeedSyncHistory, TheStoreKeepsAFeedScheduleAcrossARestart) {
+    ScratchDir dir;
+    auto store = ReopenedWithHistory(dir, [](nlohmann::json& document) {
+        document["feeds"]["feodotracker"]["lastSync"] = Now() - 60;
+    });
+    ASSERT_TRUE(store);
+    EXPECT_GE(SecondsToNextSync(*store, "feodotracker"), 7000)
+        << "the restored success did not keep Feodo's 2 h schedule";
+    const auto etOpen = SecondsToNextSync(*store, "etopen-compromised-ips");
+    EXPECT_GE(etOpen, 30);
+    EXPECT_LE(etOpen, 125) << "a feed with no history must sync soon";
+    store->Shutdown();
+}
+
+TEST(FeedSyncHistory, EveryDatabaseIsNamedByItsOwnIdentity) {
+    const auto idOf = [](const ScratchDir& dir) -> std::string {
+        auto store = OpenStore(dir);
+        if (!store) {
+            return {};
+        }
+        (void)store->RegisterDefaultFeeds();
+        store->Shutdown();
+        const auto document = nlohmann::json::parse(ReadAll(FeedStatePathFor((dir.path / "ti.db").wstring())));
+        return document.value("database", std::string{});
+    };
+    ScratchDir first;
+    ScratchDir second;
+    const std::string a = idOf(first);
+    const std::string b = idOf(second);
+    ASSERT_EQ(32u, a.size()) << "the database identity is not a 128-bit id: '" << a << "'";
+    EXPECT_NE(std::string(32, '0'), a) << "a zero identity names every database alike";
+    EXPECT_NE(a, b) << "two databases share an identity, so either one's history fits the other";
+    EXPECT_EQ(a, idOf(first)) << "reopening a database changed its identity";
+}
+
+TEST(FeedSyncHistory, ADatabaseWithoutAnIdentityKeepsNoHistory) {
+    // Databases created before task 416 all carry the zero identity, so history written
+    // for one would be accepted by any other.
+    EXPECT_EQ("", DatabaseIdentity(std::array<uint8_t, 16>{}));
+    std::array<uint8_t, 16> uuid{};
+    uuid[0] = 0x01;
+    uuid[15] = 0xAB;
+    EXPECT_EQ("010000000000000000000000000000ab", DatabaseIdentity(uuid));
+    EXPECT_FALSE(FeedStateFromDocument(FeedStateDocument("", "{}"), "").has_value());
+}
+
+TEST(FeedSyncHistory, AStoreOpenedAgainNamesItsDatabaseOnce) {
+    ScratchDir dir;
+    StoreConfig cfg;
+    cfg.databasePath = (dir.path / "ti.db").wstring();
+    cfg.enableCache = true;
+    cfg.enableAutoFeedUpdate = false;
+    ThreatIntelStore store;
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_TRUE(store.Initialize(cfg)) << "run " << run;
+        ASSERT_GE(store.RegisterDefaultFeeds(), 2u);
+        store.Shutdown();
+    }
+    const auto document = nlohmann::json::parse(ReadAll(FeedStatePathFor(cfg.databasePath)));
+    EXPECT_EQ(32u, document.value("database", std::string{}).size())
+        << "a second Initialize appended another identity to the first";
+}
+
+TEST(FeedSyncHistory, AnotherDatabasesHistoryIsNotRestored) {
+    // A replaced, recreated or set-aside database lost the indicators the history counts.
+    ScratchDir dir;
+    auto store = ReopenedWithHistory(dir, [](nlohmann::json& document) {
+        document["feeds"]["feodotracker"]["lastSync"] = Now() - 60;
+        document["database"] = std::string(32, 'f');
+    });
+    ASSERT_TRUE(store);
+    const auto feodo = SecondsToNextSync(*store, "feodotracker");
+    EXPECT_GE(feodo, 30);
+    EXPECT_LE(feodo, 125) << "history of another database held the sync back";
     store->Shutdown();
 }

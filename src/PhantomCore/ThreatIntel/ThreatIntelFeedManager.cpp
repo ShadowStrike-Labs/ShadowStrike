@@ -1779,6 +1779,10 @@ bool ThreatIntelFeedManager::AddFeed(const ThreatFeedConfig& config) {
         context->cancelRequested.store(false, std::memory_order_release);
         
         const std::string feedId = config.feedId;  // Copy before move
+        if (const auto restored = m_restoredState.find(feedId); restored != m_restoredState.end()) {
+            ApplyRestoredState(*context, restored->second);
+            m_restoredState.erase(restored);
+        }
         m_feeds[feedId] = std::move(context);
         
         m_stats.totalFeeds.fetch_add(1, std::memory_order_relaxed);
@@ -2653,127 +2657,92 @@ bool ThreatIntelFeedManager::LoadConfigs(const std::filesystem::path& path) {
     }
 }
 
-/**
- * @brief Save feed state (sync history) to file
- * 
- * Saves non-sensitive state data like sync timestamps and counts.
- * Uses atomic write for data integrity.
- * 
- * @param path Output file path
- * @return true on success
- */
-bool ThreatIntelFeedManager::SaveState(const std::filesystem::path& path) const {
-    if (path.empty()) {
-        return false;
-    }
-    
+std::string ThreatIntelFeedManager::CaptureState() const {
     try {
         nlohmann::json root = nlohmann::json::object();
-        
-        {
-            std::shared_lock<std::shared_mutex> lock(m_feedsMutex);
-            for (const auto& [feedId, context] : m_feeds) {
-                if (feedId.empty() || feedId.size() > 256) {
-                    continue;
-                }
-                
-                nlohmann::json state;
-                state["lastSync"] = context->stats.lastSuccessfulSync.load(std::memory_order_relaxed);
-                state["totalSyncs"] = context->stats.totalSuccessfulSyncs.load(std::memory_order_relaxed);
-                state["totalIOCs"] = context->stats.totalIOCsFetched.load(std::memory_order_relaxed);
-                root[feedId] = state;
+        std::shared_lock<std::shared_mutex> lock(m_feedsMutex);
+        for (const auto& [feedId, context] : m_feeds) {
+            if (feedId.empty() || feedId.size() > 256 || !context) {
+                continue;
+            }
+            root[feedId] = {
+                {"lastSync", context->stats.lastSuccessfulSync.load(std::memory_order_acquire)},
+                {"totalSyncs", context->stats.totalSuccessfulSyncs.load(std::memory_order_relaxed)},
+                {"totalIOCs", context->stats.totalIOCsFetched.load(std::memory_order_relaxed)},
+            };
+        }
+        // A restored entry whose feed was never added this run is kept, so a feed that is
+        // registered only some of the time does not lose its history.
+        for (const auto& [feedId, restored] : m_restoredState) {
+            if (!root.contains(feedId)) {
+                root[feedId] = {
+                    {"lastSync", restored.lastSuccessfulSync},
+                    {"totalSyncs", restored.totalSuccessfulSyncs},
+                    {"totalIOCs", restored.totalIOCsFetched},
+                };
             }
         }
-        
-        // Atomic write
-        std::filesystem::path tempPath = path;
-        tempPath += ".tmp";
-        
-        {
-            std::ofstream file(tempPath, std::ios::out | std::ios::trunc);
-            if (!file.is_open()) {
-                return false;
-            }
-            
-            const std::string jsonStr = root.dump(2);
-            file.write(jsonStr.data(), static_cast<std::streamsize>(jsonStr.size()));
-            
-            if (!file.good()) {
-                file.close();
-                std::filesystem::remove(tempPath);
-                return false;
-            }
-            file.close();
-        }
-        
-        std::error_code ec;
-        std::filesystem::rename(tempPath, path, ec);
-        if (ec) {
-            std::filesystem::remove(tempPath);
+        return root.dump();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
+    constexpr size_t kMaxFeeds = 1000;  // AddFeed's limit
+    try {
+        const nlohmann::json root = nlohmann::json::parse(json.begin(), json.end());
+        if (!root.is_object()) {
             return false;
         }
-        
+
+        const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
+        std::unordered_map<std::string, RestoredFeedState> parsed;
+        for (const auto& item : root.items()) {
+            const std::string& feedId = item.key();
+            const nlohmann::json& state = item.value();
+            if (feedId.empty() || feedId.size() > 256 || !state.is_object() || parsed.size() >= kMaxFeeds) {
+                continue;
+            }
+            const auto number = [&state](const char* key) -> uint64_t {
+                const auto it = state.find(key);
+                return (it != state.end() && it->is_number_unsigned()) ? it->get<uint64_t>() : 0;
+            };
+            RestoredFeedState restored;
+            restored.lastSuccessfulSync = number("lastSync");
+            // A success in the future would hold the feed's next sync back by an unbounded time.
+            if (restored.lastSuccessfulSync > now) {
+                restored.lastSuccessfulSync = 0;
+            }
+            restored.totalSuccessfulSyncs = number("totalSyncs");
+            restored.totalIOCsFetched = number("totalIOCs");
+            parsed.emplace(feedId, restored);
+        }
+
+        std::unique_lock<std::shared_mutex> lock(m_feedsMutex);
+        for (auto& [feedId, restored] : parsed) {
+            const auto feed = m_feeds.find(feedId);
+            if (feed != m_feeds.end() && feed->second) {
+                ApplyRestoredState(*feed->second, restored);
+            } else {
+                m_restoredState[feedId] = restored;
+            }
+        }
         return true;
-        
     } catch (const std::exception&) {
         return false;
     }
 }
 
-/**
- * @brief Load feed state from file
- * 
- * Restores sync history state. Validates file content.
- * 
- * @param path Input file path
- * @return true on success
- */
-bool ThreatIntelFeedManager::LoadState(const std::filesystem::path& path) {
-    constexpr size_t MAX_STATE_FILE_SIZE = 10 * 1024 * 1024;  // 10MB max
-    
-    if (path.empty()) {
-        return false;
+void ThreatIntelFeedManager::ApplyRestoredState(FeedContext& context, const RestoredFeedState& restored) {
+    // Only an older run's history is restored: a feed that synced in this run already
+    // knows better.
+    if (context.stats.lastSuccessfulSync.load(std::memory_order_acquire) != 0) {
+        return;
     }
-    
-    try {
-        if (!std::filesystem::exists(path)) {
-            return false;
-        }
-        
-        const auto fileSize = std::filesystem::file_size(path);
-        if (fileSize == 0 || fileSize > MAX_STATE_FILE_SIZE) {
-            return false;
-        }
-        
-        std::ifstream file(path, std::ios::in);
-        if (!file.is_open()) {
-            return false;
-        }
-        
-        nlohmann::json root = nlohmann::json::parse(file);
-        
-        if (!root.is_object()) {
-            return false;
-        }
-        
-        std::unique_lock<std::shared_mutex> lock(m_feedsMutex);
-        for (auto& [feedId, context] : m_feeds) {
-            if (root.contains(feedId) && root[feedId].is_object()) {
-                const auto& state = root[feedId];
-                context->stats.lastSuccessfulSync.store(
-                    state.value("lastSync", 0ULL), std::memory_order_relaxed);
-                context->stats.totalSuccessfulSyncs.store(
-                    state.value("totalSyncs", 0ULL), std::memory_order_relaxed);
-                context->stats.totalIOCsFetched.store(
-                    state.value("totalIOCs", 0ULL), std::memory_order_relaxed);
-            }
-        }
-        
-        return true;
-        
-    } catch (const std::exception&) {
-        return false;
-    }
+    context.stats.lastSuccessfulSync.store(restored.lastSuccessfulSync, std::memory_order_release);
+    context.stats.totalSuccessfulSyncs.store(restored.totalSuccessfulSyncs, std::memory_order_relaxed);
+    context.stats.totalIOCsFetched.store(restored.totalIOCsFetched, std::memory_order_relaxed);
 }
 
 std::string ThreatIntelFeedManager::ExportConfigsToJson() const {
