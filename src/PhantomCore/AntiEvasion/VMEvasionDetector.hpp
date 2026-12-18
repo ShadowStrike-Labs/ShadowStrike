@@ -1185,47 +1185,15 @@ namespace ShadowStrike {
         };
 
         /**
-         * @brief Extended process analysis result with PhantomDisassembler and PE integration
-         */
-        struct ExtendedProcessAnalysis {
-            Utils::ProcessUtils::ProcessId processId = 0;
-            std::wstring processName;
-            std::wstring executablePath;
-
-            // Code analysis (PhantomDisassembler)
-            CodeAnalysisResult codeAnalysis;
-
-            // PE analysis
-            PEAnalysisResult peAnalysis;
-
-            // Combined results
-            bool hasAntiVMBehavior = false;
-            float combinedEvasionScore = 0.0f;         ///< Weighted combination of all scores
-            AntiVMTechnique detectedTechniques = AntiVMTechnique::None;
-
-            // Memory regions analyzed
-            size_t executableRegionsScanned = 0;
-            size_t totalBytesScanned = 0;
-
-            bool completed = false;
-            std::wstring errorMessage;
-            std::chrono::nanoseconds totalAnalysisTime{0};
-        };
-
-        /**
          * @brief Configuration for extended analysis with PhantomDisassembler/PE
          */
         struct ExtendedAnalysisConfig {
             // PhantomDisassembler options
-            bool enableDisassembly = true;             ///< Enable instruction-level analysis
-            bool analyzeAllExecutableRegions = true;   ///< Scan all executable memory
             bool detectCpuidProbes = true;             ///< Detect hypervisor-leaf CPUID probes
             bool detectTimingProbes = true;            ///< Detect RDTSC timing around a VM exit
             size_t maxInstructionsPerRegion = VMConstants::MAX_INSTRUCTIONS_TO_ANALYZE;
-            size_t maxRegionsToAnalyze = 64;
 
             // PE options
-            bool enablePEAnalysis = true;              ///< Enable PE header analysis
             bool analyzeImports = true;                ///< Check import table
             bool analyzeSections = true;               ///< Check section characteristics
             bool analyzeEntropy = true;                ///< Calculate section entropy
@@ -1235,11 +1203,8 @@ namespace ShadowStrike {
             // Thresholds
             double entropyThreshold = VMConstants::PACKED_SECTION_ENTROPY_THRESHOLD;
             size_t minSuspiciousImports = 3;           ///< Min imports to flag as suspicious
-            float minEvasionScoreToReport = 25.0f;     ///< Min score to report
 
-            // Timeout and limits
-            uint32_t timeoutMs = 30000;
-            size_t maxMemoryToScan = 128 * 1024 * 1024; // 128MB
+            // Cancellation
             const std::atomic<bool>* cancelFlag = nullptr;
         };
 
@@ -1820,26 +1785,6 @@ namespace ShadowStrike {
             // ========================================================================
             // Extended Analysis API (PhantomDisassembler + PEParser Integration)
             // ========================================================================
-
-            /**
-             * @brief Performs extended process analysis with PhantomDisassembler disassembly and PE parsing
-             *
-             * This is the enterprise-grade analysis method that combines:
-             * - PhantomDisassembler-based instruction-level anti-VM detection
-             * - PEParser-based import and section analysis
-             * - Entropy calculation for packed code detection
-             * - TLS callback analysis
-             *
-             * @param processId Target process ID
-             * @param result Output: Extended analysis results
-             * @param config Analysis configuration
-             * @return true if analysis completed successfully
-             */
-            [[nodiscard]] bool AnalyzeProcessExtended(
-                Utils::ProcessUtils::ProcessId processId,
-                ExtendedProcessAnalysis& result,
-                const ExtendedAnalysisConfig& config = {}
-            );
 
             /**
              * @brief Analyzes a PE file for anti-VM indicators

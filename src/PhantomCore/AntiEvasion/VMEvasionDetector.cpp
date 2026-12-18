@@ -2506,7 +2506,7 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         // Decode as the target's bitness. A wrong mode turns valid code into garbage
         // instructions and can manufacture anti-VM mnemonics that are not there, so a failed
         // IsWow64Process query defaults to host bitness (this binary is x64) and is logged
-        // rather than guessed silently - the same handling AnalyzeProcessExtended uses.
+        // rather than guessed silently.
         BOOL isWow64 = FALSE;
         if (!IsWow64Process(static_cast<HANDLE>(hProcess.get()), &isWow64)) {
             SS_LOG_WARN(L"AntiEvasion",
@@ -2525,8 +2525,7 @@ bool VMEvasionDetector::AnalyzeProcessAntiVMBehavior(
         // ngen.exe scored 100 with 400 "techniques" and cmd.exe 100 with 381, and
         // RealTimeProtection convicts a process creation on that score. AnalyzeCodeBuffer
         // decodes the instruction stream, so 0F 00 00 counts as SLDT only when it really is
-        // an SLDT at an instruction boundary, and the score is graded, not pinned. This is
-        // the same decoder AnalyzeProcessExtended already runs over this same region walk.
+        // an SLDT at an instruction boundary, and the score is graded, not pinned.
         // Decoding is necessary but was not sufficient: a decoded mnemonic is a finding only
         // when it implements a technique - see CODE EVIDENCE above AnalyzeCodeBuffer.
         ExtendedAnalysisConfig codeConfig;
@@ -3227,7 +3226,7 @@ uint64_t VMEvasionDetector::MeasureRDTSCDelta(uint32_t iterations) {
 
 // ============================================================================
 // Extended Analysis API — IsCancelled, ClassifyImport, GetInstructionEvasionScore,
-// AnalyzeCodeBuffer, AnalyzePEFile, AnalyzeProcessExtended, AnalyzePEFilesBatch
+// AnalyzeCodeBuffer, AnalyzePEFile, AnalyzePEFilesBatch
 // ============================================================================
 
 bool VMEvasionDetector::IsCancelled() const {
@@ -4566,155 +4565,6 @@ bool VMEvasionDetector::AnalyzePEFile(
     const auto endTime = std::chrono::high_resolution_clock::now();
     result.analysisTime = std::chrono::duration_cast<std::chrono::nanoseconds>(endTime - startTime);
     return true;
-}
-
-bool VMEvasionDetector::AnalyzeProcessExtended(
-    Utils::ProcessUtils::ProcessId processId,
-    ExtendedProcessAnalysis& result,
-    const ExtendedAnalysisConfig& config
-) {
-    const auto startTime = std::chrono::high_resolution_clock::now();
-
-    result = ExtendedProcessAnalysis{};
-    result.processId = processId;
-
-    try {
-        // 1. Retrieve basic process info
-        Utils::ProcessUtils::ProcessInfo procInfo;
-        if (Utils::ProcessUtils::GetProcessInfo(processId, procInfo)) {
-            result.processName    = procInfo.basic.name;
-            result.executablePath = procInfo.basic.executablePath;
-        }
-
-        if (m_impl) {
-            m_impl->m_statistics.totalProcessesAnalyzed.fetch_add(1, std::memory_order_relaxed);
-        }
-
-        // 2. PE analysis (file-level)
-        if (config.enablePEAnalysis && !result.executablePath.empty()) {
-            (void)AnalyzePEFile(result.executablePath, result.peAnalysis, config);
-        }
-
-        // 3. Code analysis (memory-level via PhantomDisassembler)
-        if (config.enableDisassembly) {
-            HANDLE rawHandle = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, processId);
-            if (!rawHandle) {
-                result.errorMessage = L"Access Denied: Cannot open process for extended scanning";
-                // PE analysis may still have succeeded, continue with partial results
-            } else {
-                std::shared_ptr<void> hProcess(rawHandle, [](void* h) { CloseHandle(static_cast<HANDLE>(h)); });
-
-                // Determine if target is 64-bit. If IsWow64Process fails we cannot
-                // trust `isWow64`; default to host bitness (this binary is x64) and
-                // log the failure so the operator can investigate token/permission
-                // issues rather than silently mis-classifying scan candidates.
-                BOOL isWow64 = FALSE;
-                if (!IsWow64Process(static_cast<HANDLE>(hProcess.get()), &isWow64)) {
-                    SS_LOG_WARN(L"AntiEvasion",
-                        L"AnalyzeProcessForAntiVMBehavior: IsWow64Process failed for PID %lu (error %lu); "
-                        L"defaulting target architecture to host (x64)",
-                        processId, GetLastError());
-                    isWow64 = FALSE;
-                }
-                const bool targetIs64Bit = !isWow64;
-
-                SYSTEM_INFO sysInfo{};
-                GetSystemInfo(&sysInfo);
-
-                auto pAddr = static_cast<uint8_t*>(sysInfo.lpMinimumApplicationAddress);
-                auto pMax  = static_cast<uint8_t*>(sysInfo.lpMaximumApplicationAddress);
-
-                const size_t maxScanBytes   = config.maxMemoryToScan > 0 ? config.maxMemoryToScan
-                                                                         : 128ULL * 1024 * 1024;
-                const size_t maxRegions     = config.maxRegionsToAnalyze > 0 ? config.maxRegionsToAnalyze : 64;
-                size_t totalScanned = 0;
-                size_t regionsScanned = 0;
-
-                MEMORY_BASIC_INFORMATION mbi{};
-
-                while (pAddr < pMax && totalScanned < maxScanBytes && regionsScanned < maxRegions) {
-                    // Check cancellation
-                    if (config.cancelFlag && config.cancelFlag->load(std::memory_order_relaxed)) {
-                        break;
-                    }
-
-                    if (VirtualQueryEx(static_cast<HANDLE>(hProcess.get()), pAddr, &mbi, sizeof(mbi)) == 0) {
-                        pAddr += sysInfo.dwPageSize;
-                        continue;
-                    }
-
-                    const bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                        PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
-
-                    if (mbi.State == MEM_COMMIT && isExecutable && mbi.Type == MEM_IMAGE) {
-                        constexpr size_t MAX_REGION_SCAN = 16ULL * 1024 * 1024;
-                        const size_t regionScanSize = std::min<size_t>(mbi.RegionSize, MAX_REGION_SCAN);
-
-                        std::vector<uint8_t> buffer(regionScanSize);
-                        SIZE_T bytesRead = 0;
-
-                        if (ReadProcessMemory(static_cast<HANDLE>(hProcess.get()),
-                                              mbi.BaseAddress, buffer.data(), regionScanSize, &bytesRead) &&
-                            bytesRead > 0) {
-
-                            auto bufferSpan = std::span<const uint8_t>(buffer.data(), bytesRead);
-                            const uint64_t regionBase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
-
-                            (void)AnalyzeCodeBuffer(bufferSpan, regionBase, targetIs64Bit,
-                                              result.codeAnalysis, config);
-
-                            totalScanned += bytesRead;
-                            ++regionsScanned;
-                        }
-                    }
-
-                    pAddr += mbi.RegionSize ? mbi.RegionSize : sysInfo.dwPageSize;
-                }
-
-                result.totalBytesScanned           = totalScanned;
-                result.executableRegionsScanned    = regionsScanned;
-            }
-        }
-
-        // 4. Combine scores
-        const float codeWeight = 0.6f;
-        const float peWeight   = 0.4f;
-
-        result.combinedEvasionScore =
-            (result.codeAnalysis.evasionScore * codeWeight) +
-            (result.peAnalysis.overallSuspicionScore * peWeight);
-
-        result.combinedEvasionScore = std::min(result.combinedEvasionScore, 100.0f);
-
-        result.hasAntiVMBehavior =
-            (result.combinedEvasionScore >= config.minEvasionScoreToReport);
-
-        // Merge detected techniques from code analysis
-        for (const auto& instr : result.codeAnalysis.antiVMInstructions) {
-            if (instr.associatedTechnique != AntiVMTechnique::None) {
-                result.detectedTechniques = result.detectedTechniques | instr.associatedTechnique;
-            }
-        }
-
-        // Merge detected techniques from import analysis
-        for (const auto& imp : result.peAnalysis.suspiciousImports) {
-            if (imp.associatedTechnique != AntiVMTechnique::None) {
-                result.detectedTechniques = result.detectedTechniques | imp.associatedTechnique;
-            }
-        }
-
-        result.completed = true;
-
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"AntiEvasion", L"AnalyzeProcessExtended failed for PID %u: %hs",
-                     processId, e.what());
-        result.errorMessage = Utils::StringUtils::ToWide(e.what());
-        return false;
-    }
-
-    const auto endTime = std::chrono::high_resolution_clock::now();
-    result.totalAnalysisTime = std::chrono::duration_cast<std::chrono::nanoseconds>(endTime - startTime);
-    return result.completed;
 }
 
 size_t VMEvasionDetector::AnalyzePEFilesBatch(
