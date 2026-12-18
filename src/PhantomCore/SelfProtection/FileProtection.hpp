@@ -440,9 +440,6 @@ struct FileProtectionConfiguration {
     /// @brief Protected file patterns (wildcards)
     std::vector<std::wstring> protectedPatterns;
     
-    /// @brief Whitelisted processes that can modify protected files
-    std::vector<std::wstring> whitelistedProcesses;
-    
     /// @brief Verbose logging
     bool verboseLogging = false;
     
@@ -967,37 +964,6 @@ public:
      * @brief Set backup storage path
      */
     [[nodiscard]] bool SetBackupStoragePath(std::wstring_view path);
-    
-    // ========================================================================
-    // WHITELIST MANAGEMENT
-    // ========================================================================
-    
-    /**
-     * @brief Add process to whitelist
-     */
-    [[nodiscard]] bool AddToWhitelist(std::wstring_view processName,
-                                      std::string_view authorizationToken);
-    
-    /**
-     * @brief Remove process from whitelist
-     */
-    [[nodiscard]] bool RemoveFromWhitelist(std::wstring_view processName,
-                                           std::string_view authorizationToken);
-    
-    /**
-     * @brief Check if process is whitelisted
-     */
-    [[nodiscard]] bool IsWhitelisted(std::wstring_view processName) const;
-    
-    /**
-     * @brief Check if process ID is whitelisted
-     */
-    [[nodiscard]] bool IsWhitelisted(uint32_t processId) const;
-    
-    /**
-     * @brief Get all whitelisted processes
-     */
-    [[nodiscard]] std::vector<std::wstring> GetWhitelistedProcesses() const;
     
     // ========================================================================
     // CALLBACKS

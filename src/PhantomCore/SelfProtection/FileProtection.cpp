@@ -395,15 +395,6 @@ public:
     [[nodiscard]] std::wstring GetBackupStoragePath() const;
     [[nodiscard]] bool SetBackupStoragePath(std::wstring_view path);
 
-    // Whitelist management
-    [[nodiscard]] bool AddToWhitelist(std::wstring_view processName,
-                                      std::string_view authorizationToken);
-    [[nodiscard]] bool RemoveFromWhitelist(std::wstring_view processName,
-                                           std::string_view authorizationToken);
-    [[nodiscard]] bool IsWhitelisted(std::wstring_view processName) const;
-    [[nodiscard]] bool IsWhitelisted(uint32_t processId) const;
-    [[nodiscard]] std::vector<std::wstring> GetWhitelistedProcesses() const;
-
     // Callbacks
     [[nodiscard]] uint64_t RegisterEventCallback(FileProtectionEventCallback callback);
     void UnregisterEventCallback(uint64_t callbackId);
@@ -529,10 +520,6 @@ private:
     std::unordered_map<std::wstring, ProtectedDirectory> m_protectedDirectories;
     std::vector<std::pair<std::wstring, ProtectionType>> m_protectedPatterns;
 
-    // Whitelisted processes
-    std::unordered_set<std::wstring> m_whitelistedProcesses;
-    std::unordered_set<uint32_t> m_whitelistedPids;
-
     // Backups
     std::wstring m_backupStoragePath;
     std::unordered_map<std::wstring, std::vector<FileBackup>> m_backups;
@@ -617,14 +604,6 @@ FileProtectionImpl::~FileProtectionImpl() {
             m_status.store(ModuleStatus::Error);
             return false;
         }
-    }
-
-    // Apply whitelisted processes from config (lower-cased for canonical
-    // comparison with the lookup in IsWhitelisted).
-    for (const auto& proc : config.whitelistedProcesses) {
-        std::wstring lower(proc);
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-        m_whitelistedProcesses.insert(std::move(lower));
     }
 
     // Create backup directory if needed
@@ -785,16 +764,10 @@ void FileProtectionImpl::Shutdown(std::string_view authorizationToken) {
         bool wasRealTimeEnabled = m_config.enableRealTimeMonitoring;
         m_config = config;
 
-        // Sync whitelisted processes, protected directories, and protected
-        // patterns from the new configuration into the live in-memory state.
-        // Previously this method only stored the config struct, so policy
-        // changes from runtime callers were silently ignored by the filter.
-        for (const auto& proc : config.whitelistedProcesses) {
-            std::wstring lower(proc);
-            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-            m_whitelistedProcesses.insert(std::move(lower));
-        }
-
+        // Sync protected directories and protected patterns from the new
+        // configuration into the live in-memory state. Previously this method
+        // only stored the config struct, so policy changes from runtime callers
+        // were silently ignored by the filter.
         for (const auto& dir : config.protectedDirectories) {
             auto key = NormalizePath(dir);
             if (key.empty() ||
@@ -1707,106 +1680,6 @@ void FileProtectionImpl::CleanupOldBackups() {
     }
 }
 
-[[nodiscard]] bool FileProtectionImpl::AddToWhitelist(std::wstring_view processName,
-                                                       std::string_view authorizationToken) {
-    if (!VerifyAuthorizationToken(authorizationToken)) {
-        SS_LOG_WARN(L"FileProtection", L"Unauthorized attempt to modify whitelist");
-        return false;
-    }
-    if (processName.empty()) {
-        return false;
-    }
-
-    // Whitelist lookups in IsWhitelisted(uint32_t) lower-case the resolved
-    // process name before comparing; store the canonical lowercase form here
-    // so name-based whitelisting actually matches at policy-decision time.
-    std::wstring nameLower(processName);
-    std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), ::towlower);
-
-    std::unique_lock lock(m_mutex);
-    m_whitelistedProcesses.insert(nameLower);
-
-    SS_LOG_INFO(L"FileProtection", L"Added to whitelist: %ls", nameLower.c_str());
-    return true;
-}
-
-[[nodiscard]] bool FileProtectionImpl::RemoveFromWhitelist(std::wstring_view processName,
-                                                            std::string_view authorizationToken) {
-    if (!VerifyAuthorizationToken(authorizationToken)) {
-        SS_LOG_WARN(L"FileProtection", L"Unauthorized attempt to modify whitelist");
-        return false;
-    }
-    if (processName.empty()) {
-        return false;
-    }
-
-    std::wstring nameLower(processName);
-    std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), ::towlower);
-
-    std::unique_lock lock(m_mutex);
-    auto it = m_whitelistedProcesses.find(nameLower);
-    if (it != m_whitelistedProcesses.end()) {
-        m_whitelistedProcesses.erase(it);
-        SS_LOG_INFO(L"FileProtection", L"Removed from whitelist: %ls", nameLower.c_str());
-        return true;
-    }
-    return false;
-}
-
-[[nodiscard]] bool FileProtectionImpl::IsWhitelisted(std::wstring_view processName) const {
-    std::wstring nameLower(processName);
-    std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), ::towlower);
-    std::shared_lock lock(m_mutex);
-    return m_whitelistedProcesses.count(nameLower) > 0;
-}
-
-[[nodiscard]] bool FileProtectionImpl::IsWhitelisted(uint32_t processId) const {
-    std::shared_lock lock(m_mutex);
-
-    // Check cached PIDs
-    if (m_whitelistedPids.count(processId) > 0) {
-        return true;
-    }
-
-    // Resolve process name and check against name whitelist
-    auto nameOpt = Utils::ProcessUtils::GetProcessName(
-        static_cast<Utils::ProcessUtils::ProcessId>(processId));
-    if (!nameOpt.has_value()) {
-        return false;
-    }
-
-    std::wstring nameLower = *nameOpt;
-    std::transform(nameLower.begin(), nameLower.end(),
-                   nameLower.begin(), ::towlower);
-    if (m_whitelistedProcesses.count(nameLower) == 0) {
-        return false;
-    }
-
-    // HIGH-02 FIX: Validate process image signature to prevent name-spoofing bypass.
-    // An attacker can trivially rename a malicious executable to match a whitelisted name.
-    auto pathOpt = Utils::ProcessUtils::GetProcessPath(
-        static_cast<Utils::ProcessUtils::ProcessId>(processId));
-    if (!pathOpt.has_value()) {
-        SS_LOG_WARN(L"FileProtection", L"Whitelist check for PID %u: cannot resolve image path, denying", processId);
-        return false;
-    }
-
-    SignatureStatus sig = VerifyFileSignature(*pathOpt);
-    if (sig != SignatureStatus::Valid && sig != SignatureStatus::ShadowStrike) {
-        SS_LOG_WARN(L"FileProtection", L"Whitelist bypass attempt: PID %u name '%ls' is unsigned/untrusted",
-                    processId, nameLower.c_str());
-        return false;
-    }
-
-    return true;
-}
-
-[[nodiscard]] std::vector<std::wstring> FileProtectionImpl::GetWhitelistedProcesses() const {
-    std::shared_lock lock(m_mutex);
-    return std::vector<std::wstring>(m_whitelistedProcesses.begin(),
-                                      m_whitelistedProcesses.end());
-}
-
 [[nodiscard]] uint64_t FileProtectionImpl::RegisterEventCallback(
     FileProtectionEventCallback callback) {
 
@@ -1881,8 +1754,7 @@ void FileProtectionImpl::ClearEventHistory(std::string_view authorizationToken) 
     oss << "  \"mode\": \"" << GetProtectionModeName(m_config.mode) << "\",\n";
     oss << "  \"statistics\": " << m_stats.Snapshot().ToJson() << ",\n";
     oss << "  \"protectedFilesCount\": " << m_protectedFiles.size() << ",\n";
-    oss << "  \"protectedDirectoriesCount\": " << m_protectedDirectories.size() << ",\n";
-    oss << "  \"whitelistedProcessesCount\": " << m_whitelistedProcesses.size() << "\n";
+    oss << "  \"protectedDirectoriesCount\": " << m_protectedDirectories.size() << "\n";
     oss << "}";
 
     return oss.str();
@@ -1943,19 +1815,7 @@ void FileProtectionImpl::ClearEventHistory(std::string_view authorizationToken) 
         }
     }
 
-    // Test 5: Test whitelist operations
-    {
-        std::unique_lock lock(m_mutex);
-        size_t prevSize = m_whitelistedProcesses.size();
-        m_whitelistedProcesses.insert(L"_selftest_.exe");
-        if (m_whitelistedProcesses.size() != prevSize + 1) {
-            SS_LOG_ERROR(L"FileProtection", L"Self-test: Whitelist insert failed");
-            allPassed = false;
-        }
-        m_whitelistedProcesses.erase(L"_selftest_.exe");
-    }
-
-    // Test 6: Test configuration validation
+    // Test 5: Test configuration validation
     FileProtectionConfiguration testConfig;
     testConfig.integrityCheckIntervalMs = 5000;
     if (!testConfig.IsValid()) {
@@ -2647,28 +2507,6 @@ void FileProtection::CleanupOldBackups() {
 
 [[nodiscard]] bool FileProtection::SetBackupStoragePath(std::wstring_view path) {
     return m_impl->SetBackupStoragePath(path);
-}
-
-[[nodiscard]] bool FileProtection::AddToWhitelist(std::wstring_view processName,
-                                                   std::string_view authorizationToken) {
-    return m_impl->AddToWhitelist(processName, authorizationToken);
-}
-
-[[nodiscard]] bool FileProtection::RemoveFromWhitelist(std::wstring_view processName,
-                                                        std::string_view authorizationToken) {
-    return m_impl->RemoveFromWhitelist(processName, authorizationToken);
-}
-
-[[nodiscard]] bool FileProtection::IsWhitelisted(std::wstring_view processName) const {
-    return m_impl->IsWhitelisted(processName);
-}
-
-[[nodiscard]] bool FileProtection::IsWhitelisted(uint32_t processId) const {
-    return m_impl->IsWhitelisted(processId);
-}
-
-[[nodiscard]] std::vector<std::wstring> FileProtection::GetWhitelistedProcesses() const {
-    return m_impl->GetWhitelistedProcesses();
 }
 
 [[nodiscard]] uint64_t FileProtection::RegisterEventCallback(
