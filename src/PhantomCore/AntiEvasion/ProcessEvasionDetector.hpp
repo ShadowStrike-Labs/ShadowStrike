@@ -596,6 +596,124 @@ namespace ShadowStrike::AntiEvasion {
     };
 
     // ========================================================================
+    // INLINE-HOOK EVIDENCE (task 418)
+    // ========================================================================
+
+    /**
+     * @brief What the bytes of one probed system export in a target say about it.
+     *
+     * Decided by comparing the target's bytes with the module's own file at the same RVA,
+     * base relocations applied, never by the shape of the first instruction: on x64,
+     * kernel32.dll implements VirtualAlloc, VirtualProtect, WriteProcessMemory,
+     * ReadProcessMemory, OpenProcess and IsDebuggerPresent as `jmp [rip+X]` forwarding
+     * stubs into KERNELBASE.dll, byte-for-byte the same on disk and in every process.
+     */
+    enum class ProloguePatch : uint8_t {
+        Unmodified = 0,   ///< Equal to the file
+        Detour,           ///< Patched to a control transfer that leaves the module
+        Breakpoint,       ///< Patched to a trap: INT3, INT 3, INT 2D, INT1 or UD2
+        EarlyReturn,      ///< Patched to return before the function does its work
+        Modified,         ///< Patched otherwise: a code-integrity finding, not a hook
+    };
+
+    /**
+     * @brief Verdict on one probed export.
+     */
+    struct PrologueVerdict {
+        ProloguePatch patch = ProloguePatch::Unmodified;
+        size_t firstDifference = 0;    ///< Offset from the export of the first differing byte
+        bool destinationKnown = false;
+        uint64_t destination = 0;      ///< Where the patched code transfers to, when resolved
+
+        [[nodiscard]] bool IsHook() const noexcept {
+            return patch == ProloguePatch::Detour || patch == ProloguePatch::Breakpoint ||
+                   patch == ProloguePatch::EarlyReturn;
+        }
+    };
+
+    /**
+     * @brief The bytes of one probed export in the target and in its module file.
+     *
+     * Both spans cover the same RVAs and start entryOffset bytes before the export, so a
+     * short jump back into the hot-patch area in front of a function stays inside them.
+     */
+    struct PrologueWindow {
+        std::span<const uint8_t> memory;   ///< The target's bytes
+        std::span<const uint8_t> disk;     ///< The file's bytes, base relocations applied
+        size_t entryOffset = 0;            ///< Index of the export's first byte in both spans
+        uint64_t windowAddress = 0;        ///< Target address of memory[0]
+    };
+
+    /// @brief Reads one pointer of the target's width at an address; nullopt when unreadable.
+    using TargetPointerReader = std::function<std::optional<uint64_t>(uint64_t address)>;
+
+    /**
+     * @brief Where the import slot of an unmodified forwarding stub points.
+     */
+    enum class StubSlotState : uint8_t {
+        Expected = 0,   ///< Into the host module its import resolves to
+        NotYetBound,    ///< Still the file's own thunk value: the loader has not bound it yet
+        Redirected,     ///< Anywhere else: the slot was rewritten
+    };
+
+    /**
+     * @brief One base relocation entry of a module file.
+     */
+    struct ImageRelocation {
+        uint32_t rva = 0;
+        uint16_t type = 0;   ///< IMAGE_REL_BASED_* (3 HIGHLOW, 10 DIR64)
+    };
+
+    /**
+     * @brief Header fields that tell which file a mapped image was loaded from.
+     */
+    struct ImageIdentity {
+        uint16_t machine = 0;
+        uint32_t timeDateStamp = 0;
+        uint32_t sizeOfImage = 0;
+        uint32_t checkSum = 0;
+
+        [[nodiscard]] bool operator==(const ImageIdentity&) const noexcept = default;
+    };
+
+    /**
+     * @brief One inline-hook finding on a probed export.
+     */
+    struct InlineHookFinding {
+        std::wstring function;               ///< e.g. "kernel32.dll!VirtualAlloc"
+        ProloguePatch patch = ProloguePatch::Unmodified;
+        bool slotRedirected = false;         ///< Unmodified forwarding stub whose import slot points elsewhere
+        bool destinationKnown = false;
+        uint64_t destination = 0;
+        std::wstring details;
+
+        [[nodiscard]] bool IsHook() const noexcept {
+            return slotRedirected || patch == ProloguePatch::Detour ||
+                   patch == ProloguePatch::Breakpoint || patch == ProloguePatch::EarlyReturn;
+        }
+    };
+
+    /**
+     * @brief Result of one inline-hook check of a process.
+     *
+     * An empty findings list means clean only for the exports counted in exportsCompared.
+     * A process frozen inside its creation callback has no module list yet; it is reported
+     * in notEvaluated, never as clean.
+     */
+    struct InlineHookScan {
+        std::vector<InlineHookFinding> findings;
+        uint32_t exportsCompared = 0;            ///< Probed exports compared with their file
+        std::vector<std::wstring> notEvaluated;  ///< What could not be compared, and why
+
+        [[nodiscard]] bool HasHook() const noexcept {
+            for (const auto& finding : findings) {
+                if (finding.IsHook()) return true;
+            }
+            return false;
+        }
+    };
+
+    // ========================================================================
     // CALLBACKS
     // ========================================================================
 
@@ -715,6 +833,94 @@ namespace ShadowStrike::AntiEvasion {
             std::vector<ProcessMemoryRegionInfo>& outRegions,
             ProcessEvasionError* err = nullptr
         ) noexcept;
+
+        /**
+         * @brief Compare the probed ntdll.dll and kernel32.dll exports of a process with
+         *        their module files (task 418). Returns true when a hook was found.
+         */
+        [[nodiscard]] bool DetectInlineHooks(
+            uint32_t processId,
+            InlineHookScan& outScan,
+            ProcessEvasionError* err = nullptr
+        ) noexcept;
+
+        // ====================================================================
+        // EVIDENCE PREDICATES (pure and deterministic; task 418)
+        // ====================================================================
+
+        /**
+         * @brief Classify the target's bytes of one export against its file.
+         *
+         * Equal bytes are not a hook. Different bytes are decoded the way the CPU would run
+         * them, from the instruction holding the first difference: a control transfer that
+         * leaves [moduleBase, moduleBase + moduleSize) - or whose destination cannot be
+         * resolved - is a Detour, a trap is a Breakpoint, a return is an EarlyReturn, and
+         * anything else is Modified. A jump into the window is followed (hot-patch pairs).
+         * readPointer resolves an indirect transfer through a slot outside the window.
+         * nullopt when the window is malformed.
+         */
+        [[nodiscard]] static std::optional<PrologueVerdict> ClassifyPrologue(
+            const PrologueWindow& window,
+            bool is64Bit,
+            uint64_t moduleBase,
+            uint64_t moduleSize,
+            const TargetPointerReader& readPointer
+        ) noexcept;
+
+        /**
+         * @brief The slot an unmodified forwarding stub jumps through, if it is one.
+         *
+         * The first control transfer of the straight-line code at the export must be
+         * `jmp [rip+X]` (x64) or `jmp [abs32]` (x86); a hot-patch preamble before it
+         * (`mov edi, edi; push ebp; mov ebp, esp; pop ebp`) is allowed.
+         */
+        [[nodiscard]] static std::optional<uint64_t> FindStubSlot(
+            std::span<const uint8_t> code,
+            bool is64Bit,
+            uint64_t functionAddress
+        ) noexcept;
+
+        /**
+         * @brief Classify the value of a stub's import slot.
+         *
+         * fileValue is what the module file holds in that slot. A slot that still holds it
+         * has not been bound by the loader yet - a process analysed during its own loader
+         * initialisation - and proves nothing either way.
+         */
+        [[nodiscard]] static StubSlotState ClassifyStubSlot(
+            uint64_t slotValue,
+            uint64_t fileValue,
+            uint64_t hostBase,
+            uint64_t hostSize
+        ) noexcept;
+
+        /**
+         * @brief Apply a file's base relocations to bytes read from it at bytesRva.
+         *
+         * HIGHLOW and DIR64 entries lying wholly inside the bytes are applied with delta;
+         * an entry crossing an edge is left alone, so callers read a margin of at least 8
+         * bytes around what they compare. False when another type touches the bytes.
+         */
+        [[nodiscard]] static bool ApplyBaseRelocations(
+            std::span<uint8_t> bytes,
+            uint32_t bytesRva,
+            std::span<const ImageRelocation> relocations,
+            int64_t delta
+        ) noexcept;
+
+        /**
+         * @brief Machine, TimeDateStamp, SizeOfImage and CheckSum from PE headers.
+         */
+        [[nodiscard]] static std::optional<ImageIdentity> ReadImageIdentity(
+            std::span<const uint8_t> headers
+        ) noexcept;
+
+        /**
+         * @brief True when a command line hides what it runs or that it runs: an encoded
+         *        command (-enc), an inline base64 decode (frombase64) or a hidden window
+         *        (-w hidden). -NoProfile alone is none of these.
+         */
+        [[nodiscard]] static bool IsObfuscatedCommandLine(std::wstring_view commandLine) noexcept;
 
         // ====================================================================
         // CALLBACKS

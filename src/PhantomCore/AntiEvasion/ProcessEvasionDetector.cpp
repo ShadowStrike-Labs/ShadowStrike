@@ -130,8 +130,36 @@ namespace ShadowStrike::AntiEvasion {
     // ========================================================================
 
     namespace {
-        /// Maximum bytes to read for hook analysis
-        constexpr size_t MAX_HOOK_SCAN_BYTES = 64;
+        /// Bytes of each probed export compared with its module file (task 418)
+        constexpr size_t PROLOGUE_COMPARE_BYTES = 32;
+
+        /// Bytes compared in front of each probed export, so that a short jump back into
+        /// the hot-patch area before a function is followed instead of missed
+        constexpr size_t PROLOGUE_LEAD_BYTES = 8;
+
+        /// Bytes read from the file on both sides of the compared ones, so that every base
+        /// relocation touching them lies wholly inside what was read
+        constexpr size_t PROLOGUE_RELOCATION_MARGIN = 8;
+
+        /// Instructions a patched prologue is followed for, and jumps followed inside it
+        constexpr int PATCH_WALK_STEPS = 6;
+        constexpr int PATCH_WALK_HOPS = 3;
+
+        /// Instructions looked at for the jump of a forwarding stub (hot-patch preamble included)
+        constexpr int STUB_WALK_INSTRUCTIONS = 6;
+
+        /// Module files kept as comparison references (ntdll and kernel32, both architectures)
+        constexpr size_t MAX_MODULE_REFERENCES = 16;
+
+        /// Exports compared with their module file, per module (task 418)
+        const std::vector<std::pair<std::wstring, std::vector<std::string>>> HOOK_PROBES = {
+            {L"ntdll.dll", {"NtQueryInformationProcess", "NtCreateThreadEx", "NtAllocateVirtualMemory",
+                            "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtReadVirtualMemory",
+                            "NtOpenProcess", "NtClose", "NtQuerySystemInformation"}},
+            {L"kernel32.dll", {"VirtualAlloc", "VirtualProtect", "CreateRemoteThread",
+                               "WriteProcessMemory", "ReadProcessMemory", "OpenProcess",
+                               "IsDebuggerPresent", "GetTickCount"}},
+        };
 
         /// Maximum instructions to disassemble per function
         constexpr size_t MAX_INSTRUCTIONS_PER_FUNCTION = 32;
@@ -393,6 +421,34 @@ namespace ShadowStrike::AntiEvasion {
         /// NtQueryInformationThread function pointer
         NtQueryInformationThreadPtr m_pNtQueryInformationThread = nullptr;
 
+        /// What the inline-hook check compares a target against: per module file, the probed
+        /// exports' file bytes, and the import slots its forwarding stubs jump through
+        struct ModuleReference {
+            struct Probe {
+                std::string name;                          ///< Export name
+                uint32_t rva = 0;                          ///< Export RVA in this file
+                std::vector<uint8_t> bytes;                ///< File bytes from rva - lead - margin
+                std::vector<ImageRelocation> relocations;  ///< Base relocations touching them
+            };
+            struct ImportSlot {
+                std::string importedFrom;                  ///< DLL or API-set contract, lower case
+                std::string name;                          ///< Imported function name
+                uint64_t fileValue = 0;                    ///< The slot's value in the file, unbound
+            };
+            ImageIdentity identity;
+            uint64_t preferredBase = 0;
+            std::vector<Probe> probes;
+            std::unordered_map<uint32_t, ImportSlot> importSlots;   ///< IAT slot RVA -> import
+        };
+
+        /// Module references by file path and architecture, and stub hosts by contract.
+        /// A reference describes a file and is kept for the service's lifetime: a target
+        /// maps the same file until the next restart, and ReadImageIdentity rejects a
+        /// target whose mapped image is not the file at that path.
+        mutable std::mutex m_referenceMutex;
+        mutable std::unordered_map<std::wstring, std::shared_ptr<const ModuleReference>> m_moduleReferences;
+        mutable std::unordered_map<std::string, std::wstring> m_stubHosts;
+
         /// Known legitimate process paths (for masquerading detection)
         std::unordered_map<std::wstring, std::wstring> m_legitimateProcessPaths = {
             {L"svchost.exe", L"C:\\Windows\\System32\\svchost.exe"},
@@ -472,10 +528,11 @@ namespace ShadowStrike::AntiEvasion {
         [[nodiscard]] bool DetectProcessHollowing(HANDLE hProcess, uint32_t processId) const noexcept;
         [[nodiscard]] bool DetectReflectiveDLLInjection(HANDLE hProcess, std::vector<ProcessMemoryRegionInfo>& regions) const noexcept;
 
-        // Hook detection using PhantomDisassembler
-        [[nodiscard]] bool DetectInlineHooks(HANDLE hProcess, bool is64Bit, std::vector<std::wstring>& hookedFunctions) const noexcept;
+        // Inline-hook detection: the target's bytes compared with the module file (task 418)
+        void DetectInlineHooks(HANDLE hProcess, bool is64Bit, InlineHookScan& out) const noexcept;
+        [[nodiscard]] std::shared_ptr<const ModuleReference> GetModuleReference(const std::wstring& path, bool is64Bit) const noexcept;
+        [[nodiscard]] std::wstring ResolveStubHost(const std::string& importedFrom) const noexcept;
         [[nodiscard]] bool DetectIATHooks(HANDLE hProcess, const std::wstring& modulePath, std::vector<std::wstring>& hookedImports) const noexcept;
-        [[nodiscard]] bool AnalyzeFunctionPrologue(const uint8_t* code, size_t size, bool is64Bit, std::wstring& hookType) const noexcept;
 
         // Anti-debug detection using PhantomDisassembler
         [[nodiscard]] bool DetectAntiDebugInstructions(HANDLE hProcess, const std::wstring& modulePath, std::vector<std::wstring>& techniques) const noexcept;
@@ -1324,203 +1381,957 @@ namespace ShadowStrike::AntiEvasion {
     }
 
     // ========================================================================
-    // IMPL: HOOK DETECTION USING PHANTOMDISASSEMBLER
+    // IMPL: INLINE-HOOK DETECTION (task 418)
     // ========================================================================
+    //
+    // A HOOK IS A DIFFERENCE FROM THE FILE. This check used to call the first
+    // instruction of a probed export a hook whenever it was a JMP, and never looked at
+    // the module's own bytes. On x64, six of the eight probed kernel32 exports ARE a
+    // jump: VirtualAlloc, VirtualProtect, WriteProcessMemory, ReadProcessMemory,
+    // OpenProcess and IsDebuggerPresent are 7-byte `jmp [rip+X]` stubs through
+    // kernel32's own import slots into KERNELBASE.dll, identical on disk and in every
+    // process. Every process analysed after its loader ran scored six High detections
+    // (6 x 42.5 -> 100), and the same flag armed the Critical command-line rule in
+    // AnalyzeProcessInternal. For a WoW64 target the export offsets came from this
+    // 64-bit service's kernel32 and were read inside the target's 32-bit one.
+    //
+    // Each probed export is now resolved in the file the TARGET mapped, for the target's
+    // architecture, and its bytes are compared with that file at the same RVA, base
+    // relocations applied. Equal bytes are not a hook, and an unmodified stub's import
+    // slot must point into the module its import resolves to. Different bytes are
+    // decoded the way the CPU would run them (ClassifyPrologue). Every patch the old
+    // rule convicted - E9/EB/FF 25 jumps, calls, push/ret, mov reg/jmp reg, INT3 and
+    // INT 2D - still differs from the file and is still decoded; mid-prologue patches,
+    // early returns and redirected stub slots are new coverage.
 
-    bool ProcessEvasionDetector::Impl::DetectInlineHooks(
-        HANDLE hProcess,
-        bool is64Bit,
-        std::vector<std::wstring>& hookedFunctions
-    ) const noexcept {
-        try {
-            hookedFunctions.clear();
-
-            if (!m_disasmInitialized) {
-                return false;
+    namespace {
+        /// Lower-case copy of a module name or path (ASCII range; Windows names are)
+        std::wstring LowerAscii(std::wstring_view text) {
+            std::wstring out(text);
+            for (auto& ch : out) {
+                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
             }
+            return out;
+        }
 
-            // Check critical APIs in ntdll and kernel32
-            const std::pair<const wchar_t*, std::vector<const char*>> criticalModules[] = {
-                {L"ntdll.dll", {"NtQueryInformationProcess", "NtCreateThreadEx", "NtAllocateVirtualMemory",
-                               "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtReadVirtualMemory",
-                               "NtOpenProcess", "NtClose", "NtQuerySystemInformation"}},
-                {L"kernel32.dll", {"VirtualAlloc", "VirtualProtect", "CreateRemoteThread",
-                                  "WriteProcessMemory", "ReadProcessMemory", "OpenProcess",
-                                  "IsDebuggerPresent", "GetTickCount"}}
-            };
+        std::string LowerAscii(std::string_view text) {
+            std::string out(text);
+            for (auto& ch : out) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            return out;
+        }
 
-            for (const auto& [moduleName, functions] : criticalModules) {
-                HMODULE hLocalMod = GetModuleHandleW(moduleName);
-                if (!hLocalMod) continue;
+        std::wstring FileNameOf(std::wstring_view path) {
+            const size_t slash = path.find_last_of(L"\\/");
+            return std::wstring(slash == std::wstring_view::npos ? path : path.substr(slash + 1));
+        }
 
-                // Resolve module base in TARGET process for cross-arch correctness
-                // Same-arch: ASLR bases match, but enumerate target anyway for robustness
-                HMODULE hTargetMod = nullptr;
-                {
-                    constexpr DWORD MAX_MODS = 256;
-                    HMODULE hMods[MAX_MODS] = {};
-                    DWORD cbNeeded = 0;
-                    if (EnumProcessModulesEx(hProcess, hMods, sizeof(hMods), &cbNeeded, LIST_MODULES_ALL)) {
-                        const DWORD modCount = static_cast<DWORD>(std::min<size_t>(cbNeeded / sizeof(HMODULE), MAX_MODS));
-                        for (DWORD i = 0; i < modCount; ++i) {
-                            wchar_t modName[MAX_PATH] = {};
-                            if (GetModuleBaseNameW(hProcess, hMods[i], modName, MAX_PATH)) {
-                                if (_wcsicmp(modName, moduleName) == 0) {
-                                    hTargetMod = hMods[i];
-                                    break;
-                                }
-                            }
+        /// The file behind an image mapping, as a DOS path. GetModuleFileNameExW is not used:
+        /// for a WoW64 target it reports the 32-bit loader's System32 name of a module the
+        /// kernel mapped from SysWOW64 (measured, build\inv418bc\live_r2_harness.out.txt).
+        std::wstring MappedImagePath(HANDLE hProcess, const void* base) {
+            wchar_t device[MAX_PATH * 2] = {};
+            const DWORD length = GetMappedFileNameW(hProcess, const_cast<void*>(base), device,
+                static_cast<DWORD>(std::size(device)));
+            if (length == 0 || length >= std::size(device)) {
+                return {};
+            }
+            return Utils::FileUtils::DevicePathToDosPath(std::wstring_view(device, length));
+        }
+
+        /// File bytes as the loader maps them at an RVA: header bytes, section raw data,
+        /// and zeros where no raw data lies (past a section's raw size, or between sections)
+        void ReadMappedImage(const PEParser::PEParser& parser, const PEParser::PEInfo& info,
+                             uint32_t rva, std::span<uint8_t> out) noexcept {
+            std::fill(out.begin(), out.end(), uint8_t{ 0 });
+            const auto* reader = parser.GetReader();
+            if (!reader) {
+                return;
+            }
+            for (size_t i = 0; i < out.size(); ++i) {
+                const uint64_t at = static_cast<uint64_t>(rva) + i;
+                std::optional<uint64_t> fileOffset;
+                if (at < info.sizeOfHeaders) {
+                    fileOffset = at;
+                }
+                else {
+                    for (const auto& section : info.sections) {
+                        if (at >= section.virtualAddress && at - section.virtualAddress < section.rawSize) {
+                            fileOffset = static_cast<uint64_t>(section.rawAddress) + (at - section.virtualAddress);
+                            break;
                         }
                     }
                 }
-                if (!hTargetMod) continue;
-
-                for (const char* funcName : functions) {
-                    FARPROC localProc = GetProcAddress(hLocalMod, funcName);
-                    if (!localProc) continue;
-
-                    // Compute function offset within module, then apply to target base
-                    const auto funcOffset = reinterpret_cast<uintptr_t>(localProc) -
-                                            reinterpret_cast<uintptr_t>(hLocalMod);
-                    void* targetFuncAddr = reinterpret_cast<void*>(
-                        reinterpret_cast<uintptr_t>(hTargetMod) + funcOffset);
-
-                    // Read function prologue from target process
-                    uint8_t codeBuffer[MAX_HOOK_SCAN_BYTES] = {};
-                    SIZE_T bytesRead = 0;
-
-                    if (!ReadProcessMemory(hProcess, targetFuncAddr, codeBuffer, MAX_HOOK_SCAN_BYTES, &bytesRead)) {
-                        continue;
-                    }
-
-                    // Analyze prologue with PhantomDisassembler
-                    std::wstring hookType;
-                    if (AnalyzeFunctionPrologue(codeBuffer, bytesRead, is64Bit, hookType)) {
-                        std::wstring funcInfo = std::format(L"{}!{} - {}",
-                            moduleName,
-                            Utils::StringUtils::ToWide(funcName),
-                            hookType);
-                        hookedFunctions.push_back(funcInfo);
-                    }
+                uint8_t value = 0;
+                if (fileOffset && reader->ReadByte(static_cast<size_t>(*fileOffset), value)) {
+                    out[i] = value;
                 }
             }
-
-            return !hookedFunctions.empty();
         }
-        catch (...) {
-            return false;
+
+        // ---------------------------------------------------------------------
+        // ADDRESSING READ FROM THE INSTRUCTION BYTES
+        // ---------------------------------------------------------------------
+        // PhantomDisassembler gives the length, mnemonic, relative-branch displacement
+        // and immediates reliably, but leaves the memory displacement at zero for FF /2
+        // and /4 (`call`/`jmp [mem]`), the group-1 and F6/F7 forms with an immediate and
+        // C6/C7, reports `jmp rax` as EAX, and gives the moffs forms A0-A3 no operands
+        // (measured, build\inv418bc\disasm_probe.cpp). The predicates here need exactly
+        // those encodings, so they read the addressing from the bytes themselves.
+        struct RawAccess {
+            uint8_t opcode = 0;
+            uint8_t opcodeMap = 0;      ///< 0 one-byte, 1 0F, 2 0F38, 3 0F3A
+            bool rexW = false;
+            bool rexB = false;
+            uint8_t modrmDigit = 0;     ///< ModRM.reg without REX: the /digit of group opcodes
+            int modrmRegister = -1;     ///< ModRM.reg with REX.R (0..15 = rax..r15)
+            int registerOperand = -1;   ///< mod == 3: the r/m register (0..15)
+            bool memory = false;        ///< The instruction has a memory operand
+            bool ripRelative = false;   ///< [rip + disp32]
+            bool absolute = false;      ///< No base and no index: [disp32] or a moffs address
+            int baseRegister = -1;      ///< 0..15 when a base register is used
+            bool hasIndex = false;
+            int64_t displacement = 0;   ///< Sign-extended displacement, or the moffs address
+        };
+
+        RawAccess ReadRawAccess(const uint8_t* code, size_t available,
+                                const Phantom::Disasm::DecodedInstruction& ins, bool is64Bit) noexcept {
+            RawAccess access;
+            const size_t length = std::min<size_t>(ins.length, available);
+            if (ins.encoding.has_vex || ins.encoding.has_evex) {
+                return access;
+            }
+            size_t pos = 0;
+            bool addressOverride = false;
+            while (pos < length) {
+                const uint8_t b = code[pos];
+                if (b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 ||
+                    b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3) {
+                    addressOverride = addressOverride || (b == 0x67);
+                    ++pos;
+                    continue;
+                }
+                break;
+            }
+            uint8_t rex = 0;
+            if (is64Bit && pos < length && (code[pos] & 0xF0) == 0x40) {
+                rex = code[pos++];
+            }
+            if (pos >= length) {
+                return access;
+            }
+            if (code[pos] == 0x0F) {
+                ++pos;
+                if (pos < length && (code[pos] == 0x38 || code[pos] == 0x3A)) {
+                    access.opcodeMap = (code[pos] == 0x38) ? 2 : 3;
+                    ++pos;
+                }
+                else {
+                    access.opcodeMap = 1;
+                }
+            }
+            if (pos >= length) {
+                return access;
+            }
+            access.opcode = code[pos++];
+            access.rexW = (rex & 0x8) != 0;
+            access.rexB = (rex & 0x1) != 0;
+
+            if (access.opcodeMap == 0 && access.opcode >= 0xA0 && access.opcode <= 0xA3) {
+                const size_t width = is64Bit ? (addressOverride ? 4 : 8) : (addressOverride ? 2 : 4);
+                if (pos + width > length) {
+                    return access;
+                }
+                uint64_t address = 0;
+                for (size_t i = 0; i < width; ++i) {
+                    address |= static_cast<uint64_t>(code[pos + i]) << (8 * i);
+                }
+                access.memory = true;
+                access.absolute = true;
+                access.displacement = static_cast<int64_t>(address);
+                access.modrmRegister = 0;   // the accumulator
+                return access;
+            }
+            if (!ins.has_modrm || pos >= length) {
+                return access;
+            }
+            const uint8_t modrm = code[pos++];
+            const uint8_t mod = static_cast<uint8_t>(modrm >> 6);
+            const uint8_t rm = static_cast<uint8_t>(modrm & 7);
+            access.modrmDigit = static_cast<uint8_t>((modrm >> 3) & 7);
+            access.modrmRegister = access.modrmDigit | ((rex & 0x4) ? 8 : 0);
+            if (mod == 3) {
+                access.registerOperand = rm | ((rex & 0x1) ? 8 : 0);
+                return access;
+            }
+            if (addressOverride && !is64Bit) {
+                return access;   // 16-bit addressing is not decoded here
+            }
+            size_t displacementSize = (mod == 1) ? 1 : (mod == 2) ? 4 : 0;
+            if (rm == 4) {
+                if (pos >= length) {
+                    return access;
+                }
+                const uint8_t sib = code[pos++];
+                const int index = ((sib >> 3) & 7) | ((rex & 0x2) ? 8 : 0);
+                const int base = sib & 7;
+                access.hasIndex = (index != 4);
+                if (base == 5 && mod == 0) {
+                    displacementSize = 4;
+                }
+                else {
+                    access.baseRegister = base | ((rex & 0x1) ? 8 : 0);
+                }
+                access.absolute = (access.baseRegister < 0 && !access.hasIndex);
+            }
+            else if (rm == 5 && mod == 0) {
+                displacementSize = 4;
+                access.ripRelative = is64Bit;
+                access.absolute = !is64Bit;
+            }
+            else {
+                access.baseRegister = rm | ((rex & 0x1) ? 8 : 0);
+            }
+            if (pos + displacementSize > length) {
+                return access;
+            }
+            if (displacementSize == 1) {
+                access.displacement = static_cast<int8_t>(code[pos]);
+            }
+            else if (displacementSize == 4) {
+                int32_t value = 0;
+                std::memcpy(&value, code + pos, sizeof(value));
+                access.displacement = value;
+            }
+            access.memory = true;
+            return access;
+        }
+
+        bool IsControlTransfer(Phantom::Disasm::Mnemonic mnemonic) noexcept {
+            using M = Phantom::Disasm::Mnemonic;
+            switch (mnemonic) {
+            case M::JMP: case M::CALL: case M::RET: case M::RETF:
+            case M::LOOP: case M::LOOPE: case M::LOOPNE:
+            case M::JZ: case M::JNZ: case M::JO: case M::JNO: case M::JP: case M::JNP:
+            case M::JS: case M::JNS: case M::JB: case M::JBE: case M::JL: case M::JLE:
+            case M::JNB: case M::JNBE: case M::JNL: case M::JNLE:
+            case M::JCXZ: case M::JECXZ: case M::JRCXZ:
+            case M::INT: case M::INT1: case M::INT3: case M::INTO:
+            case M::IRET: case M::IRETD: case M::IRETQ:
+            case M::SYSCALL: case M::SYSENTER: case M::SYSEXIT: case M::SYSRET:
+            case M::HLT: case M::UD0: case M::UD1: case M::UD2:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        /// INT3, INT 3, INT 2D, INT1 (ICEBP) and UD2: the traps a breakpoint hook plants
+        bool IsTrapInstruction(const Phantom::Disasm::DecodedInstruction& ins,
+                               const Phantom::Disasm::DecodedOperand* ops) noexcept {
+            using M = Phantom::Disasm::Mnemonic;
+            if (ins.mnemonic == M::INT3 || ins.mnemonic == M::INT1 || ins.mnemonic == M::UD2) {
+                return true;
+            }
+            return ins.mnemonic == M::INT && ins.operand_count > 0 &&
+                   ops[0].type == Phantom::Disasm::OperandType::IMMEDIATE &&
+                   (ops[0].imm.value.u == 0x03 || ops[0].imm.value.u == 0x2D);
+        }
+
+        std::wstring DescribePatch(const PrologueVerdict& verdict, std::wstring_view moduleName) {
+            switch (verdict.patch) {
+            case ProloguePatch::Detour:
+                return verdict.destinationKnown
+                    ? std::format(L"patched at +{}: control transfer to 0x{:X}, outside {}",
+                        verdict.firstDifference, verdict.destination, moduleName)
+                    : std::format(L"patched at +{}: control transfer to an address that cannot be read",
+                        verdict.firstDifference);
+            case ProloguePatch::Breakpoint:
+                return std::format(L"patched at +{}: trap instruction (breakpoint hook)", verdict.firstDifference);
+            case ProloguePatch::EarlyReturn:
+                return std::format(L"patched at +{}: returns before the function runs", verdict.firstDifference);
+            case ProloguePatch::Modified:
+                return verdict.destinationKnown
+                    ? std::format(L"patched at +{}: differs from the file, transfers to 0x{:X} inside {}",
+                        verdict.firstDifference, verdict.destination, moduleName)
+                    : std::format(L"patched at +{}: differs from the file, no control transfer leaves {}",
+                        verdict.firstDifference, moduleName);
+            default:
+                return {};
+            }
         }
     }
 
-    bool ProcessEvasionDetector::Impl::AnalyzeFunctionPrologue(
-        const uint8_t* code,
-        size_t size,
+    std::optional<PrologueVerdict> ProcessEvasionDetector::ClassifyPrologue(
+        const PrologueWindow& window,
         bool is64Bit,
-        std::wstring& hookType
-    ) const noexcept {
-        if (!m_disasmInitialized || size == 0) {
-            return false;
-        }
-
-        Phantom::Disasm::Decoder& decoder = is64Bit ?
-            const_cast<Phantom::Disasm::Decoder&>(m_decoder64) :
-            const_cast<Phantom::Disasm::Decoder&>(m_decoder32);
-
-        Phantom::Disasm::DecodedInstruction instruction;
-        Phantom::Disasm::DecodedOperand operands[Phantom::Disasm::MAX_OPERANDS];
-
-        // Decode the first instruction
-        if (!Phantom::Disasm::IsSuccess(decoder.DecodeFull(code, size, instruction, operands))) {
-            return false;
-        }
-
-        // Check for common hook patterns
-        switch (instruction.mnemonic) {
-        case Phantom::Disasm::Mnemonic::JMP:
-            // Any JMP as first instruction is suspicious
-            if (instruction.length == 5 && code[0] == 0xE9) {
-                hookType = L"JMP rel32 (5-byte inline hook)";
+        uint64_t moduleBase,
+        uint64_t moduleSize,
+        const TargetPointerReader& readPointer
+    ) noexcept {
+        try {
+            const std::span<const uint8_t> memory = window.memory;
+            const std::span<const uint8_t> disk = window.disk;
+            if (memory.size() != disk.size() || window.entryOffset >= memory.size()) {
+                return std::nullopt;
             }
-            else if (instruction.length == 6 && code[0] == 0xFF && code[1] == 0x25) {
-                hookType = L"JMP [RIP+disp32] (indirect hook)";
+
+            PrologueVerdict verdict;
+            size_t firstDifference = memory.size();
+            for (size_t i = window.entryOffset; i < memory.size(); ++i) {
+                if (memory[i] != disk[i]) {
+                    firstDifference = i;
+                    break;
+                }
             }
-            else if (instruction.length == 2 && code[0] == 0xEB) {
-                hookType = L"JMP rel8 (short jump hook)";
+            if (firstDifference == memory.size()) {
+                return verdict;   // the file's own bytes
+            }
+            verdict.patch = ProloguePatch::Modified;
+            verdict.firstDifference = firstDifference - window.entryOffset;
+
+            using M = Phantom::Disasm::Mnemonic;
+            using OT = Phantom::Disasm::OperandType;
+            Phantom::Disasm::Decoder decoder;
+            if (decoder.Init(is64Bit ? Phantom::Disasm::MachineMode::Long64
+                                     : Phantom::Disasm::MachineMode::Legacy32) != Phantom::Disasm::Status::Success) {
+                return std::nullopt;
+            }
+            const uint64_t addressMask = is64Bit ? ~0ULL : 0xFFFFFFFFULL;
+            const size_t pointerSize = is64Bit ? 8 : 4;
+            Phantom::Disasm::DecodedInstruction ins;
+            Phantom::Disasm::DecodedOperand ops[Phantom::Disasm::MAX_OPERANDS];
+            const auto decodeAt = [&](size_t offset) {
+                return offset < memory.size() &&
+                       Phantom::Disasm::IsSuccess(decoder.DecodeFull(memory.data() + offset,
+                           memory.size() - offset, ins, ops));
+            };
+            const auto patchedAt = [&](size_t offset, size_t length) {
+                for (size_t i = offset; i < offset + length && i < memory.size(); ++i) {
+                    if (memory[i] != disk[i]) return true;
+                }
+                return false;
+            };
+            const auto windowOffset = [&](uint64_t address, size_t length) -> std::optional<size_t> {
+                if (address < window.windowAddress) return std::nullopt;
+                const uint64_t offset = address - window.windowAddress;
+                if (offset > memory.size() || memory.size() - offset < length) return std::nullopt;
+                return static_cast<size_t>(offset);
+            };
+            const auto transferTo = [&](uint64_t destination) {
+                verdict.destinationKnown = true;
+                verdict.destination = destination;
+                const bool insideModule = destination >= moduleBase && destination - moduleBase < moduleSize;
+                verdict.patch = insideModule ? ProloguePatch::Modified : ProloguePatch::Detour;
+                return verdict;
+            };
+
+            // The instruction holding the first differing byte; everything before it is
+            // the file's own code, decoded on the same boundaries.
+            size_t pos = window.entryOffset;
+            for (;;) {
+                if (!decodeAt(pos)) return verdict;
+                if (pos + ins.length > firstDifference) break;
+                pos += ins.length;
+            }
+
+            // Follow the patched code. Every instruction looked at is one the patch wrote,
+            // or the file's own instruction that consumes a value the patch loaded or pushed
+            // (mov rax, imm64 / jmp rax; push imm / ret). Reaching any other instruction of
+            // the file means the patch itself transferred nowhere: the file's own jumps, such
+            // as a stub's jmp [slot] after a changed preamble, are not the patch's.
+            struct Setup {
+                bool active = false;
+                bool pushed = false;
+                int reg = -1;
+                uint64_t value = 0;
+            } setup;
+            int hops = 0;
+            for (int step = 0; step < PATCH_WALK_STEPS; ++step) {
+                if (!decodeAt(pos)) return verdict;
+                const size_t length = ins.length;
+                const RawAccess raw = ReadRawAccess(memory.data() + pos, memory.size() - pos, ins, is64Bit);
+                const uint64_t next = (window.windowAddress + pos + length) & addressMask;
+                const bool consumesSetup = setup.active && (
+                    ((ins.mnemonic == M::RET || ins.mnemonic == M::RETF) && setup.pushed) ||
+                    ((ins.mnemonic == M::JMP || ins.mnemonic == M::CALL) && !setup.pushed &&
+                     raw.registerOperand >= 0 && raw.registerOperand == setup.reg) ||
+                    (ins.mnemonic == M::PUSH && !setup.pushed && raw.opcodeMap == 0 &&
+                     raw.opcode >= 0x50 && raw.opcode <= 0x57 &&
+                     ((raw.opcode & 7) | (raw.rexB ? 8 : 0)) == setup.reg) ||
+                    (ins.mnemonic == M::MOV && setup.pushed && is64Bit && raw.opcodeMap == 0 &&
+                     raw.opcode == 0xC7 && raw.modrmDigit == 0 && raw.memory && raw.baseRegister == 4 &&
+                     !raw.hasIndex && raw.displacement == 4));
+                if (!patchedAt(pos, length) && !consumesSetup) {
+                    return verdict;   // past the patch without a transfer of its own: Modified
+                }
+
+                if (IsTrapInstruction(ins, ops)) {
+                    verdict.patch = ProloguePatch::Breakpoint;
+                    return verdict;
+                }
+                if (ins.mnemonic == M::RET || ins.mnemonic == M::RETF) {
+                    if (setup.active && setup.pushed) {
+                        return transferTo(setup.value);
+                    }
+                    verdict.patch = ProloguePatch::EarlyReturn;
+                    return verdict;
+                }
+                if (ins.mnemonic == M::JMP || ins.mnemonic == M::CALL) {
+                    std::optional<uint64_t> destination;
+                    if (ins.operand_count > 0 && ops[0].type == OT::RELATIVE_OFFSET) {
+                        destination = (next + static_cast<uint64_t>(ops[0].imm.value.s)) & addressMask;
+                    }
+                    else if (raw.memory && (raw.ripRelative || raw.absolute)) {
+                        const uint64_t slot = raw.ripRelative
+                            ? (next + static_cast<uint64_t>(raw.displacement)) & addressMask
+                            : static_cast<uint64_t>(raw.displacement) & addressMask;
+                        if (const auto inside = windowOffset(slot, pointerSize)) {
+                            uint64_t value = 0;
+                            std::memcpy(&value, memory.data() + *inside, pointerSize);
+                            destination = value;
+                        }
+                        else if (readPointer) {
+                            destination = readPointer(slot);
+                        }
+                    }
+                    else if (raw.registerOperand >= 0 && setup.active && !setup.pushed &&
+                             setup.reg == raw.registerOperand) {
+                        destination = setup.value;
+                    }
+                    if (!destination) {
+                        verdict.patch = ProloguePatch::Detour;   // patched in, destination unreadable
+                        verdict.destinationKnown = false;
+                        return verdict;
+                    }
+                    if (ins.mnemonic == M::JMP) {
+                        if (const auto target = windowOffset(*destination, 1)) {
+                            // A jump inside the window, such as the hot-patch `jmp $-5`; what it
+                            // lands on must itself be patched to carry on (checked above)
+                            if (++hops > PATCH_WALK_HOPS) return verdict;
+                            pos = *target;
+                            setup = Setup{};
+                            continue;
+                        }
+                    }
+                    return transferTo(*destination);
+                }
+                if (ins.mnemonic == M::PUSH) {
+                    if (ins.operand_count > 0 && ops[0].type == OT::IMMEDIATE) {
+                        const uint64_t value = is64Bit ? static_cast<uint64_t>(ops[0].imm.value.s)
+                                                       : (ops[0].imm.value.u & 0xFFFFFFFFULL);
+                        setup = Setup{ true, true, -1, value };
+                    }
+                    else if (raw.opcodeMap == 0 && raw.opcode >= 0x50 && raw.opcode <= 0x57) {
+                        const int reg = (raw.opcode & 7) | (raw.rexB ? 8 : 0);
+                        if (setup.active && !setup.pushed && setup.reg == reg) {
+                            setup.pushed = true;
+                        }
+                    }
+                    pos += length;
+                    continue;
+                }
+                if (ins.mnemonic == M::MOV && raw.opcodeMap == 0 && ins.operand_count > 1) {
+                    if (raw.opcode >= 0xB8 && raw.opcode <= 0xBF) {
+                        const int reg = (raw.opcode & 7) | (raw.rexB ? 8 : 0);
+                        const uint64_t value = raw.rexW ? ops[1].imm.value.u
+                                                        : (ops[1].imm.value.u & 0xFFFFFFFFULL);
+                        setup = Setup{ true, false, reg, value };
+                        pos += length;
+                        continue;
+                    }
+                    if (raw.opcode == 0xC7 && raw.modrmDigit == 0) {
+                        const uint64_t imm32 = ops[1].imm.value.u & 0xFFFFFFFFULL;
+                        if (raw.registerOperand >= 0) {
+                            const uint64_t value = raw.rexW
+                                ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(imm32))))
+                                : imm32;
+                            setup = Setup{ true, false, raw.registerOperand, value };
+                        }
+                        else if (is64Bit && setup.active && setup.pushed && raw.memory &&
+                                 raw.baseRegister == 4 && !raw.hasIndex && raw.displacement == 4) {
+                            // push lo32; mov dword ptr [rsp+4], hi32; ret - the 14-byte absolute jump
+                            setup.value = (setup.value & 0xFFFFFFFFULL) | (imm32 << 32);
+                        }
+                        pos += length;
+                        continue;
+                    }
+                }
+                if (IsControlTransfer(ins.mnemonic)) {
+                    return verdict;   // a conditional branch or a system call: Modified
+                }
+                pos += length;
+            }
+            return verdict;
+        }
+        catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    std::optional<uint64_t> ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t> code,
+        bool is64Bit,
+        uint64_t functionAddress
+    ) noexcept {
+        try {
+            Phantom::Disasm::Decoder decoder;
+            if (decoder.Init(is64Bit ? Phantom::Disasm::MachineMode::Long64
+                                     : Phantom::Disasm::MachineMode::Legacy32) != Phantom::Disasm::Status::Success) {
+                return std::nullopt;
+            }
+            const uint64_t addressMask = is64Bit ? ~0ULL : 0xFFFFFFFFULL;
+            Phantom::Disasm::DecodedInstruction ins;
+            Phantom::Disasm::DecodedOperand ops[Phantom::Disasm::MAX_OPERANDS];
+            size_t pos = 0;
+            for (int i = 0; i < STUB_WALK_INSTRUCTIONS && pos < code.size(); ++i) {
+                if (!Phantom::Disasm::IsSuccess(decoder.DecodeFull(code.data() + pos, code.size() - pos, ins, ops))) {
+                    return std::nullopt;
+                }
+                if (!IsControlTransfer(ins.mnemonic)) {
+                    pos += ins.length;
+                    continue;
+                }
+                if (ins.mnemonic != Phantom::Disasm::Mnemonic::JMP) {
+                    return std::nullopt;
+                }
+                const RawAccess raw = ReadRawAccess(code.data() + pos, code.size() - pos, ins, is64Bit);
+                if (is64Bit && raw.memory && raw.ripRelative) {
+                    return (functionAddress + pos + ins.length + static_cast<uint64_t>(raw.displacement)) & addressMask;
+                }
+                if (!is64Bit && raw.memory && raw.absolute) {
+                    return static_cast<uint64_t>(raw.displacement) & addressMask;
+                }
+                return std::nullopt;
+            }
+            return std::nullopt;
+        }
+        catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    StubSlotState ProcessEvasionDetector::ClassifyStubSlot(
+        uint64_t slotValue,
+        uint64_t fileValue,
+        uint64_t hostBase,
+        uint64_t hostSize
+    ) noexcept {
+        if (slotValue == fileValue) {
+            return StubSlotState::NotYetBound;
+        }
+        if (hostSize != 0 && slotValue >= hostBase && slotValue - hostBase < hostSize) {
+            return StubSlotState::Expected;
+        }
+        return StubSlotState::Redirected;
+    }
+
+    bool ProcessEvasionDetector::ApplyBaseRelocations(
+        std::span<uint8_t> bytes,
+        uint32_t bytesRva,
+        std::span<const ImageRelocation> relocations,
+        int64_t delta
+    ) noexcept {
+        constexpr uint16_t RELOC_ABSOLUTE = 0;
+        constexpr uint16_t RELOC_HIGHLOW = 3;
+        constexpr uint16_t RELOC_DIR64 = 10;
+        const uint64_t begin = bytesRva;
+        const uint64_t end = begin + bytes.size();
+        for (const auto& relocation : relocations) {
+            if (relocation.type == RELOC_ABSOLUTE) {
+                continue;   // padding entry
+            }
+            const size_t width = (relocation.type == RELOC_HIGHLOW) ? 4 : (relocation.type == RELOC_DIR64) ? 8 : 0;
+            const uint64_t at = relocation.rva;
+            const uint64_t reach = (width != 0) ? width : 8;
+            if (at + reach <= begin || at >= end) {
+                continue;   // does not touch these bytes
+            }
+            if (width == 0) {
+                return false;   // a relocation type this comparison does not reproduce
+            }
+            if (at < begin || at + width > end) {
+                continue;   // crosses an edge, so it lies outside what callers compare
+            }
+            const size_t offset = static_cast<size_t>(at - begin);
+            if (width == 4) {
+                uint32_t value = 0;
+                std::memcpy(&value, bytes.data() + offset, sizeof(value));
+                value += static_cast<uint32_t>(static_cast<uint64_t>(delta));
+                std::memcpy(bytes.data() + offset, &value, sizeof(value));
             }
             else {
-                hookType = L"JMP instruction (inline hook)";
+                uint64_t value = 0;
+                std::memcpy(&value, bytes.data() + offset, sizeof(value));
+                value += static_cast<uint64_t>(delta);
+                std::memcpy(bytes.data() + offset, &value, sizeof(value));
             }
-            return true;
-
-        case Phantom::Disasm::Mnemonic::CALL:
-            // CALL as first instruction is suspicious
-            hookType = L"CALL instruction (detour hook)";
-            return true;
-
-        case Phantom::Disasm::Mnemonic::PUSH:
-            // Check for PUSH addr; RET pattern
-            if (instruction.operand_count > 0 &&
-                operands[0].type == Phantom::Disasm::OperandType::IMMEDIATE) {
-                // Decode next instruction
-                Phantom::Disasm::DecodedInstruction nextInstr;
-                Phantom::Disasm::DecodedOperand nextOps[Phantom::Disasm::MAX_OPERANDS];
-                if (Phantom::Disasm::IsSuccess(decoder.DecodeFull(
-                    code + instruction.length,
-                    size - instruction.length,
-                    nextInstr,
-                    nextOps))) {
-                    if (nextInstr.mnemonic == Phantom::Disasm::Mnemonic::RET) {
-                        hookType = L"PUSH/RET gadget (trampoline hook)";
-                        return true;
-                    }
-                }
-            }
-            break;
-
-        case Phantom::Disasm::Mnemonic::INT3:
-            hookType = L"INT3 (breakpoint hook)";
-            return true;
-
-        case Phantom::Disasm::Mnemonic::INT:
-            if (instruction.operand_count > 0 &&
-                operands[0].type == Phantom::Disasm::OperandType::IMMEDIATE &&
-                operands[0].imm.value.u == 0x2D) {
-                hookType = L"INT 2D (debug hook)";
-                return true;
-            }
-            break;
-
-        case Phantom::Disasm::Mnemonic::MOV:
-            // Check for MOV RAX, imm64; JMP RAX pattern
-            if (is64Bit && instruction.operand_count >= 2 &&
-                operands[0].type == Phantom::Disasm::OperandType::REGISTER &&
-                operands[0].reg.value == Phantom::Disasm::Register::RAX &&
-                operands[1].type == Phantom::Disasm::OperandType::IMMEDIATE) {
-                // Look for subsequent JMP RAX
-                size_t offset = instruction.length;
-                for (int i = 0; i < 3 && offset < size; ++i) {
-                    Phantom::Disasm::DecodedInstruction scanInstr;
-                    Phantom::Disasm::DecodedOperand scanOps[Phantom::Disasm::MAX_OPERANDS];
-                    if (!Phantom::Disasm::IsSuccess(decoder.DecodeFull(
-                        code + offset, size - offset, scanInstr, scanOps))) {
-                        break;
-                    }
-                    if (scanInstr.mnemonic == Phantom::Disasm::Mnemonic::JMP &&
-                        scanOps[0].type == Phantom::Disasm::OperandType::REGISTER &&
-                        scanOps[0].reg.value == Phantom::Disasm::Register::RAX) {
-                        hookType = L"MOV RAX, imm64; JMP RAX (12-byte trampoline)";
-                        return true;
-                    }
-                    offset += scanInstr.length;
-                }
-            }
-            break;
-
-        default:
-            break;
         }
+        return true;
+    }
 
-        return false;
+    std::optional<ImageIdentity> ProcessEvasionDetector::ReadImageIdentity(
+        std::span<const uint8_t> headers
+    ) noexcept {
+        const auto read16 = [&](size_t offset) -> std::optional<uint16_t> {
+            if (offset > headers.size() || headers.size() - offset < sizeof(uint16_t)) return std::nullopt;
+            uint16_t value = 0;
+            std::memcpy(&value, headers.data() + offset, sizeof(value));
+            return value;
+        };
+        const auto read32 = [&](size_t offset) -> std::optional<uint32_t> {
+            if (offset > headers.size() || headers.size() - offset < sizeof(uint32_t)) return std::nullopt;
+            uint32_t value = 0;
+            std::memcpy(&value, headers.data() + offset, sizeof(value));
+            return value;
+        };
+        const auto dosMagic = read16(0);
+        const auto ntOffset = read32(0x3C);
+        if (!dosMagic || *dosMagic != 0x5A4D || !ntOffset) {
+            return std::nullopt;
+        }
+        const size_t nt = *ntOffset;
+        const auto signature = read32(nt);
+        const auto machine = read16(nt + 4);
+        const auto timeDateStamp = read32(nt + 8);
+        const auto optionalMagic = read16(nt + 24);
+        const auto sizeOfImage = read32(nt + 24 + 56);
+        const auto checkSum = read32(nt + 24 + 64);
+        if (!signature || *signature != 0x00004550 || !machine || !timeDateStamp || !optionalMagic ||
+            (*optionalMagic != 0x10B && *optionalMagic != 0x20B) || !sizeOfImage || !checkSum) {
+            return std::nullopt;
+        }
+        return ImageIdentity{ *machine, *timeDateStamp, *sizeOfImage, *checkSum };
+    }
+
+    std::shared_ptr<const ProcessEvasionDetector::Impl::ModuleReference>
+    ProcessEvasionDetector::Impl::GetModuleReference(const std::wstring& path, bool is64Bit) const noexcept {
+        try {
+            const std::wstring key = LowerAscii(path) + (is64Bit ? L"|64" : L"|32");
+            {
+                std::lock_guard lock(m_referenceMutex);
+                const auto it = m_moduleReferences.find(key);
+                if (it != m_moduleReferences.end()) {
+                    return it->second;
+                }
+            }
+
+            PEParser::PEParser parser;
+            PEParser::PEInfo info;
+            if (!parser.ParseFile(path, info, nullptr)) {
+                return nullptr;
+            }
+            const uint16_t expectedMachine = is64Bit ? 0x8664 : 0x014C;
+            if (info.is64Bit != is64Bit || info.machine != expectedMachine) {
+                return nullptr;
+            }
+
+            auto reference = std::make_shared<ModuleReference>();
+            reference->identity = ImageIdentity{ info.machine, info.timeDateStamp, info.sizeOfImage, info.checksum };
+            reference->preferredBase = info.imageBase;
+
+            std::vector<PEParser::ImportInfo> imports;
+            if (parser.ParseImports(imports, nullptr)) {
+                const size_t pointerSize = is64Bit ? 8 : 4;
+                for (const auto& dll : imports) {
+                    const std::string importedFrom = LowerAscii(Utils::StringUtils::ToNarrow(dll.dllName));
+                    for (const auto& function : dll.functions) {
+                        if (function.byOrdinal || function.name.empty()) {
+                            continue;
+                        }
+                        std::array<uint8_t, 8> raw{};
+                        ReadMappedImage(parser, info, static_cast<uint32_t>(function.iatRva),
+                                        std::span<uint8_t>(raw.data(), pointerSize));
+                        uint64_t fileValue = 0;
+                        std::memcpy(&fileValue, raw.data(), pointerSize);
+                        reference->importSlots[static_cast<uint32_t>(function.iatRva)] =
+                            ModuleReference::ImportSlot{ importedFrom, function.name, fileValue };
+                    }
+                }
+            }
+
+            const std::wstring fileName = LowerAscii(FileNameOf(path));
+            const std::vector<std::string>* probed = nullptr;
+            for (const auto& [moduleName, exports] : HOOK_PROBES) {
+                if (moduleName == fileName) {
+                    probed = &exports;
+                }
+            }
+            if (probed) {
+                PEParser::ExportDirectoryInfo exportDirectory;
+                std::vector<PEParser::RelocationBlock> relocationBlocks;
+                if (!parser.ParseExports(exportDirectory, nullptr) ||
+                    !parser.ParseRelocations(relocationBlocks, nullptr)) {
+                    return nullptr;
+                }
+                constexpr size_t lead = PROLOGUE_LEAD_BYTES + PROLOGUE_RELOCATION_MARGIN;
+                constexpr size_t probeBytes = PROLOGUE_LEAD_BYTES + PROLOGUE_COMPARE_BYTES + 2 * PROLOGUE_RELOCATION_MARGIN;
+                for (const auto& name : *probed) {
+                    const auto exported = std::find_if(exportDirectory.exports.begin(), exportDirectory.exports.end(),
+                        [&](const PEParser::ExportInfo& e) { return e.name == name; });
+                    if (exported == exportDirectory.exports.end() || exported->isForwarder || exported->rva < lead) {
+                        continue;   // no code of its own in this build of the module
+                    }
+                    ModuleReference::Probe probe;
+                    probe.name = name;
+                    probe.rva = exported->rva;
+                    probe.bytes.resize(probeBytes);
+                    const uint32_t start = exported->rva - static_cast<uint32_t>(lead);
+                    ReadMappedImage(parser, info, start, probe.bytes);
+                    for (const auto& block : relocationBlocks) {
+                        for (const auto& entry : block.entries) {
+                            if (static_cast<uint64_t>(entry.rva) + 8 > start && entry.rva < static_cast<uint64_t>(start) + probeBytes) {
+                                probe.relocations.push_back(ImageRelocation{ entry.rva, entry.type });
+                            }
+                        }
+                    }
+                    reference->probes.push_back(std::move(probe));
+                }
+            }
+
+            std::lock_guard lock(m_referenceMutex);
+            const auto existing = m_moduleReferences.find(key);
+            if (existing != m_moduleReferences.end()) {
+                return existing->second;
+            }
+            if (m_moduleReferences.size() < MAX_MODULE_REFERENCES) {
+                m_moduleReferences.emplace(key, reference);
+            }
+            return reference;
+        }
+        catch (...) {
+            return nullptr;
+        }
+    }
+
+    std::wstring ProcessEvasionDetector::Impl::ResolveStubHost(const std::string& importedFrom) const noexcept {
+        try {
+            {
+                std::lock_guard lock(m_referenceMutex);
+                const auto it = m_stubHosts.find(importedFrom);
+                if (it != m_stubHosts.end()) {
+                    return it->second;
+                }
+            }
+
+            // THE LOADER'S OWN BINDING, NOT AN ASSUMED ONE. kernel32.dll imports the stubbed
+            // functions from API-set contracts, and the host a contract resolves to depends on
+            // the importing module: GetModuleHandleW resolves
+            // api-ms-win-core-processthreads-l1-1-1.dll to kernel32.dll, while kernel32.dll's
+            // own import of it is bound to kernelbase.dll. So the host is read from this
+            // process's kernel32 import slots. The schema is one per system and serves the
+            // 32-bit loader too; a WoW64 ping.exe's kernel32 slots point into its 32-bit
+            // kernelbase.dll for 6/6 stubs (build\inv418bc\live_r2_harness.out.txt).
+            const HMODULE ownKernel32 = GetModuleHandleW(L"kernel32.dll");
+            if (!ownKernel32) {
+                return {};
+            }
+            const auto reference = GetModuleReference(MappedImagePath(GetCurrentProcess(), ownKernel32),
+                                                      sizeof(void*) == 8);
+            if (!reference) {
+                return {};
+            }
+            const auto identity = ReadImageIdentity(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(ownKernel32), 0x1000));
+            if (!identity || *identity != reference->identity) {
+                return {};
+            }
+            for (const auto& [slotRva, slot] : reference->importSlots) {
+                if (slot.importedFrom != importedFrom ||
+                    static_cast<uint64_t>(slotRva) + sizeof(uintptr_t) > reference->identity.sizeOfImage) {
+                    continue;
+                }
+                uintptr_t target = 0;
+                std::memcpy(&target, reinterpret_cast<const uint8_t*>(ownKernel32) + slotRva, sizeof(target));
+                HMODULE host = nullptr;
+                if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                        reinterpret_cast<LPCWSTR>(target), &host)) {
+                    return {};
+                }
+                wchar_t hostPath[MAX_PATH] = {};
+                const DWORD length = GetModuleFileNameW(host, hostPath, MAX_PATH);
+                if (length == 0 || length >= MAX_PATH) {
+                    return {};
+                }
+                const std::wstring hostName = LowerAscii(FileNameOf(std::wstring_view(hostPath, length)));
+                std::lock_guard lock(m_referenceMutex);
+                m_stubHosts.emplace(importedFrom, hostName);
+                return hostName;
+            }
+            return {};
+        }
+        catch (...) {
+            return {};
+        }
+    }
+
+    void ProcessEvasionDetector::Impl::DetectInlineHooks(
+        HANDLE hProcess,
+        bool is64Bit,
+        InlineHookScan& out
+    ) const noexcept {
+        try {
+            out = InlineHookScan{};
+
+            // THE TARGET'S OWN MODULES, OF ITS OWN ARCHITECTURE. A WoW64 process maps a
+            // 32-bit ntdll.dll and kernel32.dll next to the 64-bit ntdll.dll; its code calls
+            // the 32-bit ones, so those are compared, decoded as 32-bit code.
+            std::vector<HMODULE> modules(MAX_MODULES);
+            DWORD needed = 0;
+            if (!EnumProcessModulesEx(hProcess, modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)),
+                                      &needed, is64Bit ? LIST_MODULES_64BIT : LIST_MODULES_32BIT)) {
+                // A process frozen inside its creation callback has no loader data yet
+                // (ERROR_PARTIAL_COPY). Not evaluated is not the same as clean.
+                out.notEvaluated.push_back(std::format(L"module list unavailable (error {})", GetLastError()));
+                return;
+            }
+
+            struct LoadedModule {
+                std::wstring name;
+                uint64_t base = 0;
+                uint64_t size = 0;
+            };
+            std::vector<LoadedModule> loaded;
+            const size_t count = std::min<size_t>(needed / sizeof(HMODULE), modules.size());
+            loaded.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                wchar_t name[MAX_PATH] = {};
+                MODULEINFO info = {};
+                if (GetModuleBaseNameW(hProcess, modules[i], name, MAX_PATH) &&
+                    GetModuleInformation(hProcess, modules[i], &info, sizeof(info))) {
+                    loaded.push_back(LoadedModule{ LowerAscii(name), reinterpret_cast<uint64_t>(info.lpBaseOfDll),
+                                                   info.SizeOfImage });
+                }
+            }
+            const auto findModule = [&](std::wstring_view name) -> const LoadedModule* {
+                for (const auto& module : loaded) {
+                    if (module.name == name) return &module;
+                }
+                return nullptr;
+            };
+            const auto readTarget = [&](uint64_t address, void* buffer, size_t size) {
+                SIZE_T got = 0;
+                return ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(address), buffer, size, &got) && got == size;
+            };
+            const size_t pointerSize = is64Bit ? 8 : 4;
+            const TargetPointerReader readPointer = [&](uint64_t address) -> std::optional<uint64_t> {
+                uint64_t value = 0;
+                if (!readTarget(address, &value, pointerSize)) return std::nullopt;
+                return value;
+            };
+
+            for (const auto& [moduleName, probedExports] : HOOK_PROBES) {
+                const LoadedModule* module = findModule(moduleName);
+                if (!module) {
+                    out.notEvaluated.push_back(moduleName + L": not loaded");
+                    continue;
+                }
+                const std::wstring path = MappedImagePath(hProcess, reinterpret_cast<const void*>(module->base));
+                std::shared_ptr<const ModuleReference> reference;
+                if (!path.empty()) {
+                    reference = GetModuleReference(path, is64Bit);
+                }
+                if (!reference) {
+                    out.notEvaluated.push_back(std::format(L"{}: mapped file '{}' could not be read", moduleName, path));
+                    continue;
+                }
+                std::vector<uint8_t> header(0x1000);
+                std::optional<ImageIdentity> identity;
+                if (readTarget(module->base, header.data(), header.size())) {
+                    identity = ReadImageIdentity(header);
+                }
+                if (!identity || *identity != reference->identity) {
+                    // The file at the mapped path is not the image this process mapped
+                    // (replaced since, or the header was altered): comparing the two would
+                    // report every difference between two builds as a hook.
+                    out.notEvaluated.push_back(std::format(L"{}: image differs from '{}'", moduleName, path));
+                    continue;
+                }
+
+                const int64_t delta = static_cast<int64_t>(module->base - reference->preferredBase);
+                for (const auto& probe : reference->probes) {
+                    const std::wstring function = std::format(L"{}!{}", moduleName, Utils::StringUtils::ToWide(probe.name));
+                    const uint64_t windowAddress = module->base + probe.rva - PROLOGUE_LEAD_BYTES;
+                    std::array<uint8_t, PROLOGUE_LEAD_BYTES + PROLOGUE_COMPARE_BYTES> memory{};
+                    if (!readTarget(windowAddress, memory.data(), memory.size())) {
+                        out.notEvaluated.push_back(function + L": unreadable");
+                        continue;
+                    }
+                    std::vector<uint8_t> disk = probe.bytes;
+                    if (!ApplyBaseRelocations(disk, probe.rva - static_cast<uint32_t>(PROLOGUE_LEAD_BYTES + PROLOGUE_RELOCATION_MARGIN),
+                                              probe.relocations, delta)) {
+                        out.notEvaluated.push_back(function + L": relocation type not reproduced");
+                        continue;
+                    }
+                    PrologueWindow window;
+                    window.memory = memory;
+                    window.disk = std::span<const uint8_t>(disk).subspan(PROLOGUE_RELOCATION_MARGIN,
+                                                                         PROLOGUE_LEAD_BYTES + PROLOGUE_COMPARE_BYTES);
+                    window.entryOffset = PROLOGUE_LEAD_BYTES;
+                    window.windowAddress = windowAddress;
+                    const auto verdict = ClassifyPrologue(window, is64Bit, module->base, module->size, readPointer);
+                    if (!verdict) {
+                        out.notEvaluated.push_back(function + L": not compared");
+                        continue;
+                    }
+                    ++out.exportsCompared;
+
+                    if (verdict->patch != ProloguePatch::Unmodified) {
+                        InlineHookFinding finding;
+                        finding.function = function;
+                        finding.patch = verdict->patch;
+                        finding.destinationKnown = verdict->destinationKnown;
+                        finding.destination = verdict->destination;
+                        finding.details = DescribePatch(*verdict, moduleName);
+                        out.findings.push_back(std::move(finding));
+                        continue;
+                    }
+
+                    // The file's own bytes. If they are a forwarding stub, the slot it jumps
+                    // through must still point where the loader bound it.
+                    const auto slot = FindStubSlot(std::span<const uint8_t>(memory).subspan(PROLOGUE_LEAD_BYTES),
+                                                   is64Bit, module->base + probe.rva);
+                    if (!slot) {
+                        continue;
+                    }
+                    const auto import = (*slot >= module->base && *slot - module->base < module->size)
+                        ? reference->importSlots.find(static_cast<uint32_t>(*slot - module->base))
+                        : reference->importSlots.end();
+                    if (import == reference->importSlots.end()) {
+                        out.notEvaluated.push_back(function + L": stub slot is not an import entry");
+                        continue;
+                    }
+                    const std::wstring hostName = ResolveStubHost(import->second.importedFrom);
+                    const LoadedModule* host = hostName.empty() ? nullptr : findModule(hostName);
+                    const auto slotValue = readPointer(*slot);
+                    if (!host || !slotValue) {
+                        out.notEvaluated.push_back(function + L": stub slot not verified");
+                        continue;
+                    }
+                    const StubSlotState state = ClassifyStubSlot(*slotValue, import->second.fileValue,
+                                                                 host->base, host->size);
+                    if (state == StubSlotState::NotYetBound) {
+                        out.notEvaluated.push_back(function + L": imports not bound yet");
+                        continue;
+                    }
+                    if (state == StubSlotState::Redirected) {
+                        InlineHookFinding finding;
+                        finding.function = function;
+                        finding.slotRedirected = true;
+                        finding.destinationKnown = true;
+                        finding.destination = *slotValue;
+                        finding.details = std::format(L"forwarding stub slot ({}!{}) points to 0x{:X}, outside {}",
+                            Utils::StringUtils::ToWide(import->second.importedFrom),
+                            Utils::StringUtils::ToWide(import->second.name), *slotValue, hostName);
+                        out.findings.push_back(std::move(finding));
+                    }
+                }
+            }
+        }
+        catch (...) {
+            out.notEvaluated.push_back(L"inline-hook check failed");
+        }
     }
 
     bool ProcessEvasionDetector::Impl::DetectIATHooks(
@@ -2696,6 +3507,35 @@ namespace ShadowStrike::AntiEvasion {
         }
     }
 
+    bool ProcessEvasionDetector::DetectInlineHooks(
+        uint32_t processId,
+        InlineHookScan& outScan,
+        ProcessEvasionError* err
+    ) noexcept {
+        try {
+            outScan = InlineHookScan{};
+
+            HandleGuard hProcess(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processId));
+            if (!hProcess) {
+                if (err) {
+                    err->win32Code = GetLastError();
+                    err->message = L"Failed to open process";
+                }
+                return false;
+            }
+
+            m_impl->DetectInlineHooks(hProcess.get(), m_impl->IsProcess64Bit(hProcess.get()), outScan);
+            return outScan.HasHook();
+        }
+        catch (...) {
+            if (err) {
+                err->win32Code = ERROR_INTERNAL_ERROR;
+                err->message = L"Inline-hook detection failed";
+            }
+            return false;
+        }
+    }
+
     bool ProcessEvasionDetector::ScanMemory(
         uint32_t processId,
         std::vector<ProcessMemoryRegionInfo>& outRegions,
@@ -2845,9 +3685,11 @@ namespace ShadowStrike::AntiEvasion {
                 outInfo.method = InjectionMethod::ProcessHollowing;
             }
 
-            // Check for inline hooks
-            std::vector<std::wstring> hookedFunctions;
-            if (m_impl->DetectInlineHooks(hProcess, is64Bit, hookedFunctions)) {
+            // Check for inline hooks. Only a patched prologue or a redirected stub slot is
+            // evidence; an unmodified forwarding stub is the file's own code (task 418)
+            InlineHookScan hookScan;
+            m_impl->DetectInlineHooks(hProcess, is64Bit, hookScan);
+            if (hookScan.HasHook()) {
                 outInfo.hasInjection = true;
             }
 
@@ -3033,17 +3875,33 @@ namespace ShadowStrike::AntiEvasion {
             if ((config.enableDeepScan ||
                  HasFlag(config.flags, ProcessAnalysisFlags::DeepAnalysis)) &&
                 !outOfTime(L"deep analysis (inline hooks and suspicious imports)")) {
-                // Check for inline hooks
-                std::vector<std::wstring> hookedFunctions;
-                if (m_impl->DetectInlineHooks(hProcess, is64Bit, hookedFunctions)) {
-                    for (const auto& hook : hookedFunctions) {
-                        ProcessDetectedTechnique detection(ProcessEvasionTechnique::CODE_InlineHooking);
+                // Check for inline hooks: the target's bytes against the module file (task 418)
+                InlineHookScan hookScan;
+                m_impl->DetectInlineHooks(hProcess, is64Bit, hookScan);
+                for (const auto& finding : hookScan.findings) {
+                    ProcessDetectedTechnique detection(finding.slotRedirected
+                        ? ProcessEvasionTechnique::CODE_IATHooking
+                        : ProcessEvasionTechnique::CODE_InlineHooking);
+                    if (finding.IsHook()) {
                         detection.severity = ProcessEvasionSeverity::High;
                         detection.confidence = 0.85;
-                        detection.description = L"Inline hook detected";
-                        detection.technicalDetails = hook;
-                        AddDetection(result, std::move(detection));
+                        detection.description = finding.slotRedirected
+                            ? L"Forwarding stub import slot redirected"
+                            : L"Inline hook detected";
                     }
+                    else {
+                        // Patched, but nothing leaves the module: an integrity finding
+                        detection.severity = ProcessEvasionSeverity::Medium;
+                        detection.confidence = 0.6;
+                        detection.description = L"System export code differs from its file";
+                    }
+                    detection.technicalDetails = finding.function + L" - " + finding.details;
+                    AddDetection(result, std::move(detection));
+                }
+                if (!hookScan.notEvaluated.empty()) {
+                    SS_LOG_DEBUG(LOG_CATEGORY,
+                        L"Inline-hook check for PID %u: %u exports compared, not evaluated: %ls",
+                        processId, hookScan.exportsCompared, hookScan.notEvaluated.front().c_str());
                 }
 
                 // Analyze suspicious imports
@@ -3117,18 +3975,17 @@ namespace ShadowStrike::AntiEvasion {
 
                 // T1059: Suspicious command-line patterns from kernel
                 if (!kctx.commandLine.empty()) {
-                    std::wstring lowerCmd;
-                    lowerCmd.reserve(kctx.commandLine.size());
-                    for (wchar_t ch : kctx.commandLine) {
-                        lowerCmd += static_cast<wchar_t>(towlower(ch));
-                    }
-
-                    // Process with injection APIs + obfuscated command line
-                    if (result.injectionInfo.hasInjection &&
-                        (lowerCmd.find(L"-enc") != std::wstring::npos ||
-                         lowerCmd.find(L"frombase64") != std::wstring::npos ||
-                         lowerCmd.find(L"-nop") != std::wstring::npos ||
-                         lowerCmd.find(L"-w hidden") != std::wstring::npos)) {
+                    // The rule exists for an injection-capable process started with an
+                    // OBFUSCATED command line - its own description below. It also matched
+                    // "-nop", which is -NoProfile: that hides nothing, it only skips the
+                    // user's profile script, and scheduled tasks, IDE hosts and installers
+                    // pass it. Armed by any injection evidence, including a JIT's private
+                    // executable memory (ScanProcessMemory counts every such region), a plain
+                    // `powershell -NoProfile` was a Critical conviction. An encoded command,
+                    // an inline base64 decode and a hidden window still convict, and the
+                    // injection evidence itself is scored by CheckInjectionTechniques and
+                    // the inline-hook detections whatever the command line says.
+                    if (result.injectionInfo.hasInjection && IsObfuscatedCommandLine(kctx.commandLine)) {
 
                         ProcessDetectedTechnique detection(ProcessEvasionTechnique::MASK_CommandLineInconsistency);
                         detection.severity = ProcessEvasionSeverity::Critical;
@@ -3150,6 +4007,24 @@ namespace ShadowStrike::AntiEvasion {
         catch (...) {
             SS_LOG_ERROR(LOG_CATEGORY, L"AnalyzeProcessInternal: Exception");
         }
+    }
+
+    bool ProcessEvasionDetector::IsObfuscatedCommandLine(std::wstring_view commandLine) noexcept {
+        const auto contains = [commandLine](std::wstring_view needle) {
+            if (needle.size() > commandLine.size()) return false;
+            for (size_t at = 0; at + needle.size() <= commandLine.size(); ++at) {
+                bool match = true;
+                for (size_t i = 0; i < needle.size(); ++i) {
+                    if (static_cast<wchar_t>(towlower(commandLine[at + i])) != needle[i]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            return false;
+        };
+        return contains(L"-enc") || contains(L"frombase64") || contains(L"-w hidden");
     }
 
     void ProcessEvasionDetector::CheckInjectionTechniques(

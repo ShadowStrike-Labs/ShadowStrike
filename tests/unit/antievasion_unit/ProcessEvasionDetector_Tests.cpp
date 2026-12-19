@@ -8,6 +8,13 @@
 #include <gtest/gtest.h>
 
 #include "../../../src/PhantomCore/AntiEvasion/ProcessEvasionDetector.hpp"
+#include "../../../src/PhantomCore/Utils/StringUtils.hpp"
+
+#include <array>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace ShadowStrike::AntiEvasion {
 const wchar_t* ProcessEvasionTechniqueToString(ProcessEvasionTechnique technique) noexcept;
@@ -146,6 +153,657 @@ TEST(ProcessEvasionDetector_Statistics, ResetAndAverageAnalysisTimeBehaveCorrect
     for (const auto& categoryCounter : stats.categoryDetections) {
         EXPECT_EQ(0u, categoryCounter.load());
     }
+}
+
+// ============================================================================
+// INLINE-HOOK EVIDENCE (task 418)
+// ============================================================================
+//
+// A hook is a difference from the module file, decoded to what it does; an unmodified
+// forwarding stub is not one. The byte vectors are the host build's own code (Windows
+// 10.0.26300, build\inv418bc\probe_stubs.out.txt) with the patches hooking libraries write.
+
+namespace {
+
+constexpr uint64_t kModuleBase = 0x00007FF810000000ULL;
+constexpr uint64_t kModuleSize = 0x00000000000CB000ULL;
+constexpr uint64_t kExport = kModuleBase + 0x33160;    // kernel32!VirtualAlloc's RVA
+constexpr uint64_t kFarAway = 0x00007FF7A0001000ULL;   // outside the module, within +-2 GB
+constexpr uint64_t kModuleBase32 = 0x76730000ULL;
+constexpr uint64_t kModuleSize32 = 0x000F0000ULL;
+constexpr uint64_t kExport32 = kModuleBase32 + 0x165F0;
+constexpr size_t kLead = 8;
+constexpr size_t kCompare = 32;
+
+std::vector<uint8_t> Window(std::initializer_list<uint8_t> code) {
+    std::vector<uint8_t> bytes(kLead, 0xCC);
+    bytes.insert(bytes.end(), code.begin(), code.end());
+    bytes.resize(kLead + kCompare, 0xCC);
+    return bytes;
+}
+
+/// x64 kernel32!VirtualAlloc as its file holds it: jmp qword ptr [rip+585D1h]
+std::vector<uint8_t> X64ForwardingStub() {
+    return Window({ 0x48, 0xFF, 0x25, 0xD1, 0x85, 0x05, 0x00 });
+}
+
+/// x64 ntdll!NtOpenProcess: mov r10, rcx; mov eax, 26h; test byte ptr [7FFE0308h], 1;
+/// jne +3; syscall; ret; int 2Eh; ret
+std::vector<uint8_t> X64SyscallStub() {
+    return Window({ 0x4C, 0x8B, 0xD1, 0xB8, 0x26, 0x00, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08,
+                    0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3 });
+}
+
+/// x86 kernel32!VirtualAlloc: mov edi, edi; push ebp; mov ebp, esp; pop ebp; jmp [100816BCh]
+std::vector<uint8_t> X86HotPatchWrapper() {
+    return Window({ 0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x5D, 0xFF, 0x25, 0xBC, 0x16, 0x08, 0x10 });
+}
+
+void Put(std::vector<uint8_t>& bytes, size_t offsetFromExport, std::initializer_list<uint8_t> patch) {
+    size_t at = kLead + offsetFromExport;
+    for (const uint8_t b : patch) {
+        bytes.at(at++) = b;
+    }
+}
+
+void PutValue(std::vector<uint8_t>& bytes, size_t offsetFromExport, uint64_t value, size_t width) {
+    for (size_t i = 0; i < width; ++i) {
+        bytes.at(kLead + offsetFromExport + i) = static_cast<uint8_t>(value >> (8 * i));
+    }
+}
+
+std::optional<PrologueVerdict> Classify(const std::vector<uint8_t>& memory, const std::vector<uint8_t>& disk,
+                                        const TargetPointerReader& reader = {}) {
+    PrologueWindow window;
+    window.memory = memory;
+    window.disk = disk;
+    window.entryOffset = kLead;
+    window.windowAddress = kExport - kLead;
+    return ProcessEvasionDetector::ClassifyPrologue(window, true, kModuleBase, kModuleSize, reader);
+}
+
+std::optional<PrologueVerdict> Classify32(const std::vector<uint8_t>& memory, const std::vector<uint8_t>& disk,
+                                          const TargetPointerReader& reader = {}) {
+    PrologueWindow window;
+    window.memory = memory;
+    window.disk = disk;
+    window.entryOffset = kLead;
+    window.windowAddress = kExport32 - kLead;
+    return ProcessEvasionDetector::ClassifyPrologue(window, false, kModuleBase32, kModuleSize32, reader);
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_Prologue, AnUnmodifiedForwardingStubIsNotAHook) {
+    // The six kernel32 stubs the old first-instruction rule convicted in every x64 process.
+    const auto stub = X64ForwardingStub();
+    const auto verdict = Classify(stub, stub);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Unmodified, verdict->patch);
+    EXPECT_FALSE(verdict->IsHook());
+
+    const auto wrapper = X86HotPatchWrapper();
+    ASSERT_TRUE(Classify32(wrapper, wrapper).has_value());
+    EXPECT_EQ(ProloguePatch::Unmodified, Classify32(wrapper, wrapper)->patch);
+}
+
+TEST(ProcessEvasionDetector_Prologue, ARelativeJumpOutOfTheModuleIsADetour) {
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    Put(memory, 0, { 0xE9 });
+    PutValue(memory, 1, static_cast<uint32_t>(static_cast<int32_t>(kFarAway - (kExport + 5))), 4);
+
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, verdict->patch);
+    EXPECT_TRUE(verdict->IsHook());
+    EXPECT_TRUE(verdict->destinationKnown);
+    EXPECT_EQ(kFarAway, verdict->destination);
+    EXPECT_EQ(0u, verdict->firstDifference);
+}
+
+TEST(ProcessEvasionDetector_Prologue, AnAbsoluteJumpThroughAnInlineSlotIsADetour) {
+    // jmp qword ptr [rip+0] followed by the 64-bit destination (MinHook, Detours)
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    Put(memory, 0, { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+    PutValue(memory, 6, kFarAway, 8);
+
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, verdict->patch);
+    EXPECT_EQ(kFarAway, verdict->destination);
+}
+
+TEST(ProcessEvasionDetector_Prologue, ARegisterLoadedAndJumpedThroughIsADetour) {
+    const auto disk = X64SyscallStub();
+
+    auto viaRax = disk;   // mov rax, imm64; jmp rax
+    Put(viaRax, 0, { 0x48, 0xB8 });
+    PutValue(viaRax, 2, kFarAway, 8);
+    Put(viaRax, 10, { 0xFF, 0xE0 });
+    const auto rax = Classify(viaRax, disk);
+    ASSERT_TRUE(rax.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, rax->patch);
+    EXPECT_EQ(kFarAway, rax->destination);
+
+    auto viaR11 = disk;   // mov r11, imm64; jmp r11
+    Put(viaR11, 0, { 0x49, 0xBB });
+    PutValue(viaR11, 2, kFarAway, 8);
+    Put(viaR11, 10, { 0x41, 0xFF, 0xE3 });
+    const auto r11 = Classify(viaR11, disk);
+    ASSERT_TRUE(r11.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, r11->patch);
+    EXPECT_EQ(kFarAway, r11->destination);
+
+    auto mismatched = disk;   // mov r11, imm64; jmp rax - the loaded value is not what is jumped to
+    Put(mismatched, 0, { 0x49, 0xBB });
+    PutValue(mismatched, 2, kFarAway, 8);
+    Put(mismatched, 10, { 0xFF, 0xE0 });
+    const auto unknown = Classify(mismatched, disk);
+    ASSERT_TRUE(unknown.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, unknown->patch);
+    EXPECT_FALSE(unknown->destinationKnown);
+}
+
+TEST(ProcessEvasionDetector_Prologue, PushReturnTrampolinesAreDetours) {
+    const auto disk = X64SyscallStub();
+
+    auto pushRet = disk;   // push 70001000h; ret
+    Put(pushRet, 0, { 0x68, 0x00, 0x10, 0x00, 0x70, 0xC3 });
+    const auto shortForm = Classify(pushRet, disk);
+    ASSERT_TRUE(shortForm.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, shortForm->patch);
+    EXPECT_EQ(0x70001000ULL, shortForm->destination);
+
+    auto fourteen = disk;   // push lo32; mov dword ptr [rsp+4], hi32; ret
+    Put(fourteen, 0, { 0x68 });
+    PutValue(fourteen, 1, kFarAway & 0xFFFFFFFFULL, 4);
+    Put(fourteen, 5, { 0xC7, 0x44, 0x24, 0x04 });
+    PutValue(fourteen, 9, kFarAway >> 32, 4);
+    Put(fourteen, 13, { 0xC3 });
+    const auto longForm = Classify(fourteen, disk);
+    ASSERT_TRUE(longForm.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, longForm->patch);
+    EXPECT_EQ(kFarAway, longForm->destination);
+
+    const auto disk32 = X86HotPatchWrapper();   // push 10001000h; ret on a 32-bit export
+    auto pushRet32 = disk32;
+    Put(pushRet32, 0, { 0x68, 0x00, 0x10, 0x00, 0x10, 0xC3 });
+    const auto x86 = Classify32(pushRet32, disk32);
+    ASSERT_TRUE(x86.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, x86->patch);
+    EXPECT_EQ(0x10001000ULL, x86->destination);
+}
+
+TEST(ProcessEvasionDetector_Prologue, APlantedTrapIsABreakpointHook) {
+    const auto disk = X64SyscallStub();
+    for (const auto& trap : { std::vector<uint8_t>{ 0xCC }, std::vector<uint8_t>{ 0xCD, 0x2D },
+                              std::vector<uint8_t>{ 0xF1 }, std::vector<uint8_t>{ 0x0F, 0x0B } }) {
+        auto memory = disk;
+        std::copy(trap.begin(), trap.end(), memory.begin() + kLead);
+        const auto verdict = Classify(memory, disk);
+        ASSERT_TRUE(verdict.has_value());
+        EXPECT_EQ(ProloguePatch::Breakpoint, verdict->patch) << "trap byte 0x" << std::hex << int(trap[0]);
+        EXPECT_TRUE(verdict->IsHook());
+    }
+}
+
+TEST(ProcessEvasionDetector_Prologue, APatchThatReturnsAtOnceIsAnEarlyReturn) {
+    // xor eax, eax; ret over NtQueryInformationProcess-style stubs: the call reports success
+    // and does nothing, which is how anti-analysis code blinds a debugger query.
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    Put(memory, 0, { 0x33, 0xC0, 0xC3 });
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::EarlyReturn, verdict->patch);
+    EXPECT_TRUE(verdict->IsHook());
+}
+
+TEST(ProcessEvasionDetector_Prologue, AChangedSyscallNumberIsModifiedNotAHook) {
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    Put(memory, 4, { 0x27 });   // mov eax, 27h
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Modified, verdict->patch);
+    EXPECT_FALSE(verdict->IsHook());
+    EXPECT_EQ(4u, verdict->firstDifference);
+}
+
+TEST(ProcessEvasionDetector_Prologue, AJumpThatStaysInTheModuleIsModifiedNotAHook) {
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    const uint64_t inside = kModuleBase + 0x1000;
+    Put(memory, 0, { 0xE9 });
+    PutValue(memory, 1, static_cast<uint32_t>(static_cast<int32_t>(inside - (kExport + 5))), 4);
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Modified, verdict->patch);
+    EXPECT_TRUE(verdict->destinationKnown);
+    EXPECT_EQ(inside, verdict->destination);
+}
+
+TEST(ProcessEvasionDetector_Prologue, AHotPatchJumpIntoTheLeadBytesIsFollowed) {
+    // The classic 32-bit hot patch: `jmp $-5` over `mov edi, edi`, and `jmp hook` in the
+    // five padding bytes before the export. The short jump alone stays in the module.
+    const auto disk = X86HotPatchWrapper();
+    auto memory = disk;
+    const uint64_t hook = 0x10001000ULL;
+    memory.at(kLead - 5) = 0xE9;
+    const uint32_t rel = static_cast<uint32_t>(hook - kExport32);
+    for (size_t i = 0; i < 4; ++i) {
+        memory.at(kLead - 4 + i) = static_cast<uint8_t>(rel >> (8 * i));
+    }
+    Put(memory, 0, { 0xEB, 0xF9 });
+
+    const auto verdict = Classify32(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, verdict->patch);
+    EXPECT_EQ(hook, verdict->destination);
+}
+
+TEST(ProcessEvasionDetector_Prologue, ADifferenceOnlyBeforeTheExportIsNotItsHook) {
+    const auto disk = X64ForwardingStub();
+    auto memory = disk;
+    memory.at(0) = 0x90;   // padding of the function before it
+    const auto verdict = Classify(memory, disk);
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Unmodified, verdict->patch);
+}
+
+TEST(ProcessEvasionDetector_Prologue, APatchThatLeavesTheFilesOwnJumpInPlaceIsModified) {
+    // mov edi, edi replaced by xor eax, eax: the stub's own jmp [slot] follows, unchanged.
+    // That jump is the file's code, not something the patch planted.
+    const auto disk = X86HotPatchWrapper();
+    auto memory = disk;
+    Put(memory, 0, { 0x33, 0xC0 });
+    const auto verdict = Classify32(memory, disk,
+        [](uint64_t) -> std::optional<uint64_t> { return 0x10001000ULL; });
+    ASSERT_TRUE(verdict.has_value());
+    EXPECT_EQ(ProloguePatch::Modified, verdict->patch);
+    EXPECT_FALSE(verdict->IsHook());
+}
+
+TEST(ProcessEvasionDetector_Prologue, AnIndirectJumpIsResolvedThroughTheTarget) {
+    const auto disk = X64SyscallStub();
+    auto memory = disk;
+    Put(memory, 0, { 0xFF, 0x25, 0x00, 0x10, 0x00, 0x00 });   // jmp [rip+1000h]
+    const uint64_t slot = kExport + 6 + 0x1000;
+
+    const auto unreadable = Classify(memory, disk, [](uint64_t) -> std::optional<uint64_t> { return std::nullopt; });
+    ASSERT_TRUE(unreadable.has_value());
+    EXPECT_EQ(ProloguePatch::Detour, unreadable->patch);
+    EXPECT_FALSE(unreadable->destinationKnown);
+
+    uint64_t asked = 0;
+    const auto resolved = Classify(memory, disk, [&](uint64_t address) -> std::optional<uint64_t> {
+        asked = address;
+        return kFarAway;
+    });
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(slot, asked);
+    EXPECT_EQ(ProloguePatch::Detour, resolved->patch);
+    EXPECT_EQ(kFarAway, resolved->destination);
+
+    const auto inside = Classify(memory, disk, [](uint64_t) -> std::optional<uint64_t> { return kModuleBase + 0x2000; });
+    ASSERT_TRUE(inside.has_value());
+    EXPECT_EQ(ProloguePatch::Modified, inside->patch);
+}
+
+TEST(ProcessEvasionDetector_Prologue, AMalformedWindowIsNotCompared) {
+    const auto stub = X64ForwardingStub();
+    std::vector<uint8_t> shorter(stub.begin(), stub.end() - 1);
+    EXPECT_FALSE(Classify(stub, shorter).has_value());
+
+    PrologueWindow window;
+    window.memory = stub;
+    window.disk = stub;
+    window.entryOffset = stub.size();
+    EXPECT_FALSE(ProcessEvasionDetector::ClassifyPrologue(window, true, kModuleBase, kModuleSize, {}).has_value());
+}
+
+TEST(ProcessEvasionDetector_StubSlot, TheSlotOfAForwardingStubIsFound) {
+    const auto x64 = X64ForwardingStub();
+    const auto slot = ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t>(x64).subspan(kLead), true, kExport);
+    ASSERT_TRUE(slot.has_value());
+    EXPECT_EQ(kExport + 7 + 0x585D1, *slot);
+
+    const auto x86 = X86HotPatchWrapper();
+    const auto slot32 = ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t>(x86).subspan(kLead), false, kExport32);
+    ASSERT_TRUE(slot32.has_value());
+    EXPECT_EQ(0x100816BCULL, *slot32);
+}
+
+TEST(ProcessEvasionDetector_StubSlot, CodeThatIsNoForwardingStubHasNoSlot) {
+    const auto syscall = X64SyscallStub();
+    EXPECT_FALSE(ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t>(syscall).subspan(kLead), true, kExport).has_value());
+
+    const auto callFirst = Window({ 0xFF, 0x15, 0x10, 0x00, 0x00, 0x00, 0xC3 });   // call [rip+10h]; ret
+    EXPECT_FALSE(ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t>(callFirst).subspan(kLead), true, kExport).has_value());
+
+    const auto x86Syscall = Window({ 0xB8, 0x26, 0x00, 0x00, 0x00, 0xBA, 0x10, 0xA3, 0x33, 0x4B, 0xFF, 0xD2, 0xC2, 0x10, 0x00 });
+    EXPECT_FALSE(ProcessEvasionDetector::FindStubSlot(
+        std::span<const uint8_t>(x86Syscall).subspan(kLead), false, kExport32).has_value());
+}
+
+TEST(ProcessEvasionDetector_StubSlot, ASlotPointsIntoItsHostOrIsRedirected) {
+    constexpr uint64_t hostBase = 0x00007FF820000000ULL;
+    constexpr uint64_t hostSize = 0x00400000ULL;
+    constexpr uint64_t fileValue = 0x000A2F30ULL;   // the file's hint/name RVA, unbound
+    EXPECT_EQ(StubSlotState::Expected,
+        ProcessEvasionDetector::ClassifyStubSlot(hostBase + 0x2C3A0, fileValue, hostBase, hostSize));
+    EXPECT_EQ(StubSlotState::Redirected,
+        ProcessEvasionDetector::ClassifyStubSlot(kFarAway, fileValue, hostBase, hostSize));
+    EXPECT_EQ(StubSlotState::Redirected,
+        ProcessEvasionDetector::ClassifyStubSlot(hostBase + hostSize, fileValue, hostBase, hostSize));
+    EXPECT_EQ(StubSlotState::NotYetBound,
+        ProcessEvasionDetector::ClassifyStubSlot(fileValue, fileValue, hostBase, hostSize));
+    EXPECT_EQ(StubSlotState::Redirected,
+        ProcessEvasionDetector::ClassifyStubSlot(hostBase + 0x10, fileValue, hostBase, 0));
+}
+
+TEST(ProcessEvasionDetector_Relocations, OnlyWholeSupportedEntriesAreApplied) {
+    std::vector<uint8_t> bytes(24, 0);
+    const uint32_t rva = 0x165E0;
+    bytes[4] = 0x00; bytes[5] = 0x10; bytes[6] = 0x00; bytes[7] = 0x10;   // 10001000h
+    bytes[12] = 0x00; bytes[13] = 0x10; bytes[14] = 0x00; bytes[15] = 0x80;
+    bytes[16] = 0x01; bytes[17] = 0x00; bytes[18] = 0x00; bytes[19] = 0x00;   // 180001000h... as DIR64
+    const std::vector<ImageRelocation> relocations = {
+        { rva + 4, 3 },    // HIGHLOW
+        { rva + 12, 10 },  // DIR64
+        { rva + 20, 0 },   // ABSOLUTE padding
+        { rva - 2, 3 },    // crosses the start
+        { rva + 22, 3 },   // crosses the end
+    };
+    const int64_t delta = 0x66730000;
+    ASSERT_TRUE(ProcessEvasionDetector::ApplyBaseRelocations(bytes, rva, relocations, delta));
+    uint32_t highLow = 0;
+    std::memcpy(&highLow, bytes.data() + 4, 4);
+    EXPECT_EQ(0x76731000u, highLow);
+    uint64_t dir64 = 0;
+    std::memcpy(&dir64, bytes.data() + 12, 8);
+    EXPECT_EQ(0x0000000180001000ULL + 0x66730000ULL, dir64);
+    EXPECT_EQ(0, bytes[0]);
+    EXPECT_EQ(0, bytes[22]);
+
+    const std::vector<ImageRelocation> unsupported = { { rva + 8, 1 } };   // HIGH
+    EXPECT_FALSE(ProcessEvasionDetector::ApplyBaseRelocations(bytes, rva, unsupported, delta));
+}
+
+TEST(ProcessEvasionDetector_Identity, HeaderIdentityIsReadAndCorruptionRefused) {
+    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(L"kernel32.dll"));
+    ASSERT_NE(nullptr, base);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const auto identity = ProcessEvasionDetector::ReadImageIdentity(std::span<const uint8_t>(base, 0x1000));
+    ASSERT_TRUE(identity.has_value());
+    EXPECT_EQ(nt->FileHeader.Machine, identity->machine);
+    EXPECT_EQ(nt->FileHeader.TimeDateStamp, identity->timeDateStamp);
+    EXPECT_EQ(nt->OptionalHeader.SizeOfImage, identity->sizeOfImage);
+    EXPECT_EQ(nt->OptionalHeader.CheckSum, identity->checkSum);
+
+    std::vector<uint8_t> corrupt(base, base + 0x1000);
+    corrupt[dos->e_lfanew] = 'X';
+    EXPECT_FALSE(ProcessEvasionDetector::ReadImageIdentity(corrupt).has_value());
+    EXPECT_FALSE(ProcessEvasionDetector::ReadImageIdentity(std::span<const uint8_t>(base, 0x40)).has_value());
+}
+
+TEST(ProcessEvasionDetector_CommandLine, NoProfileAloneIsNotObfuscation) {
+    // The Critical rule exists for an injection-capable process with an OBFUSCATED
+    // command line. -NoProfile only skips the profile script.
+    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(
+        L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\task.ps1"));
+    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"pwsh -nop -c Get-Date"));
+    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(L""));
+
+    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(
+        L"powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQA"));
+    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"POWERSHELL -EncodedCommand SQBFAFgA"));
+    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(
+        L"powershell -c \"IEX([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('SQBFAFgA')))\""));
+    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"powershell -NoProfile -W Hidden -File x.ps1"));
+}
+
+// ----------------------------------------------------------------------------
+// Live: this process and real children, compared with their own files
+// ----------------------------------------------------------------------------
+
+namespace {
+
+/// A child process, terminated at scope exit.
+class ChildProcess {
+public:
+    ChildProcess() = default;
+    ChildProcess(const ChildProcess&) = delete;
+    ChildProcess& operator=(const ChildProcess&) = delete;
+    ~ChildProcess() {
+        if (m_info.hProcess != nullptr) {
+            TerminateProcess(m_info.hProcess, 1);
+            WaitForSingleObject(m_info.hProcess, 5000);
+            CloseHandle(m_info.hThread);
+            CloseHandle(m_info.hProcess);
+        }
+    }
+
+    bool Start(const std::wstring& image, const std::wstring& arguments, DWORD flags) {
+        std::wstring commandLine = L"\"" + image + L"\" " + arguments;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        return CreateProcessW(image.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
+                              flags | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &m_info) != FALSE;
+    }
+
+    [[nodiscard]] uint32_t Pid() const { return m_info.dwProcessId; }
+
+private:
+    PROCESS_INFORMATION m_info{};
+};
+
+std::wstring SystemFile(bool wow64, const wchar_t* name) {
+    wchar_t directory[MAX_PATH] = {};
+    const UINT length = wow64 ? GetSystemWow64DirectoryW(directory, MAX_PATH)
+                              : GetSystemDirectoryW(directory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return {};
+    }
+    return std::wstring(directory, length) + L"\\" + name;
+}
+
+/// Probed exports with code of their own in this process's ntdll.dll and kernel32.dll:
+/// an export the loader forwards elsewhere resolves outside its module.
+uint32_t ExportsWithCode() {
+    const std::pair<const wchar_t*, std::vector<const char*>> probes[] = {
+        { L"ntdll.dll", { "NtQueryInformationProcess", "NtCreateThreadEx", "NtAllocateVirtualMemory",
+                          "NtProtectVirtualMemory", "NtWriteVirtualMemory", "NtReadVirtualMemory",
+                          "NtOpenProcess", "NtClose", "NtQuerySystemInformation" } },
+        { L"kernel32.dll", { "VirtualAlloc", "VirtualProtect", "CreateRemoteThread", "WriteProcessMemory",
+                             "ReadProcessMemory", "OpenProcess", "IsDebuggerPresent", "GetTickCount" } },
+    };
+    uint32_t count = 0;
+    for (const auto& [module, names] : probes) {
+        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(module));
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+            base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        for (const char* name : names) {
+            const auto address = reinterpret_cast<uintptr_t>(GetProcAddress(reinterpret_cast<HMODULE>(base), name));
+            if (address >= base && address - base < nt->OptionalHeader.SizeOfImage) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+BOOL WINAPI ReplacementIsDebuggerPresent() {
+    return FALSE;
+}
+
+/// Writes `mov rax, imm64; jmp rax` over kernel32!IsDebuggerPresent in this process and
+/// puts the original bytes back at scope exit.
+class PatchedExport {
+public:
+    PatchedExport() {
+        m_target = reinterpret_cast<uint8_t*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsDebuggerPresent"));
+        if (m_target == nullptr) {
+            return;
+        }
+        std::memcpy(m_original.data(), m_target, m_original.size());
+        // Room for the 12-byte patch: the 7-byte stub and the INT3 padding after it
+        for (size_t i = 7; i < m_original.size(); ++i) {
+            if (m_original[i] != 0xCC) {
+                return;
+            }
+        }
+        std::array<uint8_t, 12> patch = { 0x48, 0xB8 };
+        const auto destination = reinterpret_cast<uint64_t>(&ReplacementIsDebuggerPresent);
+        std::memcpy(patch.data() + 2, &destination, sizeof(destination));
+        patch[10] = 0xFF;
+        patch[11] = 0xE0;
+        SIZE_T written = 0;
+        m_applied = WriteProcessMemory(GetCurrentProcess(), m_target, patch.data(), patch.size(), &written) &&
+                    written == patch.size();
+    }
+    PatchedExport(const PatchedExport&) = delete;
+    PatchedExport& operator=(const PatchedExport&) = delete;
+    ~PatchedExport() {
+        if (m_applied) {
+            SIZE_T written = 0;
+            (void)WriteProcessMemory(GetCurrentProcess(), m_target, m_original.data(), m_original.size(), &written);
+        }
+    }
+    [[nodiscard]] bool Applied() const { return m_applied; }
+
+private:
+    uint8_t* m_target = nullptr;
+    std::array<uint8_t, 12> m_original{};
+    bool m_applied = false;
+};
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_LiveHooks, ThisProcessMatchesItsModuleFiles) {
+    ProcessEvasionDetector detector;
+    InlineHookScan scan;
+    EXPECT_FALSE(detector.DetectInlineHooks(GetCurrentProcessId(), scan));
+    EXPECT_EQ(ExportsWithCode(), scan.exportsCompared);
+    EXPECT_TRUE(scan.findings.empty()) << (scan.findings.empty() ? "" : Utils::StringUtils::ToNarrow(
+        scan.findings.front().function + L" " + scan.findings.front().details));
+    EXPECT_TRUE(scan.notEvaluated.empty()) << (scan.notEvaluated.empty() ? "" :
+        Utils::StringUtils::ToNarrow(scan.notEvaluated.front()));
+}
+
+TEST(ProcessEvasionDetector_LiveHooks, APatchedExportOfThisProcessIsADetour) {
+    ProcessEvasionDetector detector;
+    {
+        PatchedExport patch;
+        if (!patch.Applied()) {
+            GTEST_SKIP() << "kernel32!IsDebuggerPresent has no 12 bytes of stub and padding on this build";
+        }
+        InlineHookScan scan;
+        EXPECT_TRUE(detector.DetectInlineHooks(GetCurrentProcessId(), scan));
+        ASSERT_EQ(1u, scan.findings.size());
+        EXPECT_EQ(L"kernel32.dll!IsDebuggerPresent", scan.findings[0].function);
+        EXPECT_EQ(ProloguePatch::Detour, scan.findings[0].patch);
+        EXPECT_EQ(reinterpret_cast<uint64_t>(&ReplacementIsDebuggerPresent), scan.findings[0].destination);
+    }
+    InlineHookScan restored;
+    EXPECT_FALSE(detector.DetectInlineHooks(GetCurrentProcessId(), restored));
+    EXPECT_TRUE(restored.findings.empty());
+}
+
+TEST(ProcessEvasionDetector_LiveHooks, TheForwardingStubsDoNotMarkThisProcessInjected) {
+    // The old rule set hasInjection from the six kernel32 stubs in every x64 process, which
+    // armed the Critical command-line rule in AnalyzeProcessInternal.
+    ProcessEvasionDetector detector;
+    ProcessInjectionInfo info;
+    EXPECT_FALSE(detector.DetectInjection(GetCurrentProcessId(), info));
+    EXPECT_TRUE(info.valid);
+    EXPECT_FALSE(info.hasInjection);
+}
+TEST(ProcessEvasionDetector_LiveHooks, AWow64ProcessIsComparedWithItsOwn32BitFiles) {
+    const std::wstring ping = SystemFile(true, L"PING.EXE");
+    if (ping.empty() || GetFileAttributesW(ping.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        GTEST_SKIP() << "no WoW64 subsystem";
+    }
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(ping, L"-n 30 127.0.0.1", 0)) << GetLastError();
+
+    ProcessEvasionDetector detector;
+    InlineHookScan scan;
+    const uint32_t expected = ExportsWithCode();
+    for (int attempt = 0; attempt < 50; ++attempt) {   // until the child's loader has run
+        (void)detector.DetectInlineHooks(child.Pid(), scan);
+        if (scan.exportsCompared == expected && scan.notEvaluated.empty()) {
+            break;
+        }
+        Sleep(100);
+    }
+    EXPECT_EQ(expected, scan.exportsCompared);
+    EXPECT_TRUE(scan.findings.empty()) << (scan.findings.empty() ? "" : Utils::StringUtils::ToNarrow(
+        scan.findings.front().function + L" " + scan.findings.front().details));
+    EXPECT_TRUE(scan.notEvaluated.empty()) << (scan.notEvaluated.empty() ? "" :
+        Utils::StringUtils::ToNarrow(scan.notEvaluated.front()));
+}
+
+TEST(ProcessEvasionDetector_LiveHooks, AHookPatchedIntoAChildIsAHighDetection) {
+    // The injector case end to end: a running child's kernel32!IsDebuggerPresent is patched
+    // the way a hooking library does it, and the full analysis must report it and mark the
+    // process injected.
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(SystemFile(false, L"PING.EXE"), L"-n 30 127.0.0.1", 0)) << GetLastError();
+    ProcessEvasionDetector detector;
+    ASSERT_TRUE(detector.Initialize());
+    InlineHookScan before;
+    for (int attempt = 0; attempt < 50 && before.exportsCompared != ExportsWithCode(); ++attempt) {
+        (void)detector.DetectInlineHooks(child.Pid(), before);
+        Sleep(100);
+    }
+    ASSERT_EQ(ExportsWithCode(), before.exportsCompared);
+
+    // System DLLs share one base per boot, so this process's export address is the child's
+    auto* target = reinterpret_cast<uint8_t*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsDebuggerPresent"));
+    HANDLE process = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_VM_READ, FALSE, child.Pid());
+    ASSERT_NE(nullptr, process);
+    std::array<uint8_t, 12> childBytes{};
+    SIZE_T done = 0;
+    ASSERT_TRUE(ReadProcessMemory(process, target, childBytes.data(), childBytes.size(), &done));
+    ASSERT_EQ(0, std::memcmp(childBytes.data(), target, childBytes.size()));
+    std::array<uint8_t, 12> patch = { 0x48, 0xB8 };
+    std::memcpy(patch.data() + 2, &kFarAway, sizeof(kFarAway));
+    patch[10] = 0xFF;
+    patch[11] = 0xE0;
+    const BOOL written = WriteProcessMemory(process, target, patch.data(), patch.size(), &done);
+    CloseHandle(process);
+    ASSERT_TRUE(written);
+
+    ProcessEvasionAnalysisConfig config;
+    config.flags = ProcessAnalysisFlags::Default | ProcessAnalysisFlags::DeepAnalysis;
+    config.enableDeepScan = true;
+    config.timeoutMs = 0;
+    const ProcessEvasionResult result = detector.AnalyzeProcess(child.Pid(), config);
+    EXPECT_TRUE(result.injectionInfo.hasInjection);
+    const auto hook = std::find_if(result.detectedTechniques.begin(), result.detectedTechniques.end(),
+        [](const ProcessDetectedTechnique& t) { return t.technique == ProcessEvasionTechnique::CODE_InlineHooking; });
+    ASSERT_NE(result.detectedTechniques.end(), hook);
+    EXPECT_EQ(ProcessEvasionSeverity::High, hook->severity);
+    EXPECT_NE(std::wstring::npos, hook->technicalDetails.find(L"kernel32.dll!IsDebuggerPresent"));
+}
+TEST(ProcessEvasionDetector_LiveHooks, AProcessFrozenAtCreationIsNotEvaluated) {
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(SystemFile(false, L"PING.EXE"), L"-n 1 127.0.0.1", CREATE_SUSPENDED)) << GetLastError();
+
+    ProcessEvasionDetector detector;
+    InlineHookScan scan;
+    EXPECT_FALSE(detector.DetectInlineHooks(child.Pid(), scan));
+    EXPECT_EQ(0u, scan.exportsCompared);
+    EXPECT_TRUE(scan.findings.empty());
+    EXPECT_FALSE(scan.notEvaluated.empty());
 }
 
 } // namespace ShadowStrike::AntiEvasion::Tests
