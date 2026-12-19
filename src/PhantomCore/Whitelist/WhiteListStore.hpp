@@ -1365,8 +1365,9 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     /// @brief Access timestamp for LRU eviction
     uint64_t accessTime{0};
     
-    /// @brief Padding to ensure cache line alignment
-    uint8_t _padding[8]{};
+    /// @brief Cache generation the result was computed in; 0 means no result.
+    ///        GetFromCache serves the entry only in that same generation.
+    uint64_t generation{0};
     
     // ========================================================================
     // SPECIAL MEMBER FUNCTIONS
@@ -1385,7 +1386,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
         , hash(other.hash)
         , result(other.result)
         , accessTime(other.accessTime)
-        , _padding{} {
+        , generation(other.generation) {
     }
     
     /// @brief Move constructor - atomics are reset to 0 (fresh entry)
@@ -1394,8 +1395,9 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
         , hash(std::move(other.hash))
         , result(std::move(other.result))
         , accessTime(other.accessTime)
-        , _padding{} {
+        , generation(other.generation) {
         other.accessTime = 0;  // Clear moved-from entry
+        other.generation = 0;
     }
     
     /// @brief Copy assignment operator
@@ -1406,6 +1408,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
             hash = other.hash;
             result = other.result;
             accessTime = other.accessTime;
+            generation = other.generation;
             EndWrite();
         }
         return *this;
@@ -1418,7 +1421,9 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
             hash = std::move(other.hash);
             result = std::move(other.result);
             accessTime = other.accessTime;
+            generation = other.generation;
             other.accessTime = 0;
+            other.generation = 0;
             EndWrite();
         }
         return *this;
@@ -1491,6 +1496,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
         hash = HashValue{};
         result = LookupResult{};
         accessTime = 0;
+        generation = 0;
         EndWrite();
     }
 };
@@ -1945,8 +1951,8 @@ public:
     /// @brief Clear query cache
     void ClearCache() noexcept;
     
-    /// @brief Clear query cache - internal version that doesn't lock
-    /// @note Caller MUST hold m_globalLock before calling
+    /// @brief Invalidate every cached lookup result - internal version that doesn't lock
+    /// @note Caller MUST hold m_globalLock, and call it after the change it publishes
     void ClearCacheUnsafe() noexcept;
     
     /// @brief Close database - internal version that doesn't acquire m_globalLock
@@ -2013,16 +2019,13 @@ private:
     /// @brief Initialize indices after loading
     [[nodiscard]] StoreError InitializeIndices() noexcept;
     
-    /// @brief Lookup in query cache (SeqLock read)
-    [[nodiscard]] std::optional<LookupResult> GetFromCache(const HashValue& hash) const noexcept;
+    /// @brief Lookup in query cache (SeqLock read); a result cached in another
+    ///        generation than @p generation, the one the lookup loaded, is a miss
+    [[nodiscard]] std::optional<LookupResult> GetFromCache(const HashValue& hash, uint64_t generation) const noexcept;
     
-    /// @brief Add result to cache
-    void AddToCache(const HashValue& hash, const LookupResult& result) const noexcept;
-
-    /// @brief Drop the cached lookup result for @p hash, so the next lookup reads
-    ///        the index. The cache is direct-mapped: one slot can hold that result.
-    /// @note Caller MUST hold m_globalLock before calling
-    void ForgetCachedLookupUnsafe(const HashValue& hash) noexcept;
+    /// @brief Add result to cache, unless the generation has moved on from
+    ///        @p generation, the one the lookup loaded before reading the indices
+    void AddToCache(const HashValue& hash, const LookupResult& result, uint64_t generation) const noexcept;
     
     /// @brief Allocate new entry
     [[nodiscard]] WhitelistEntry* AllocateEntry() noexcept;
@@ -2061,6 +2064,17 @@ private:
     mutable std::atomic<uint64_t> m_cacheAccessCounter{0};
     std::atomic<bool> m_cachingEnabled{true};
     std::atomic<bool> m_bloomFilterEnabled{true};
+
+    // Cache generation. A mutation changes the indices, then advances it
+    // (ClearCacheUnsafe, release). A lookup loads it (acquire) before it reads
+    // the cache or the indices, and caches its result under that value. A
+    // lookup that loads the advanced value therefore sees the change. One that
+    // loaded the previous value may have read the indices before the change,
+    // but its result carries that previous value however late it is written:
+    // AddToCache drops it, and no lookup that loads the advanced value is
+    // served it. Advancing before the change would let a lookup read the old
+    // indices under the new value. Starts at 1: an entry with no result has 0.
+    std::atomic<uint64_t> m_cacheGeneration{1};
     
     // Entry allocation
     std::atomic<uint64_t> m_nextEntryId{1};
@@ -2088,6 +2102,25 @@ private:
     
     // Performance monitoring
     LARGE_INTEGER m_perfFrequency{};
+
+    // Test seam for the cache generation protocol: a test installs a probe to
+    // run a lookup at either point, or a mutation at BeforeCacheWrite (the
+    // mutation that reaches AfterGenerationAdvance holds m_globalLock). Only
+    // WhitelistStoreTestAccess, which only tests define, installs one. Unset,
+    // it costs one load per point, on a cache miss and on a mutation; a cache
+    // hit never reaches it.
+    struct CacheProbe {
+        enum class Point : uint8_t {
+            BeforeCacheWrite,       ///< a lookup has read the indices and is about to cache its result
+            AfterGenerationAdvance  ///< a mutation has just invalidated every cached result
+        };
+        virtual void Reached(Point point) noexcept = 0;
+
+    protected:
+        ~CacheProbe() = default;
+    };
+    std::atomic<CacheProbe*> m_cacheProbe{nullptr};
+    friend struct WhitelistStoreTestAccess;
 };
 
 // ============================================================================

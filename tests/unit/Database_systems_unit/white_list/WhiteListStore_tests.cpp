@@ -51,12 +51,27 @@
 #include <vector>
 #include <thread>
 #include <future>
+#include <functional>
 #include <chrono>
 #include <random>
 
 // Conditional compilation for main()
 #if defined(BUILD_TEST_EXECUTABLE) || defined(STANDALONE_TEST)
 #endif
+
+namespace ShadowStrike::Whitelist {
+
+// The friend WhitelistStore declares for tests: it installs the probe of the
+// query cache generation protocol (WhiteListStore.hpp).
+struct WhitelistStoreTestAccess {
+    using CacheProbe = WhitelistStore::CacheProbe;
+
+    static void SetCacheProbe(WhitelistStore& store, CacheProbe* probe) noexcept {
+        store.m_cacheProbe.store(probe, std::memory_order_release);
+    }
+};
+
+} // namespace ShadowStrike::Whitelist
 
 namespace ShadowStrike::Whitelist::Tests {
 
@@ -114,6 +129,41 @@ protected:
 
     std::wstring dbPath;
     std::unique_ptr<WhitelistStore> store;
+};
+
+using CacheProbePoint = WhitelistStoreTestAccess::CacheProbe::Point;
+
+// Runs an action the first time the store reaches one point of its query cache
+// generation protocol, on the same thread. At BeforeCacheWrite a lookup has read
+// the indices and holds no lock, so the action may look up or change the store.
+// At AfterGenerationAdvance the mutation still holds the store lock, so the
+// action may only look up. Every later point, the action's own included, is
+// ignored.
+class ScopedCacheProbe final : public WhitelistStoreTestAccess::CacheProbe {
+public:
+    ScopedCacheProbe(WhitelistStore& store, CacheProbePoint point, std::function<void()> action)
+        : m_store(store), m_point(point), m_action(std::move(action)) {
+        WhitelistStoreTestAccess::SetCacheProbe(m_store, this);
+    }
+    ~ScopedCacheProbe() { WhitelistStoreTestAccess::SetCacheProbe(m_store, nullptr); }
+    ScopedCacheProbe(const ScopedCacheProbe&) = delete;
+    ScopedCacheProbe& operator=(const ScopedCacheProbe&) = delete;
+
+    void Reached(Point point) noexcept override {
+        if (point != m_point || m_fired) {
+            return;
+        }
+        m_fired = true;
+        m_action();
+    }
+
+    [[nodiscard]] bool Fired() const noexcept { return m_fired; }
+
+private:
+    WhitelistStore& m_store;
+    const CacheProbePoint m_point;
+    std::function<void()> m_action;
+    bool m_fired = false;
 };
 
 // ============================================================================
@@ -230,7 +280,10 @@ TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_IsFound) {
     EXPECT_EQ(result.reason, WhitelistReason::UserApproved);
 }
 
-TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_LeavesOtherCachedResultsServed) {
+TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_OtherHashesAreCachedAgain) {
+    // An add retires every cached result: the cache generation is store-wide,
+    // and advancing it costs the same however many results are cached. Other
+    // hashes keep their answers and are cached again by their next lookup.
     ASSERT_TRUE(store->Create(dbPath).IsSuccess());
     HashValue present = CreateHash("present_before");
     HashValue added = CreateHash("added_later");
@@ -244,9 +297,10 @@ TEST_F(WhitelistStoreTest, AddHash_AfterACachedMiss_LeavesOtherCachedResultsServ
     ASSERT_TRUE(store->AddHash(added, WhitelistReason::UserApproved).IsSuccess());
 
     EXPECT_TRUE(store->IsHashWhitelisted(added).found);
+    EXPECT_TRUE(store->IsHashWhitelisted(present).found);
     const auto other = store->IsHashWhitelisted(present);
     EXPECT_TRUE(other.found);
-    EXPECT_TRUE(other.cacheHit) << "adding one hash emptied the whole query cache";
+    EXPECT_TRUE(other.cacheHit) << "a result cached after the add is not served";
 }
 
 TEST_F(WhitelistStoreTest, IsHashWhitelisted_NonExistent_ReturnsNotWhitelisted) {
@@ -306,6 +360,174 @@ TEST_F(WhitelistStoreTest, Persistence_SaveAndLoad_PreservesData) {
     EXPECT_EQ(store->GetEntryCount(), 2);
     EXPECT_TRUE(store->IsHashWhitelisted(hash1).found);
     EXPECT_TRUE(store->IsHashWhitelisted(hash2).found);
+}
+
+// ============================================================================
+// QUERY CACHE TESTS
+// ============================================================================
+// A lookup takes no lock: it reads the query cache, then the bloom filter and
+// the index, and then caches what it found. Every mutation that can change an
+// answer advances a store-wide generation, and a cached result is served only
+// in the generation its lookup started in.
+
+TEST_F(WhitelistStoreTest, IsHashWhitelisted_RepeatedLookup_IsServedFromCache) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue present = CreateHash("cached_present");
+    const HashValue absent = CreateHash("cached_absent");
+    ASSERT_NE(present.FastHash() % QUERY_CACHE_SIZE, absent.FastHash() % QUERY_CACHE_SIZE);
+    ASSERT_TRUE(store->AddHash(present, WhitelistReason::TrustedVendor).IsSuccess());
+    ASSERT_FALSE(store->IsHashWhitelisted(present).cacheHit);
+    ASSERT_FALSE(store->IsHashWhitelisted(absent).cacheHit);
+
+    const auto hit = store->IsHashWhitelisted(present);
+    EXPECT_TRUE(hit.found);
+    EXPECT_TRUE(hit.cacheHit) << "a whitelisted hash looked up again is not served from the cache";
+    const auto miss = store->IsHashWhitelisted(absent);
+    EXPECT_FALSE(miss.found);
+    EXPECT_TRUE(miss.cacheHit) << "an unknown hash looked up again is not served from the cache";
+}
+
+TEST_F(WhitelistStoreTest, AddHash_DuringALookupThatMissed_HashIsFoundAfterwards) {
+    // The lookup reads the index before the add and writes the cache after it.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("added_during_lookup");
+    bool added = false;
+    {
+        ScopedCacheProbe probe(*store, CacheProbePoint::BeforeCacheWrite, [&] {
+            added = store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess();
+        });
+        EXPECT_FALSE(store->IsHashWhitelisted(hash).found);
+        ASSERT_TRUE(probe.Fired());
+    }
+    ASSERT_TRUE(added);
+
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).found)
+        << "the miss read before the add was cached after it and is served";
+}
+
+TEST_F(WhitelistStoreTest, RemoveHash_DuringALookupThatHit_HashIsNotFoundAfterwards) {
+    // The same interleaving the other way round: a withdrawn allow must stop
+    // allowing.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("withdrawn_during_lookup");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    bool removed = false;
+    {
+        ScopedCacheProbe probe(*store, CacheProbePoint::BeforeCacheWrite, [&] {
+            removed = store->RemoveHash(hash).IsSuccess();
+        });
+        EXPECT_TRUE(store->IsHashWhitelisted(hash).found);
+        ASSERT_TRUE(probe.Fired());
+    }
+    ASSERT_TRUE(removed);
+
+    EXPECT_FALSE(store->IsHashWhitelisted(hash).found)
+        << "the hit read before the removal was cached after it and is served";
+}
+
+TEST_F(WhitelistStoreTest, AddHash_DuringALookup_StaleResultDoesNotReplaceACurrentOne) {
+    // A lookup that starts after the add caches the current answer before the
+    // one that started before the add gets to write its own.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("recached_during_lookup");
+    bool added = false;
+    bool foundAfterAdd = false;
+    {
+        ScopedCacheProbe probe(*store, CacheProbePoint::BeforeCacheWrite, [&] {
+            added = store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess();
+            foundAfterAdd = store->IsHashWhitelisted(hash).found;
+        });
+        EXPECT_FALSE(store->IsHashWhitelisted(hash).found);
+        ASSERT_TRUE(probe.Fired());
+    }
+    ASSERT_TRUE(added);
+    ASSERT_TRUE(foundAfterAdd);
+
+    const auto result = store->IsHashWhitelisted(hash);
+    EXPECT_TRUE(result.found);
+    EXPECT_TRUE(result.cacheHit) << "the stale miss replaced the result cached after the add";
+}
+
+TEST_F(WhitelistStoreTest, AddHash_LookupWhenTheGenerationAdvances_FindsTheHash) {
+    // A lookup that loads the advanced generation must see the change it
+    // publishes: the advance follows the index and bloom filter updates.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("published_then_advanced");
+    bool foundAtAdvance = false;
+    {
+        ScopedCacheProbe probe(*store, CacheProbePoint::AfterGenerationAdvance, [&] {
+            foundAtAdvance = store->IsHashWhitelisted(hash).found;
+        });
+        ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+        ASSERT_TRUE(probe.Fired());
+    }
+
+    EXPECT_TRUE(foundAtAdvance) << "the generation advanced before the index held the hash";
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).found)
+        << "a miss cached under the new generation is served after the add";
+}
+
+TEST_F(WhitelistStoreTest, RemoveHash_AfterACachedHit_IsNotFound) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("removed_after_hit");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).found);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).cacheHit);
+
+    ASSERT_TRUE(store->RemoveHash(hash).IsSuccess());
+
+    EXPECT_FALSE(store->IsHashWhitelisted(hash).found) << "the removed hash is served from the cache";
+}
+
+TEST_F(WhitelistStoreTest, RevokeEntry_AfterACachedHit_IsNotFound) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("revoked_after_hit");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    const auto before = store->IsHashWhitelisted(hash);
+    ASSERT_TRUE(before.found);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).cacheHit);
+
+    ASSERT_TRUE(store->RevokeEntry(before.entryId).IsSuccess());
+
+    EXPECT_FALSE(store->IsHashWhitelisted(hash).found) << "the revoked hash is served from the cache";
+}
+
+TEST_F(WhitelistStoreTest, BatchAdd_AfterACachedMiss_IsFound) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("batch_added_after_miss");
+    ASSERT_FALSE(store->IsHashWhitelisted(hash).found);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).cacheHit);
+
+    WhitelistEntry entry;
+    WhitelistEntryBuilder()
+        .SetType(WhitelistEntryType::FileHash)
+        .SetHash(hash)
+        .SetReason(WhitelistReason::PolicyBased)
+        .ApplyTo(entry);
+    std::vector<WhitelistEntry> batch;
+    batch.push_back(entry);
+    ASSERT_TRUE(store->BatchAdd(batch).IsSuccess());
+
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).found) << "the miss cached before the batch is served";
+}
+
+TEST_F(WhitelistStoreTest, PurgeExpired_AfterACachedHitIncludingExpired_IsNotFound) {
+    // An expired entry is served from the cache only to a lookup that includes
+    // expired entries; once the purge has removed it, such a lookup must miss.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("purged_after_hit");
+    const uint64_t expiredAt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        (std::chrono::system_clock::now() - std::chrono::minutes(1)).time_since_epoch()).count());
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::TemporaryBypass, L"expired", expiredAt).IsSuccess());
+    QueryOptions includeExpired;
+    includeExpired.includeExpired = true;
+    ASSERT_TRUE(store->IsHashWhitelisted(hash, includeExpired).found);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash, includeExpired).cacheHit);
+
+    ASSERT_TRUE(store->PurgeExpired().IsSuccess());
+
+    EXPECT_FALSE(store->IsHashWhitelisted(hash, includeExpired).found)
+        << "the purged hash is served from the cache";
 }
 
 // ============================================================================
@@ -950,8 +1172,9 @@ TEST_F(WhitelistStoreTest, ClearCache_ResetsStatistics) {
     store->ClearCache();
     
     // Query again - should be cache miss initially
-    store->IsHashWhitelisted(hash);//-V530
-    // Cache behavior depends on implementation
+    const auto afterClear = store->IsHashWhitelisted(hash);
+    EXPECT_TRUE(afterClear.found);
+    EXPECT_FALSE(afterClear.cacheHit) << "a result cached before ClearCache is served";
 }
 
 // ============================================================================

@@ -252,6 +252,7 @@ WhitelistStore::WhitelistStore(WhitelistStore&& other) noexcept
     , m_cacheAccessCounter(other.m_cacheAccessCounter.exchange(0, std::memory_order_acq_rel))
     , m_cachingEnabled(other.m_cachingEnabled.load(std::memory_order_acquire))
     , m_bloomFilterEnabled(other.m_bloomFilterEnabled.load(std::memory_order_acquire))
+    , m_cacheGeneration(other.m_cacheGeneration.load(std::memory_order_acquire))
     , m_nextEntryId(other.m_nextEntryId.exchange(1, std::memory_order_acq_rel))
     , m_entryDataUsed(other.m_entryDataUsed.exchange(0, std::memory_order_acq_rel))
     , m_totalLookups(other.m_totalLookups.exchange(0, std::memory_order_acq_rel))
@@ -296,6 +297,9 @@ WhitelistStore& WhitelistStore::operator=(WhitelistStore&& other) noexcept {
         m_queryCache = std::move(other.m_queryCache);
         m_cacheAccessCounter.store(other.m_cacheAccessCounter.exchange(0, std::memory_order_acq_rel),
                                    std::memory_order_release);
+        // The moved entries carry the other store's generations.
+        m_cacheGeneration.store(other.m_cacheGeneration.load(std::memory_order_acquire),
+                                std::memory_order_release);
         m_cachingEnabled.store(other.m_cachingEnabled.load(std::memory_order_acquire),
                               std::memory_order_release);
         m_bloomFilterEnabled.store(other.m_bloomFilterEnabled.load(std::memory_order_acquire),
@@ -397,6 +401,9 @@ StoreError WhitelistStore::Load(const std::wstring& databasePath, bool readOnly)
         return error;
     }
     
+    // The indices were replaced: a lookup that read the previous ones must not
+    // cache what it found.
+    ClearCacheUnsafe();
     m_initialized.store(true, std::memory_order_release);
     
     SS_LOG_INFO(L"Whitelist", L"Loaded whitelist database: %s (read-only: %s)",
@@ -477,6 +484,9 @@ StoreError WhitelistStore::Create(const std::wstring& databasePath, uint64_t ini
         return error;
     }
     
+    // The indices were replaced: a lookup that read the previous ones must not
+    // cache what it found.
+    ClearCacheUnsafe();
     m_initialized.store(true, std::memory_order_release);
     
     SS_LOG_INFO(L"Whitelist", L"Created whitelist database: %s (%llu bytes)",
@@ -1092,9 +1102,13 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     
     m_totalLookups.fetch_add(1, std::memory_order_relaxed);
     
+    // Loaded before the cache and the indices are read; the result is cached
+    // under it (see m_cacheGeneration).
+    const uint64_t cacheGeneration = m_cacheGeneration.load(std::memory_order_acquire);
+    
     // Step 1: Query cache check
     if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-        auto cached = GetFromCache(hash);
+        auto cached = GetFromCache(hash, cacheGeneration);
         if (cached.has_value()) {
             // IMPORTANT: Re-validate expiration even for cached results
             // Cache may have been populated before entry expired
@@ -1136,7 +1150,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
             
             // Cache negative result
             if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-                AddToCache(hash, result);
+                AddToCache(hash, result, cacheGeneration);
             }
             
             return result;
@@ -1159,7 +1173,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
         
         // Cache negative result
         if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-            AddToCache(hash, result);
+            AddToCache(hash, result, cacheGeneration);
         }
         
         return result;
@@ -1266,7 +1280,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     
     // Cache positive result
     if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-        AddToCache(hash, result);
+        AddToCache(hash, result, cacheGeneration);
     }
     
     // Invoke match callback if registered
@@ -1833,14 +1847,14 @@ StoreError WhitelistStore::AddHash(
         m_hashBloomFilter->Add(hash);
     }
 
-    // A lookup of this hash before it was added left "not whitelisted" in the
-    // query cache, which is consulted before the index - so the new entry was
-    // ignored for that hash until the slot was reused or the store reopened. A
-    // hash allowed when its file is restored from quarantine has always been
-    // looked up first, by the scan that detected it. Only this hash's slot is
-    // dropped: the imports add hashes one at a time, and clearing all 64K slots
-    // for each of them is what ClearCacheUnsafe would cost.
-    ForgetCachedLookupUnsafe(hash);
+    // A lookup of this hash before it was added cached "not whitelisted", and
+    // one still running may be about to: the query cache is consulted before
+    // the index, so either would hide the new entry. A hash allowed when its
+    // file is restored from quarantine has always been looked up first, by the
+    // scan that detected it. This follows the index and bloom filter updates
+    // (see m_cacheGeneration) and is O(1), so the imports, which add hashes one
+    // at a time, can afford it for every entry.
+    ClearCacheUnsafe();
     
     // Increment entry count in header (thread-safe)
     auto* mutableHeader = const_cast<WhitelistDatabaseHeader*>(GetHeader());
@@ -4921,6 +4935,8 @@ StoreError WhitelistStore::Compact() noexcept {
         for (const auto& entry : compactedEntries) {
             auto* destEntry = m_mappedView.GetAtMutable<WhitelistEntry>(offset);
             if (!destEntry) {
+                // The indices were cleared above and are only partly rebuilt.
+                ClearCacheUnsafe();
                 return StoreError::WithMessage(
                     WhitelistStoreError::InvalidSection,
                     "Failed to write compacted entry"
@@ -5025,12 +5041,16 @@ StoreError WhitelistStore::Compact() noexcept {
         return StoreError::Success();
         
     } catch (const std::bad_alloc&) {
+        // The indices may have been cleared already.
+        ClearCacheUnsafe();
         SS_LOG_ERROR(L"Whitelist", L"Out of memory during compaction");
         return StoreError::WithMessage(
             WhitelistStoreError::OutOfMemory,
             "Out of memory during compaction"
         );
     } catch (const std::exception& e) {
+        // The indices may have been cleared already.
+        ClearCacheUnsafe();
         SS_LOG_ERROR(L"Whitelist", L"Compaction failed: %S", e.what());
         return StoreError::WithMessage(
             WhitelistStoreError::Unknown,
@@ -5123,6 +5143,7 @@ StoreError WhitelistStore::RebuildIndices() noexcept {
     const uint64_t entryDataEnd = entryDataStart + std::min(usedSpace, header->entryDataSize);
     
     if (entryDataEnd > m_mappedView.fileSize) {
+        ClearCacheUnsafe();  // The bloom filters were cleared above
         return StoreError::WithMessage(
             WhitelistStoreError::InvalidSection,
             "Entry data section exceeds file bounds"
@@ -5548,51 +5569,28 @@ void WhitelistStore::ClearCache() noexcept {
     ClearCacheUnsafe();
 }
 
-void WhitelistStore::ForgetCachedLookupUnsafe(const HashValue& hash) noexcept {
-    if (m_queryCache.empty()) {
-        return;
-    }
-    // The same slot GetFromCache and AddToCache use. It is cleared whatever it
-    // holds: a result for another hash that shares the slot costs one miss, and
-    // comparing first would race a concurrent AddToCache for nothing.
-    auto& entry = m_queryCache[hash.FastHash() % m_queryCache.size()];
-    entry.BeginWrite();
-    entry.hash = HashValue{};
-    entry.result = LookupResult{};
-    entry.accessTime = 0;
-    entry.EndWrite();
-}
-
 void WhitelistStore::ClearCacheUnsafe() noexcept {
     /*
      * ========================================================================
-     * CACHE CLEAR (INTERNAL - NO LOCKING)
+     * CACHE INVALIDATION (INTERNAL - NO LOCKING)
      * ========================================================================
      *
      * Internal version that assumes caller already holds the lock.
      * Used by BatchAdd, RemoveHash, etc. to avoid recursive lock deadlock.
      *
-     * IMPORTANT: Caller MUST hold m_globalLock before calling this.
+     * IMPORTANT: Caller MUST hold m_globalLock before calling this, and call
+     * it after the change it publishes (see m_cacheGeneration).
      *
      * ========================================================================
      */
     
-    // Clear each cache entry safely using SeqLock protocol
-    for (auto& entry : m_queryCache) {
-        entry.BeginWrite();
-        
-        // Zero-initialize all fields
-        entry.hash = HashValue{};
-        entry.result = LookupResult{};
-        entry.accessTime = 0;
-        
-        entry.EndWrite();
+    // Every cached result carries the generation it was computed in, so one
+    // advance retires them all without touching the entries.
+    m_cacheGeneration.fetch_add(1, std::memory_order_release);
+    
+    if (CacheProbe* const probe = m_cacheProbe.load(std::memory_order_acquire)) {
+        probe->Reached(CacheProbe::Point::AfterGenerationAdvance);
     }
-    
-    // Reset access counter
-    m_cacheAccessCounter.store(0, std::memory_order_release);
-    
-    SS_LOG_DEBUG(L"Whitelist", L"Query cache cleared (%zu entries)", m_queryCache.size());
 }
 
 // ============================================================================
@@ -5902,7 +5900,7 @@ uint64_t WhitelistStore::GetEntryCount() const noexcept {
 // CACHE MANAGEMENT (Internal)
 // ============================================================================
 
-std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash) const noexcept {
+std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash, uint64_t generation) const noexcept {
     /*
      * ========================================================================
      * CACHE LOOKUP WITH SEQLOCK
@@ -5944,8 +5942,10 @@ std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash) 
         return std::nullopt;
     }
     
-    // Check if this entry matches our hash
-    if (!(entry.hash == hash)) {
+    // Check if this entry holds our hash, cached in the generation this lookup
+    // loaded: one from an earlier generation may predate a mutation that
+    // changed the answer.
+    if (entry.generation != generation || !(entry.hash == hash)) {
         return std::nullopt;
     }
     
@@ -5968,7 +5968,8 @@ std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash) 
     return std::nullopt;
 }
 
-void WhitelistStore::AddToCache(const HashValue& hash, const LookupResult& result) const noexcept {
+void WhitelistStore::AddToCache(const HashValue& hash, const LookupResult& result,
+                                uint64_t generation) const noexcept {
     /*
      * ========================================================================
      * CACHE UPDATE WITH SEQLOCK
@@ -5984,8 +5985,19 @@ void WhitelistStore::AddToCache(const HashValue& hash, const LookupResult& resul
      * ========================================================================
      */
     
+    if (CacheProbe* const probe = m_cacheProbe.load(std::memory_order_acquire)) {
+        probe->Reached(CacheProbe::Point::BeforeCacheWrite);
+    }
+    
     // Early exit if cache is empty
     if (m_queryCache.empty()) {
+        return;
+    }
+    
+    // A mutation since the lookup loaded the generation may have changed what
+    // it read. No later lookup would be served such a result, and storing it
+    // could evict one that would be.
+    if (m_cacheGeneration.load(std::memory_order_acquire) != generation) {
         return;
     }
     
@@ -6007,6 +6019,7 @@ void WhitelistStore::AddToCache(const HashValue& hash, const LookupResult& resul
     // Update entry data
     entry.hash = hash;
     entry.result = result;
+    entry.generation = generation;
     
     // Update access time with overflow protection
     const uint64_t accessTime = m_cacheAccessCounter.fetch_add(1, std::memory_order_relaxed);
@@ -6308,6 +6321,7 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
             entry.hash = HashValue{};
             entry.result = LookupResult{};
             entry.accessTime = 0;
+            entry.generation = 0;
         }
         
         // Reset access counter
