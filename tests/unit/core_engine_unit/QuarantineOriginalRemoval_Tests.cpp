@@ -82,6 +82,56 @@ private:
     HANDLE m_handle;
 };
 
+// Maps a copy of an executable as an image, the way the loader maps a running program or a
+// loaded DLL: Windows then refuses to delete the file but still lets it be renamed.
+class MappedImage {
+public:
+    explicit MappedImage(const std::filesystem::path& path) {
+        wchar_t system[MAX_PATH] = {};
+        const UINT length = ::GetSystemDirectoryW(system, MAX_PATH);
+        std::error_code ec;
+        if (length == 0 || length >= MAX_PATH ||
+            !std::filesystem::copy_file(std::filesystem::path(system) / L"whoami.exe", path, ec)) {
+            return;
+        }
+        HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        m_section = ::CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr);
+        ::CloseHandle(file);
+        if (m_section != nullptr) {
+            m_view = ::MapViewOfFile(m_section, FILE_MAP_READ, 0, 0, 0);
+        }
+    }
+    ~MappedImage() {
+        if (m_view != nullptr) {
+            ::UnmapViewOfFile(m_view);
+        }
+        if (m_section != nullptr) {
+            ::CloseHandle(m_section);
+        }
+    }
+    MappedImage(const MappedImage&) = delete;
+    MappedImage& operator=(const MappedImage&) = delete;
+
+    [[nodiscard]] bool Mapped() const { return m_view != nullptr; }
+
+private:
+    HANDLE m_section = nullptr;
+    void* m_view = nullptr;
+};
+
+[[nodiscard]] bool VolumeHoldsLinksAt(const std::wstring& path) {
+    wchar_t root[MAX_PATH] = {};
+    DWORD flags = 0;
+    return ::GetVolumePathNameW(path.c_str(), root, MAX_PATH) &&
+           ::GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) &&
+           (flags & FILE_SUPPORTS_REPARSE_POINTS) != 0;
+}
+
 struct RecordingScheduler {
     bool succeed = true;
     std::vector<std::wstring> requests;
@@ -95,14 +145,15 @@ struct RecordingScheduler {
 
 // Opens the original as QuarantineFile does and removes it through that handle.
 [[nodiscard]] OriginalRemoval RemoveAt(const std::wstring& path, bool secureWipe,
-                                       RecordingScheduler& scheduler) {
+                                       RecordingScheduler& scheduler,
+                                       const std::wstring& restartFolder = {}) {
     QuarantineOriginal original;
     const DWORD error = OpenQuarantineOriginal(path, original);
     EXPECT_EQ(static_cast<DWORD>(ERROR_SUCCESS), error) << "OpenQuarantineOriginal";
     if (error != ERROR_SUCCESS) {
         return OriginalRemoval::NotRemoved;
     }
-    return RemoveQuarantinedOriginal(original, path, secureWipe, scheduler.Fn());
+    return RemoveQuarantinedOriginal(original, path, secureWipe, restartFolder, scheduler.Fn());
 }
 
 class TempDirectory {
@@ -223,40 +274,99 @@ TEST(QuarantineOriginalRemovalTest, ASecureWipeOfAFreeOriginalDeletesIt) {
     EXPECT_TRUE(scheduler.requests.empty());
 }
 
-TEST(QuarantineOriginalRemovalTest, AnOriginalInUseIsScheduledForDeletionAtRestart) {
-    TempFile file;
-    HeldWithoutDeleteSharing held(file.Path());
-    ASSERT_TRUE(held.Held()) << "CreateFileW failed: " << ::GetLastError();
+// A running image refuses the delete. It is moved, through the quarantine's own handle, into
+// the vault's restart folder, and only that name is given to Windows for the restart.
+class RunningImageTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        std::filesystem::create_directories(m_original.parent_path());
+        m_image = std::make_unique<MappedImage>(m_original);
+    }
+    void TearDown() override { m_image.reset(); }  // unmapped before the folder is removed
+
+    TempDirectory m_dir;
+    const std::filesystem::path m_original = m_dir.Path() / L"user" / L"setup.exe";
+    const std::filesystem::path m_restart = m_dir.Path() / L"vault" / L"PendingDelete";
+    std::unique_ptr<MappedImage> m_image;
+};
+
+TEST_F(RunningImageTest, ItIsMovedIntoTheRestartFolderAndThatNameScheduled) {
+    ASSERT_TRUE(m_image->Mapped()) << "the copy could not be mapped as an image: " << ::GetLastError();
     RecordingScheduler scheduler;
 
     EXPECT_EQ(OriginalRemoval::ScheduledAtRestart,
-              RemoveAt(file.Path(), /*secureWipe=*/false, scheduler));
+              RemoveAt(m_original.wstring(), /*secureWipe=*/false, scheduler, m_restart.wstring()));
+    EXPECT_FALSE(std::filesystem::exists(m_original)) << "the running image is still at its path";
     ASSERT_EQ(1u, scheduler.requests.size());
-    EXPECT_EQ(file.Path(), scheduler.requests.front());
-    EXPECT_TRUE(file.Exists()) << "a held original cannot have been deleted now";
+    const std::filesystem::path scheduled(scheduler.requests.front());
+    EXPECT_EQ(m_restart, scheduled.parent_path()) << "the name scheduled is not in the restart folder";
+    EXPECT_TRUE(std::filesystem::exists(scheduled)) << "the moved file is not where it was scheduled";
 }
 
-TEST(QuarantineOriginalRemovalTest, ASecureWipeOfAnOriginalInUseFallsBackToTheRestartSchedule) {
-    TempFile file;
-    HeldWithoutDeleteSharing held(file.Path());
-    ASSERT_TRUE(held.Held()) << "CreateFileW failed: " << ::GetLastError();
+TEST_F(RunningImageTest, ASecureWipeThatCannotWriteItStillMovesIt) {
+    ASSERT_TRUE(m_image->Mapped()) << "the copy could not be mapped as an image: " << ::GetLastError();
     RecordingScheduler scheduler;
 
     EXPECT_EQ(OriginalRemoval::ScheduledAtRestart,
-              RemoveAt(file.Path(), /*secureWipe=*/true, scheduler));
-    EXPECT_EQ(1u, scheduler.requests.size());
+              RemoveAt(m_original.wstring(), /*secureWipe=*/true, scheduler, m_restart.wstring()));
+    EXPECT_FALSE(std::filesystem::exists(m_original));
+    ASSERT_EQ(1u, scheduler.requests.size());
+    EXPECT_EQ(m_restart, std::filesystem::path(scheduler.requests.front()).parent_path());
 }
 
-TEST(QuarantineOriginalRemovalTest, AFailedScheduleIsReportedAsNotRemoved) {
-    TempFile file;
-    HeldWithoutDeleteSharing held(file.Path());
-    ASSERT_TRUE(held.Held()) << "CreateFileW failed: " << ::GetLastError();
+TEST_F(RunningImageTest, AFailedScheduleLeavesItInTheRestartFolderForTheNextStart) {
+    ASSERT_TRUE(m_image->Mapped()) << "the copy could not be mapped as an image: " << ::GetLastError();
     RecordingScheduler scheduler;
     scheduler.succeed = false;
 
+    EXPECT_EQ(OriginalRemoval::ScheduledAtRestart,
+              RemoveAt(m_original.wstring(), /*secureWipe=*/false, scheduler, m_restart.wstring()));
+    EXPECT_FALSE(std::filesystem::exists(m_original));
+    ASSERT_EQ(1u, scheduler.requests.size());
+    EXPECT_TRUE(std::filesystem::exists(scheduler.requests.front()))
+        << "SweepRestartFolder deletes it at the next start only if it is there";
+}
+
+TEST_F(RunningImageTest, ARestartFolderThatIsAJunctionIsNotFollowed) {
+    ASSERT_TRUE(m_image->Mapped()) << "the copy could not be mapped as an image: " << ::GetLastError();
+    const auto elsewhere = m_dir.Path() / L"elsewhere";
+    std::filesystem::create_directories(elsewhere);
+    std::filesystem::create_directories(m_restart.parent_path());
+    Junction junction(m_restart, elsewhere);
+    ASSERT_TRUE(junction.Made()) << "mklink /J failed";
+    RecordingScheduler scheduler;
+
     EXPECT_EQ(OriginalRemoval::NotRemoved,
-              RemoveAt(file.Path(), /*secureWipe=*/false, scheduler))
-        << "an original that is neither deleted nor scheduled must not read as handled";
+              RemoveAt(m_original.wstring(), /*secureWipe=*/false, scheduler, m_restart.wstring()));
+    EXPECT_TRUE(std::filesystem::exists(m_original));
+    EXPECT_TRUE(std::filesystem::is_empty(elsewhere)) << "the move followed the junction";
+    EXPECT_TRUE(scheduler.requests.empty());
+}
+
+TEST_F(RunningImageTest, WithoutARestartFolderItsPathIsNotScheduled) {
+    ASSERT_TRUE(m_image->Mapped()) << "the copy could not be mapped as an image: " << ::GetLastError();
+    ASSERT_TRUE(VolumeHoldsLinksAt(m_original.wstring())) << "the test needs a volume that holds links";
+    RecordingScheduler scheduler;
+
+    EXPECT_EQ(OriginalRemoval::NotRemoved,
+              RemoveAt(m_original.wstring(), /*secureWipe=*/false, scheduler, L""));
+    EXPECT_TRUE(std::filesystem::exists(m_original));
+    EXPECT_TRUE(scheduler.requests.empty())
+        << "the path was scheduled on a volume where a junction can redirect it";
+}
+
+TEST(QuarantineOriginalRemovalTest, AnOriginalHeldWithoutDeleteSharingIsNotScheduledByItsPath) {
+    TempFile file;
+    HeldWithoutDeleteSharing held(file.Path());
+    ASSERT_TRUE(held.Held()) << "CreateFileW failed: " << ::GetLastError();
+    ASSERT_TRUE(VolumeHoldsLinksAt(file.Path())) << "the test needs a volume that holds links";
+    RecordingScheduler scheduler;
+
+    EXPECT_EQ(OriginalRemoval::NotRemoved,
+              RemoveAt(file.Path(), /*secureWipe=*/true, scheduler, L""))
+        << "an original that can be neither deleted nor moved must not read as handled";
+    EXPECT_TRUE(scheduler.requests.empty())
+        << "the path was scheduled on a volume where a junction can redirect it";
     EXPECT_TRUE(file.Exists());
 }
 
@@ -353,7 +463,8 @@ TEST(QuarantineOriginalTest, WhileTheOriginalIsHeldItsFolderCannotBeReplaced) {
 
     RecordingScheduler scheduler;
     EXPECT_EQ(OriginalRemoval::Removed,
-              RemoveQuarantinedOriginal(original, (folder / L"x.exe").wstring(), false, scheduler.Fn()));
+              RemoveQuarantinedOriginal(original, (folder / L"x.exe").wstring(), false, L"",
+                                        scheduler.Fn()));
     EXPECT_FALSE(original.folder) << "the folder is still held after the removal";
     EXPECT_TRUE(::MoveFileExW(folder.c_str(), moved.c_str(), 0)) << "error " << ::GetLastError();
 }
@@ -494,12 +605,47 @@ TEST(QuarantineRestartOperationsTest, OnlyAReplacingRenameChangesItsDestination)
 }
 
 TEST(QuarantineRestartOperationsTest, TheOriginalScheduledByQuarantineBlocksItsRestore) {
-    // The exact shape MoveFileExW(path, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)
-    // leaves for the original that RemoveQuarantinedOriginal could not delete.
+    // The exact shape MoveFileExW(path, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) leaves for
+    // an original RemoveQuarantinedOriginal scheduled in place (a volume without links).
     const std::wstring original = L"C:\\Users\\u\\Downloads\\setup.exe";
     const std::wstring value = L"\\??\\" + original + L"\0\0"s;
 
     EXPECT_TRUE(RestartOperationsChangePath(ParsePendingRestartOperations(value), original));
+}
+
+// ---------------------------------------------------------------------------
+// What the restart folder still holds when the service starts
+// ---------------------------------------------------------------------------
+
+TEST(QuarantineRestartFolderTest, TheSweepDeletesWhatTheRestartFolderStillHolds) {
+    TempDirectory dir;
+    WriteText(dir.Path() / L"R1.pending", "left by a failed schedule");
+    WriteText(dir.Path() / L"R2.pending", "left by Windows");
+    RecordingScheduler scheduler;
+
+    EXPECT_EQ(0u, SweepRestartFolder(dir.Path().wstring(), {}, scheduler.Fn()));
+    EXPECT_FALSE(std::filesystem::exists(dir.Path() / L"R1.pending"));
+    EXPECT_FALSE(std::filesystem::exists(dir.Path() / L"R2.pending"));
+    EXPECT_TRUE(scheduler.requests.empty());
+}
+
+TEST(QuarantineRestartFolderTest, AFileStillInUseIsScheduledOnce) {
+    TempDirectory dir;
+    const auto busy = dir.Path() / L"R3.pending";
+    WriteText(busy, "still running");
+    HeldWithoutDeleteSharing holder(busy.wstring());
+    ASSERT_TRUE(holder.Held());
+
+    RecordingScheduler scheduler;
+    EXPECT_EQ(1u, SweepRestartFolder(dir.Path().wstring(), {}, scheduler.Fn()));
+    ASSERT_EQ(1u, scheduler.requests.size());
+    EXPECT_EQ(busy.wstring(), scheduler.requests.front());
+
+    const std::wstring queued = L"\\??\\" + busy.wstring() + L"\0\0"s;
+    RecordingScheduler again;
+    EXPECT_EQ(1u, SweepRestartFolder(dir.Path().wstring(), ParsePendingRestartOperations(queued),
+                                     again.Fn()));
+    EXPECT_TRUE(again.requests.empty()) << "a name already queued for the restart was queued again";
 }
 
 }  // namespace ShadowStrike::Core::Engine::Test

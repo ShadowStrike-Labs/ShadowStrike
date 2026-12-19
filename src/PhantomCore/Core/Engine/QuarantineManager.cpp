@@ -691,6 +691,62 @@ void DescribeRefusal(RestoreTarget target, RestoreResult& result) {
                : ::GetLastError();
 }
 
+// Move the file a quarantine handle refers to into the vault's restart folder under a fresh
+// name, through the handle: a running image or a loaded DLL refuses to be deleted but not to
+// be renamed. The folder is held, and verified to be where its name says, while the rename
+// resolves the new name; SetFileInformationByHandle accepts no RootDirectory, so the name is
+// given whole. A volume other than the vault's refuses (ERROR_NOT_SAME_DEVICE).
+[[nodiscard]] DWORD MoveIntoRestartFolder(HANDLE file, const std::wstring& restartFolder,
+                                          std::wstring& movedTo) {
+    movedTo.clear();
+    if (restartFolder.empty()) {
+        return ERROR_PATH_NOT_FOUND;
+    }
+    std::error_code ec;
+    fs::create_directories(restartFolder, ec);  // inside the vault: it inherits the vault's DACL
+    OwnedHandle folder;
+    const DWORD folderError = OpenRestoreFolder(restartFolder, folder);
+    if (folderError != ERROR_SUCCESS) {
+        return folderError;
+    }
+
+    uint64_t random[2] = {};
+    CryptoUtils::SecureRandom rng;
+    if (!rng.Generate(reinterpret_cast<uint8_t*>(random), sizeof(random))) {
+        return ERROR_INTERNAL_ERROR;
+    }
+    const std::wstring name = (fs::path(restartFolder) /
+        std::format(L"R{:016X}{:016X}.pending", random[0], random[1])).wstring();
+    const std::wstring target = FileUtils::AddLongPathPrefix(name);
+    if (target.empty()) {
+        return ERROR_INVALID_NAME;
+    }
+
+    const size_t nameBytes = target.size() * sizeof(wchar_t);
+    std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + nameBytes);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    info->ReplaceIfExists = FALSE;
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(nameBytes);
+    std::memcpy(info->FileName, target.c_str(), nameBytes);
+    if (!::SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(buffer.size()))) {
+        return ::GetLastError();
+    }
+    movedTo = name;
+    return ERROR_SUCCESS;
+}
+
+// Whether the file's volume can hold links at all: NTFS and ReFS can, FAT and exFAT cannot.
+// When it cannot be told, it is assumed it can.
+[[nodiscard]] bool VolumeHoldsLinks(HANDLE file) noexcept {
+    DWORD flags = 0;
+    if (file == nullptr ||
+        !::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)) {
+        return true;
+    }
+    return (flags & FILE_SUPPORTS_REPARSE_POINTS) != 0;
+}
+
 } // namespace
 
 void QuarantineOriginal::Closer::operator()(void* handle) const noexcept {
@@ -835,6 +891,7 @@ void QuarantineOriginal::Closer::operator()(void* handle) const noexcept {
     QuarantineOriginal& original,
     const std::wstring& path,
     bool secureWipe,
+    const std::wstring& restartFolder,
     const std::function<bool(const std::wstring&)>& scheduleAtRestart) {
     DWORD error = ERROR_SHARING_VIOLATION;  // why it stays when the handle cannot delete
     if (original.file && original.removable) {
@@ -847,22 +904,80 @@ void QuarantineOriginal::Closer::operator()(void* handle) const noexcept {
             }
         }
         error = DeleteQuarantineOriginal(original.file.get());
+        if (error != ERROR_SUCCESS) {
+            // In use - a running image, a loaded DLL. Moved out of its folder now, it is
+            // deleted at the restart under a name in the vault that no user can redirect.
+            std::wstring movedTo;
+            const DWORD moveError = MoveIntoRestartFolder(original.file.get(), restartFolder, movedTo);
+            if (moveError == ERROR_SUCCESS) {
+                original = QuarantineOriginal{};
+                SS_LOG_WARN(L"QuarantineManager",
+                    L"QuarantineManager: original '%ls' is in use (error %lu); moved to '%ls' "
+                    L"and deleted at the next restart", path.c_str(), error, movedTo.c_str());
+                if (!scheduleAtRestart || !scheduleAtRestart(movedTo)) {
+                    SS_LOG_WARN(L"QuarantineManager",
+                        L"QuarantineManager: '%ls' stays in the restart folder until the service "
+                        L"next starts", movedTo.c_str());
+                }
+                return OriginalRemoval::ScheduledAtRestart;
+            }
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: original '%ls' is in use (error %lu) and could not be moved "
+                L"into the restart folder (error %lu)", path.c_str(), error, moveError);
+        }
     }
-    original = QuarantineOriginal{};  // the last handle closes: a pending delete completes
     if (error == ERROR_SUCCESS) {
+        original = QuarantineOriginal{};  // the last handle closes: the delete completes
         return OriginalRemoval::Removed;
     }
 
-    // Still on disk - normally because a process holds it open without delete
-    // sharing (a running image, a loaded DLL). Its content is already safe in the
-    // vault, so Windows can delete it when it next starts.
+    // Still at its path. Session Manager resolves a name scheduled for the restart as
+    // SYSTEM, so the path itself is scheduled only where no folder on it can be a link.
+    const bool linksPossible = VolumeHoldsLinks(original.file.get());
+    original = QuarantineOriginal{};
+    if (linksPossible) {
+        SS_LOG_WARN(L"QuarantineManager",
+            L"QuarantineManager: original '%ls' can be neither deleted nor moved now (error %lu); "
+            L"its path is not scheduled for deletion, since a link could redirect it",
+            path.c_str(), error);
+        return OriginalRemoval::NotRemoved;
+    }
     SS_LOG_WARN(L"QuarantineManager",
-        L"QuarantineManager: original '%ls' is still on disk (error %lu); scheduling deletion at restart",
-        path.c_str(), error);
+        L"QuarantineManager: original '%ls' is still on disk (error %lu); its volume holds no "
+        L"links, so it is scheduled for deletion at restart", path.c_str(), error);
     if (scheduleAtRestart && scheduleAtRestart(path)) {
         return OriginalRemoval::ScheduledAtRestart;
     }
     return OriginalRemoval::NotRemoved;
+}
+
+[[nodiscard]] size_t SweepRestartFolder(
+    const std::wstring& restartFolder,
+    const std::vector<PendingRestartOperation>& pending,
+    const std::function<bool(const std::wstring&)>& scheduleAtRestart) {
+    size_t left = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(restartFolder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code typeEc;
+        if (!it->is_regular_file(typeEc)) {
+            continue;
+        }
+        const std::wstring name = it->path().wstring();
+        const std::wstring target = FileUtils::AddLongPathPrefix(name);
+        if (!target.empty() && ::DeleteFileW(target.c_str())) {
+            continue;
+        }
+        ++left;
+        if (RestartOperationsChangePath(pending, name)) {
+            continue;  // already scheduled
+        }
+        if (!scheduleAtRestart || !scheduleAtRestart(name)) {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: '%ls' in the restart folder could not be deleted or scheduled",
+                name.c_str());
+        }
+    }
+    return left;
 }
 
 [[nodiscard]] DWORD WriteRestoredFile(const std::wstring& path,
@@ -1181,6 +1296,18 @@ public:
 
                 SS_LOG_INFO(L"QuarantineManager", L"Vault path: %ls",
                     m_config.vaultPath.c_str());
+
+                // Originals moved aside because they were in use are deleted by Windows at
+                // the restart; whatever is still there is deleted, or scheduled again, now.
+                if (const std::wstring restartFolder = RestartFolder(); fs::exists(restartFolder, ec)) {
+                    const size_t left = SweepRestartFolder(
+                        restartFolder, ReadPendingRestartOperations(), ScheduleDeleteAtRestart);
+                    if (left > 0) {
+                        SS_LOG_WARN(L"QuarantineManager",
+                            L"QuarantineManager: %zu file(s) in the restart folder are still in use",
+                            left);
+                    }
+                }
             }
 
             // Initialize database
@@ -1883,6 +2010,12 @@ public:
         }
     }
 
+    // Where an original that is in use waits for the restart: inside the vault, so only
+    // SYSTEM and the Administrators can reach it.
+    [[nodiscard]] std::wstring RestartFolder() const {
+        return (fs::path(m_config.vaultPath) / L"PendingDelete").wstring();
+    }
+
     [[nodiscard]] std::wstring GenerateQuarantinePath(const std::wstring& /*originalPath*/) {
         try {
             // Generate unique filename: high-resolution timestamp + per-process
@@ -2440,7 +2573,8 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         // ====================================================================
 
         const OriginalRemoval removal = RemoveQuarantinedOriginal(
-            original, request.filePath, m_impl->m_config.secureWipeOriginal, ScheduleDeleteAtRestart);
+            original, request.filePath, m_impl->m_config.secureWipeOriginal,
+            m_impl->RestartFolder(), ScheduleDeleteAtRestart);
 
         if (removal == OriginalRemoval::NotRemoved) {
             // Neither deleted nor scheduled: undo this quarantine instead of

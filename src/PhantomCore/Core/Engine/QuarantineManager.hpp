@@ -1895,7 +1895,8 @@ private:
  */
 enum class OriginalRemoval : uint8_t {
     Removed,             ///< deleted now
-    ScheduledAtRestart,  ///< still in use; Windows deletes it at the next restart
+    ScheduledAtRestart,  ///< still in use; moved into the vault's restart folder (in place
+                         ///< only on a volume without links) and deleted at the next restart
     NotRemoved           ///< neither - the original is still on disk
 };
 
@@ -1918,7 +1919,8 @@ struct QuarantineOriginal {
     std::unique_ptr<void, Closer> folder;
     std::unique_ptr<void, Closer> file;
     /// Opened with delete access. False when another process holds the file without
-    /// delete sharing: its content can still be read, and it is removed at the restart.
+    /// delete sharing: its content can still be read, but this handle can neither delete
+    /// nor move it.
     bool removable = false;
 };
 
@@ -1944,16 +1946,24 @@ struct QuarantineOriginal {
  * @brief Remove the original of a file whose content is already in the vault.
  *
  * Through the handle OpenQuarantineOriginal returned: overwritten three times first when
- * @p secureWipe, then deleted. When the handle cannot delete it - another process holds it,
- * a running image or a loaded DLL - asks @p scheduleAtRestart to have Windows delete
- * @p path at the next restart. QuarantineFile calls this only after the vault copy and its
- * database entry exist, so an original that cannot be removed now is never lost. The
- * handle is closed either way.
+ * @p secureWipe, then deleted. A running image or a loaded DLL refuses the delete but not a
+ * rename, so it is moved through the same handle into @p restartFolder, a folder inside the
+ * vault, under a fresh name, and @p scheduleAtRestart has Windows delete THAT name at the
+ * next restart.
+ *
+ * THE ORIGINAL'S OWN PATH IS NOT SCHEDULED WHERE A LINK COULD REDIRECT IT. Session Manager
+ * resolves a scheduled name at boot as SYSTEM; a user who replaced a folder on it with a
+ * junction before restarting had a file of the same name deleted wherever the junction led
+ * (task 417). Only a volume that cannot hold links (FAT, exFAT) has the path itself
+ * scheduled. An original that can be neither deleted nor moved is NotRemoved, and
+ * QuarantineFile undoes the quarantine. Called only after the vault copy and its database
+ * entry exist. The handle is closed either way.
  */
 [[nodiscard]] OriginalRemoval RemoveQuarantinedOriginal(
     QuarantineOriginal& original,
     const std::wstring& path,
     bool secureWipe,
+    const std::wstring& restartFolder,
     const std::function<bool(const std::wstring&)>& scheduleAtRestart);
 
 /**
@@ -2002,6 +2012,21 @@ struct PendingRestartOperation {
  *        Read only; an absent value contributes nothing.
  */
 [[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations();
+
+/**
+ * @brief Delete what earlier quarantines left in the vault's restart folder.
+ *
+ * Windows deletes a file moved there at the restart (RemoveQuarantinedOriginal). One that is
+ * still there when the service starts - its schedule failed, or Windows could not delete it -
+ * is deleted now, or scheduled again through @p scheduleAtRestart when it is still in use and
+ * @p pending does not hold it already. Only SYSTEM and the Administrators can reach the
+ * folder, so its names are used as they are.
+ * @return the number of files left in the folder.
+ */
+[[nodiscard]] size_t SweepRestartFolder(
+    const std::wstring& restartFolder,
+    const std::vector<PendingRestartOperation>& pending,
+    const std::function<bool(const std::wstring&)>& scheduleAtRestart);
 
 /**
  * @brief Write the content of a restored file to @p path, where nothing exists yet.

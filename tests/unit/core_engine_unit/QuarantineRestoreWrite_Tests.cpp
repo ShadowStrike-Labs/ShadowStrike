@@ -237,7 +237,8 @@ TEST(QuarantineRestoreTargetTest, AFolderThatIsAJunctionIsRefused) {
 TEST(QuarantineRestoreTargetTest, APathWindowsChangesAtRestartIsRefusedFirst) {
     TempDirectory dir;
     const std::wstring target = (dir.Path() / L"setup.exe").wstring();
-    // The operation RemoveQuarantinedOriginal schedules for an original in use.
+    // A delete Windows performs at the restart: another program's, or one quarantine
+    // schedules for an original in use on a volume without links.
     const std::vector<PendingRestartOperation> pending{{target, L"", false}};
 
     EXPECT_EQ(RestoreTarget::ChangedAtRestart, CheckRestoreTarget(target, pending));
