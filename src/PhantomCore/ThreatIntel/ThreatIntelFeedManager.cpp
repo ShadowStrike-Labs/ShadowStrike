@@ -199,6 +199,81 @@ std::optional<IOCType> DetectIOCType(std::string_view value) {
 }
 
 // ============================================================================
+// FEED REQUEST WINDOW IMPLEMENTATION (task 413b)
+// ============================================================================
+
+std::vector<uint64_t> FeedRequestWindow::Settled(std::vector<uint64_t> sentMs, uint64_t nowMs) {
+    // A time later than now comes from a clock that ran ahead and was set back. Taken at its
+    // word it would hold the feed back for as long as it lies ahead, the reason a last
+    // success in the future is not restored (task 413); dropped, it would let the
+    // provider's day hold more requests than the quota. It counts as sent now.
+    for (uint64_t& sent : sentMs) {
+        sent = std::min(sent, nowMs);
+    }
+    std::sort(sentMs.begin(), sentMs.end());
+    // A request a day old counts against no window.
+    const uint64_t dayAgo = nowMs > kDayMs ? nowMs - kDayMs : 0;
+    sentMs.erase(sentMs.begin(), std::upper_bound(sentMs.begin(), sentMs.end(), dayAgo));
+    return sentMs;
+}
+
+uint64_t FeedRequestWindow::FullUntil(uint64_t nowMs, uint64_t spanMs, uint32_t limit) {
+    if (limit == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sentMs = Settled(std::move(m_sentMs), nowMs);
+    const uint64_t spanAgo = nowMs > spanMs ? nowMs - spanMs : 0;
+    const auto inSpan = std::upper_bound(m_sentMs.begin(), m_sentMs.end(), spanAgo);
+    if (static_cast<uint64_t>(m_sentMs.end() - inSpan) < limit) {
+        return 0;
+    }
+    // Room frees when the request `limit` places from the newest leaves the span.
+    return *(m_sentMs.end() - static_cast<std::ptrdiff_t>(limit)) + spanMs;
+}
+
+void FeedRequestWindow::Record(uint64_t nowMs, uint32_t keep) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sentMs = Settled(std::move(m_sentMs), nowMs);
+    m_sentMs.push_back(nowMs);  // no settled time is later, so the order holds
+    KeepNewest(keep);
+}
+
+void FeedRequestWindow::Forget(uint64_t sentAtMs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto counted = std::find(m_sentMs.rbegin(), m_sentMs.rend(), sentAtMs);
+    if (counted != m_sentMs.rend()) {
+        m_sentMs.erase(std::next(counted).base());
+    }
+}
+
+std::vector<uint64_t> FeedRequestWindow::Snapshot(uint64_t nowMs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sentMs = Settled(std::move(m_sentMs), nowMs);
+    return m_sentMs;
+}
+
+void FeedRequestWindow::Restore(std::span<const uint64_t> sentMs, uint64_t nowMs, uint32_t keep) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sentMs.insert(m_sentMs.end(), sentMs.begin(), sentMs.end());
+    m_sentMs = Settled(std::move(m_sentMs), nowMs);
+    KeepNewest(keep);
+}
+
+void FeedRequestWindow::KeepNewest(uint32_t keep) {
+    if (m_sentMs.size() > keep) {
+        m_sentMs.erase(m_sentMs.begin(), m_sentMs.end() - static_cast<std::ptrdiff_t>(keep));
+    }
+}
+
+namespace {
+/// How many of a feed's newest request times its hour and day quotas can be decided by.
+uint32_t RequestTimesToKeep(const RateLimitConfig& limits) noexcept {
+    return std::max(limits.requestsPerHour, limits.requestsPerDay);
+}
+}  // namespace
+
+// ============================================================================
 // RETRY CONFIG IMPLEMENTATION
 // ============================================================================
 
@@ -2659,6 +2734,7 @@ bool ThreatIntelFeedManager::LoadConfigs(const std::filesystem::path& path) {
 
 std::string ThreatIntelFeedManager::CaptureState() const {
     try {
+        const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
         nlohmann::json root = nlohmann::json::object();
         std::shared_lock<std::shared_mutex> lock(m_feedsMutex);
         for (const auto& [feedId, context] : m_feeds) {
@@ -2670,6 +2746,11 @@ std::string ThreatIntelFeedManager::CaptureState() const {
                 {"totalSyncs", context->stats.totalSuccessfulSyncs.load(std::memory_order_relaxed)},
                 {"totalIOCs", context->stats.totalIOCsFetched.load(std::memory_order_relaxed)},
             };
+            // The requests that still count against the feed's hour and day quotas, so a
+            // restart does not give it a fresh day (task 413b).
+            if (auto sent = context->requests.Snapshot(nowMs); !sent.empty()) {
+                root[feedId]["requestTimesMs"] = std::move(sent);
+            }
         }
         // A restored entry whose feed was never added this run is kept, so a feed that is
         // registered only some of the time does not lose its history.
@@ -2680,6 +2761,9 @@ std::string ThreatIntelFeedManager::CaptureState() const {
                     {"totalSyncs", restored.totalSuccessfulSyncs},
                     {"totalIOCs", restored.totalIOCsFetched},
                 };
+                if (auto sent = FeedRequestWindow::Settled(restored.requestTimesMs, nowMs); !sent.empty()) {
+                    root[feedId]["requestTimesMs"] = std::move(sent);
+                }
             }
         }
         return root.dump();
@@ -2697,6 +2781,7 @@ bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
         }
 
         const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
+        const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
         std::unordered_map<std::string, RestoredFeedState> parsed;
         for (const auto& item : root.items()) {
             const std::string& feedId = item.key();
@@ -2716,7 +2801,17 @@ bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
             }
             restored.totalSuccessfulSyncs = number("totalSyncs");
             restored.totalIOCsFetched = number("totalIOCs");
-            parsed.emplace(feedId, restored);
+            // History written before task 413b has no request times: the feed then has no
+            // request on record.
+            if (const auto sent = state.find("requestTimesMs"); sent != state.end() && sent->is_array()) {
+                for (const auto& time : *sent) {
+                    if (time.is_number_unsigned()) {
+                        restored.requestTimesMs.push_back(time.get<uint64_t>());
+                    }
+                }
+                restored.requestTimesMs = FeedRequestWindow::Settled(std::move(restored.requestTimesMs), nowMs);
+            }
+            parsed.emplace(feedId, std::move(restored));
         }
 
         std::unique_lock<std::shared_mutex> lock(m_feedsMutex);
@@ -2725,7 +2820,7 @@ bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
             if (feed != m_feeds.end() && feed->second) {
                 ApplyRestoredState(*feed->second, restored);
             } else {
-                m_restoredState[feedId] = restored;
+                m_restoredState[feedId] = std::move(restored);
             }
         }
         return true;
@@ -2735,6 +2830,10 @@ bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
 }
 
 void ThreatIntelFeedManager::ApplyRestoredState(FeedContext& context, const RestoredFeedState& restored) {
+    // Requests an earlier run sent count against the feed's quotas whatever this run has
+    // done since (task 413b).
+    context.requests.Restore(restored.requestTimesMs, ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(),
+                             RequestTimesToKeep(context.config.rateLimit));
     // Only an older run's history is restored: a feed that synced in this run already
     // knows better.
     if (context.stats.lastSuccessfulSync.load(std::memory_order_acquire) != 0) {
@@ -3118,11 +3217,23 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
     
     EmitEvent(FeedEventType::SyncStarted, context.config.feedId);
     
+    // Set when the feed's hour or day quota has no room for its request: the time (ms) the
+    // window frees. Such a sync sends nothing and is not a failure (task 413b).
+    uint64_t quotaFullUntilMs = 0;
+    
     try {
         // Check for cancellation before starting (Stop() may have begun after this task was taken)
         if (context.cancelRequested.load(std::memory_order_acquire) ||
             m_shutdown.load(std::memory_order_acquire)) {
             result.errorMessage = "Sync cancelled before start";
+            throw std::runtime_error(result.errorMessage);
+        }
+        
+        // A sync sends one request (FetchFeedData), so a quota with no room for it ends the
+        // sync here. Waiting instead could hold a worker for up to a day.
+        quotaFullUntilMs = RequestQuotaFullUntil(
+            context, ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(), result.errorMessage);
+        if (quotaFullUntilMs != 0) {
             throw std::runtime_error(result.errorMessage);
         }
         
@@ -3235,17 +3346,26 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
             result.durationMs = 1;
         }
         
-        context.stats.totalFailedSyncs.fetch_add(1, std::memory_order_relaxed);
-        context.stats.consecutiveErrors.fetch_add(1, std::memory_order_relaxed);
         context.stats.SetLastError(e.what());
-        context.stats.status.store(FeedSyncStatus::Error, std::memory_order_release);
-        
-        EmitEvent(FeedEventType::SyncFailed, context.config.feedId, e.what());
+        if (quotaFullUntilMs != 0) {
+            // Nothing failed: no request went out. Counted as a failure it would also
+            // lengthen the backoff of the feed's real failures.
+            context.stats.status.store(FeedSyncStatus::RateLimited, std::memory_order_release);
+            EmitEvent(FeedEventType::RateLimited, context.config.feedId, e.what());
+        } else {
+            context.stats.totalFailedSyncs.fetch_add(1, std::memory_order_relaxed);
+            context.stats.consecutiveErrors.fetch_add(1, std::memory_order_relaxed);
+            context.stats.status.store(FeedSyncStatus::Error, std::memory_order_release);
+            EmitEvent(FeedEventType::SyncFailed, context.config.feedId, e.what());
+        }
     }
     
-    // A failure is retried within minutes; a success waits the feed's full interval.
+    // A failure is retried within minutes; a success waits the feed's full interval; a sync
+    // its quota held back is tried again when the window frees.
     if (result.success) {
         ScheduleNextSync(context);
+    } else if (quotaFullUntilMs != 0) {
+        ScheduleWhenQuotaFrees(context, quotaFullUntilMs);
     } else {
         ScheduleRetryAfterFailure(context);
     }
@@ -3266,6 +3386,13 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
                         static_cast<unsigned long long>(result.invalidIOCs),
                         static_cast<unsigned long long>(result.bytesDownloaded),
                         static_cast<unsigned long long>(result.durationMs), inSeconds);
+        } else if (quotaFullUntilMs != 0) {
+            const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
+            const unsigned long long freesIn = quotaFullUntilMs > nowMs
+                ? static_cast<unsigned long long>((quotaFullUntilMs - nowMs + 999) / 1000) : 0ULL;
+            SS_LOG_WARN(L"ThreatIntelFeedManager",
+                        L"Feed '%S' not synced, no request sent: %S; the window frees in %llu s",
+                        context.config.feedId.c_str(), result.errorMessage.c_str(), freesIn);
         } else {
             // An endpoint that carries its credential in the URL may echo it in an error,
             // so only the status code is logged for those.
@@ -3470,6 +3597,10 @@ HttpResponse ThreatIntelFeedManager::FetchFeedData(
                     request.headers["Content-Type"] = context.config.endpoint.contentType;
                 }
             }
+            
+            // Counted against the feed's quotas before it goes out, so a request in flight
+            // when the feed state is captured is in that state (task 413b).
+            CountRequestSent(context);
             
             // Execute request using custom client
             response = httpClient->Execute(request);
@@ -3711,6 +3842,11 @@ HttpResponse ThreatIntelFeedManager::FetchFeedData(
         postDataLen = static_cast<DWORD>(requestBody.size());
     }
     
+    // Counted against the feed's quotas before it goes out (task 413b): a request in flight
+    // when the feed state is captured is in that state, and a provider counts a request
+    // whose answer was lost.
+    const uint64_t sentAtMs = CountRequestSent(context);
+    
     // Send HTTP request
     BOOL sendResult = HttpSendRequestA(
         hRequest.get(),
@@ -3722,6 +3858,12 @@ HttpResponse ThreatIntelFeedManager::FetchFeedData(
     
     if (!sendResult) {
         const DWORD error = GetLastError();
+        // No provider saw a request whose host name did not resolve or whose connection was
+        // never made. Counted, the retries of a machine that starts offline would spend a
+        // small quota, such as AbuseIPDB's five a day, before the network is up.
+        if (error == ERROR_INTERNET_NAME_NOT_RESOLVED || error == ERROR_INTERNET_CANNOT_CONNECT) {
+            context.requests.Forget(sentAtMs);
+        }
         response.error = "Failed to send HTTP request: error " + std::to_string(error);
         return response;
     }
@@ -4501,21 +4643,13 @@ bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context) {
     
     rl.lastRequestTime.store(ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(), std::memory_order_release);
     
-    // Reset rate limit counters on time window expiry (CAS to prevent double-reset)
+    // Reset the minute counter when its window expires (CAS to prevent double-reset)
     constexpr uint64_t MINUTE_MS = 60000;
-    constexpr uint64_t HOUR_MS = 3600000;
     uint64_t lastMinuteReset = rl.lastMinuteResetTime.load(std::memory_order_acquire);
     if (now - lastMinuteReset >= MINUTE_MS) {
         if (rl.lastMinuteResetTime.compare_exchange_strong(lastMinuteReset, now,
                 std::memory_order_release, std::memory_order_acquire)) {
             rl.currentMinuteCount.store(0, std::memory_order_relaxed);
-        }
-    }
-    uint64_t lastHourReset = rl.lastHourResetTime.load(std::memory_order_acquire);
-    if (now - lastHourReset >= HOUR_MS) {
-        if (rl.lastHourResetTime.compare_exchange_strong(lastHourReset, now,
-                std::memory_order_release, std::memory_order_acquire)) {
-            rl.currentHourCount.store(0, std::memory_order_relaxed);
         }
     }
     
@@ -4526,6 +4660,29 @@ bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context) {
     }
     
     return !context.cancelRequested.load(std::memory_order_acquire);
+}
+
+uint64_t ThreatIntelFeedManager::RequestQuotaFullUntil(FeedContext& context, uint64_t nowMs,
+                                                      std::string& reason) {
+    const RateLimitConfig& limits = context.config.rateLimit;
+    const uint64_t day = context.requests.FullUntil(nowMs, FeedRequestWindow::kDayMs, limits.requestsPerDay);
+    const uint64_t hour = context.requests.FullUntil(nowMs, FeedRequestWindow::kHourMs, limits.requestsPerHour);
+    if (day == 0 && hour == 0) {
+        return 0;
+    }
+    // A request may go out once both windows have room, so the one that frees later is named.
+    if (day >= hour) {
+        reason = "requestsPerDay " + std::to_string(limits.requestsPerDay) + " reached in the last 24 h";
+        return day;
+    }
+    reason = "requestsPerHour " + std::to_string(limits.requestsPerHour) + " reached in the last hour";
+    return hour;
+}
+
+uint64_t ThreatIntelFeedManager::CountRequestSent(FeedContext& context) {
+    const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
+    context.requests.Record(nowMs, RequestTimesToKeep(context.config.rateLimit));
+    return nowMs;
 }
 
 bool ThreatIntelFeedManager::PrepareAuthentication(FeedContext& context, HttpRequest& request) {
@@ -5207,6 +5364,15 @@ void ThreatIntelFeedManager::ScheduleRetryAfterFailure(FeedContext& context) {
     
     const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
     context.stats.nextScheduledSync.store(now + delay, std::memory_order_release);
+}
+
+void ThreatIntelFeedManager::ScheduleWhenQuotaFrees(FeedContext& context, uint64_t freesAtMs) {
+    if (!context.config.enabled || context.config.syncIntervalSeconds == 0) {
+        context.stats.nextScheduledSync.store(0, std::memory_order_release);
+        return;
+    }
+    // Rounded up: a sync due a moment early would be refused again.
+    context.stats.nextScheduledSync.store((freesAtMs + 999) / 1000, std::memory_order_release);
 }
 
 size_t ThreatIntelFeedManager::ApplyFeedDefaults(const ThreatFeedConfig& config,

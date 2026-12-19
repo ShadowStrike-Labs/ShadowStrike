@@ -37,6 +37,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace ShadowStrike::ThreatIntel;
 
@@ -746,4 +747,243 @@ TEST(FeedSyncHistory, AnotherDatabasesHistoryIsNotRestored) {
     EXPECT_GE(feodo, 30);
     EXPECT_LE(feodo, 125) << "history of another database held the sync back";
     store->Shutdown();
+}
+
+// ============================================================================
+// Request quotas (task 413b): requestsPerHour and requestsPerDay were declared and never read,
+// so nothing held a feed to its provider's quota - AbuseIPDB serves its blacklist 5 times a day.
+// ============================================================================
+
+namespace {
+constexpr uint64_t kHourMs = FeedRequestWindow::kHourMs;
+constexpr uint64_t kDayMs = FeedRequestWindow::kDayMs;
+/// A fixed instant for the window's own cases, which take the time as an argument.
+constexpr uint64_t kT0 = 1'800'000'000'000ULL;
+
+uint64_t NowMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+ThreatFeedConfig FeodoWithQuota(uint32_t perHour, uint32_t perDay) {
+    auto cfg = Feodo();
+    cfg.rateLimit.requestsPerHour = perHour;
+    cfg.rateLimit.requestsPerDay = perDay;
+    return cfg;
+}
+
+/// The scheduler's whole second for a window that frees at @p freesAtMs.
+uint64_t SecondOf(uint64_t freesAtMs) {
+    return (freesAtMs + 999) / 1000;
+}
+
+/// A feed history holding only the times the feed sent requests at.
+std::string RequestHistory(const char* feedId, std::initializer_list<uint64_t> sentMs) {
+    nlohmann::json document;
+    document[feedId]["requestTimesMs"] = std::vector<uint64_t>(sentMs);
+    return document.dump();
+}
+}  // namespace
+
+TEST(FeedRequestQuota, TheRequestAfterTheDailyQuotaIsNotSent) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithQuota(1000, 3)));
+    const uint64_t before = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t after = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+
+    const auto refused = mgr->SyncFeed("feodotracker");
+    EXPECT_FALSE(refused.success);
+    EXPECT_EQ(3, http->requests.load()) << "a fourth request went out against a quota of three a day";
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerDay 3")) << refused.errorMessage;
+    const auto* stats = mgr->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_EQ(FeedSyncStatus::RateLimited, stats->status.load());
+    EXPECT_EQ(0u, stats->consecutiveErrors.load()) << "a request held back is not a failed sync";
+    const uint64_t next = stats->nextScheduledSync.load();
+    EXPECT_GE(next, SecondOf(before + kDayMs)) << "the next attempt is due before the first request is a day old";
+    EXPECT_LE(next, SecondOf(after + kDayMs)) << "the next attempt waits past the time the window frees";
+}
+
+TEST(FeedRequestQuota, TheRequestAfterTheHourlyQuotaIsNotSent) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithQuota(2, 10)));
+    const uint64_t before = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t after = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+
+    const auto refused = mgr->SyncFeed("feodotracker");
+    EXPECT_FALSE(refused.success);
+    EXPECT_EQ(2, http->requests.load()) << "a third request went out against a quota of two an hour";
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerHour 2")) << refused.errorMessage;
+    const auto* stats = mgr->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_EQ(FeedSyncStatus::RateLimited, stats->status.load());
+    const uint64_t next = stats->nextScheduledSync.load();
+    EXPECT_GE(next, SecondOf(before + kHourMs));
+    EXPECT_LE(next, SecondOf(after + kHourMs)) << "an hourly quota held the feed back for more than an hour";
+}
+
+TEST(FeedRequestQuota, TheWindowFreesWhenItsOldestRequestLeavesIt) {
+    FeedRequestWindow window;
+    window.Record(kT0, 2);
+    window.Record(kT0 + 1000, 2);
+    EXPECT_EQ(0u, window.FullUntil(kT0 + 2000, kDayMs, 3)) << "two requests filled a quota of three";
+    EXPECT_EQ(0u, window.FullUntil(kT0 + 2000, kDayMs, 0)) << "a limit of 0 is no limit";
+    EXPECT_EQ(kT0 + kHourMs, window.FullUntil(kT0 + 2000, kHourMs, 2));
+    EXPECT_EQ(kT0 + kDayMs, window.FullUntil(kT0 + 2000, kDayMs, 2));
+    EXPECT_EQ(0u, window.FullUntil(kT0 + kHourMs, kHourMs, 2)) << "a request an hour old still counted for the hour";
+    EXPECT_EQ(kT0 + 1000 + kHourMs, window.FullUntil(kT0 + kHourMs, kHourMs, 1));
+    EXPECT_EQ(kT0 + kDayMs, window.FullUntil(kT0 + kDayMs - 1, kDayMs, 2)) << "the day freed before it had passed";
+    EXPECT_EQ(0u, window.FullUntil(kT0 + kDayMs, kDayMs, 2)) << "a request a day old still counted";
+    EXPECT_EQ(std::vector<uint64_t>{kT0 + 1000}, window.Snapshot(kT0 + kDayMs))
+        << "a request a day old is still kept, and the feed state would carry it";
+}
+
+TEST(FeedRequestQuota, ARequestADayOldNoLongerCounts) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    const uint64_t nowMs = NowMs();
+    const uint64_t dayOld = nowMs - kDayMs - 1000;
+    const uint64_t dayOldInAMinute = nowMs - kDayMs + 60000;
+    ASSERT_TRUE(mgr->RestoreState(RequestHistory("feodotracker", {dayOld, dayOldInAMinute})));
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithQuota(1000, 2)));
+
+    EXPECT_TRUE(mgr->SyncFeed("feodotracker").success) << "a request more than a day old still counted";
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_EQ(1, http->requests.load());
+    EXPECT_EQ(SecondOf(dayOldInAMinute + kDayMs), mgr->GetFeedStats("feodotracker")->nextScheduledSync.load())
+        << "the next attempt is not when the older request that still counts is a day old";
+}
+
+TEST(FeedRequestQuota, ARequestRejectedBeforeItIsSentIsNotCounted) {
+    // The SSRF check refuses this address before any transport sees the request. Counted, the
+    // feed's real error would turn into a quota after a sync or two.
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    auto cfg = FeodoWithQuota(1000, 1);
+    cfg.endpoint.baseUrl = "https://127.0.0.1";
+    ASSERT_TRUE(mgr->AddFeed(cfg));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto result = mgr->SyncFeed("feodotracker");
+        EXPECT_FALSE(result.success);
+        EXPECT_NE(std::string::npos, result.errorMessage.find("SSRF"))
+            << "attempt " << attempt << ": " << result.errorMessage;
+    }
+    EXPECT_EQ(0, http->requests.load());
+}
+
+TEST(FeedRequestQuota, TheCountSurvivesCaptureAndRestore) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    std::string history;
+    {
+        auto first = StartedManager(http);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(first->AddFeed(FeodoWithQuota(1000, 2)));
+        ASSERT_TRUE(first->SyncFeed("feodotracker").success);
+        ASSERT_TRUE(first->SyncFeed("feodotracker").success);
+        history = first->CaptureState();
+    }
+    const auto captured = nlohmann::json::parse(history);
+    ASSERT_EQ(2u, captured.at("feodotracker").value("requestTimesMs", nlohmann::json::array()).size()) << history;
+
+    auto next = StartedManager(http);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->RestoreState(history));
+    ASSERT_TRUE(next->AddFeed(FeodoWithQuota(1000, 2)));  // added after the restore, as the store does
+    EXPECT_FALSE(next->SyncFeed("feodotracker").success);
+    EXPECT_EQ(2, http->requests.load()) << "a restart gave the feed a fresh day";
+}
+
+TEST(FeedRequestQuota, ARestoredRequestTimeInTheFutureCountsAsSentNow) {
+    // Taken at its word, a time ten days ahead would hold the feed back for eleven days.
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    const uint64_t before = NowMs();
+    ASSERT_TRUE(mgr->RestoreState(RequestHistory("feodotracker", {before + 10 * kDayMs})));
+    const uint64_t after = NowMs();
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithQuota(1000, 1)));
+
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success) << "a request on record was not counted";
+    EXPECT_EQ(0, http->requests.load());
+    const uint64_t next = mgr->GetFeedStats("feodotracker")->nextScheduledSync.load();
+    EXPECT_GE(next, SecondOf(before + kDayMs));
+    EXPECT_LE(next, SecondOf(after + kDayMs)) << "a time in the future held the feed back past a day";
+}
+
+TEST(FeedRequestQuota, AFeedNotRegisteredThisRunKeepsItsRequests) {
+    // AbuseIPDB is registered only while its key is readable; a start without the key must
+    // not give the next start a fresh day.
+    auto mgr = StartedManager(std::make_shared<ScriptedHttpClient>(200, kFeodoBody));
+    ASSERT_TRUE(mgr);
+    const uint64_t sentMs = NowMs() - 60000;
+    ASSERT_TRUE(mgr->RestoreState(RequestHistory("abuseipdb", {sentMs})));
+    const auto captured = nlohmann::json::parse(mgr->CaptureState());
+    ASSERT_TRUE(captured.contains("abuseipdb")) << captured.dump();
+    EXPECT_EQ(nlohmann::json::array({sentMs}),
+              captured.at("abuseipdb").value("requestTimesMs", nlohmann::json::array()))
+        << captured.dump();
+}
+
+TEST(FeedRequestQuota, HistoryWrittenBeforeRequestsWereKeptStillLoads) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    const uint64_t synced = Now() - 60;
+    ASSERT_TRUE(mgr->RestoreState(R"({"feodotracker":{"lastSync":)" + std::to_string(synced) +
+                                  R"(,"totalSyncs":4,"totalIOCs":8}})"));
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithQuota(1000, 1)));
+    const auto* stats = mgr->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_EQ(synced, stats->lastSuccessfulSync.load()) << "a task 413 document lost its history";
+    EXPECT_EQ(4u, stats->totalSuccessfulSyncs.load());
+    EXPECT_TRUE(mgr->SyncFeed("feodotracker").success) << "with no request on record the quota has room";
+    EXPECT_EQ(1, http->requests.load());
+}
+
+TEST(FeedRequestQuota, TheStoreKeepsAFeedsRequestsAcrossARestart) {
+    ScratchDir dir;
+    const uint64_t sentMs = NowMs() - 60000;
+    auto store = ReopenedWithHistory(dir, [sentMs](nlohmann::json& document) {
+        document["feeds"]["feodotracker"]["requestTimesMs"] = nlohmann::json::array({sentMs});
+    });
+    ASSERT_TRUE(store);
+    store->Shutdown();
+    const auto document = nlohmann::json::parse(ReadAll(FeedStatePathFor((dir.path / "ti.db").wstring())));
+    const auto& feodo = document.at("feeds").at("feodotracker");
+    EXPECT_EQ(nlohmann::json::array({sentMs}), feodo.value("requestTimesMs", nlohmann::json::array()))
+        << "the request Feodo sent before the restart is gone from its history: " << document.dump();
+}
+
+TEST(FeedRequestQuota, AWindowKeepsNoMoreTimesThanItsLargerLimitNeeds) {
+    FeedRequestWindow window;
+    for (uint64_t i = 0; i < 10; ++i) {
+        window.Record(kT0 + i, 3);
+    }
+    EXPECT_EQ((std::vector<uint64_t>{kT0 + 7, kT0 + 8, kT0 + 9}), window.Snapshot(kT0 + 10))
+        << "the window kept more than the newest three a limit of three can be decided by";
+    const std::vector<uint64_t> older(50, kT0 + 5);
+    window.Restore(older, kT0 + 10, 3);
+    EXPECT_EQ((std::vector<uint64_t>{kT0 + 7, kT0 + 8, kT0 + 9}), window.Snapshot(kT0 + 10));
+}
+
+TEST(FeedRequestQuota, ARequestThatNeverReachedTheProviderIsTakenBack) {
+    // FetchFeedData takes a request back when WinINet reports a host name that did not resolve
+    // or a connection never made (pinned by test_feed_state_persisted).
+    FeedRequestWindow window;
+    window.Record(kT0, 5);
+    window.Record(kT0 + 10, 5);
+    window.Forget(kT0 + 10);
+    window.Forget(kT0 + 99);  // never counted: nothing to take back
+    EXPECT_EQ(std::vector<uint64_t>{kT0}, window.Snapshot(kT0 + 20));
 }

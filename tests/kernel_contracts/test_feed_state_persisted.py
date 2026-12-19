@@ -10,6 +10,11 @@ names the database it describes and is ignored for any other.
 
 The behaviour is pinned by the FeedSyncHistory gtests; these checks pin the ordering, which
 a unit test can only catch by luck.
+
+The history also carries the requests each feed sent in the last day, which its hour and
+day quotas count (task 413b). The FeedRequestQuota gtests drive those quotas through an
+injected HTTP client; the WinINet transport the product sends with needs a network, so
+its wiring is pinned here.
 """
 import re
 import unittest
@@ -135,6 +140,37 @@ class FeedHistoryIsKeptWithTheDatabase(unittest.TestCase):
         restore = function_body(manager, "bool ThreatIntelFeedManager::RestoreState(std::string_view json)")
         self.assertRegex(restore, r"lastSuccessfulSync\s*>\s*now",
                          "a last success in the future is restored")
+
+
+class FeedRequestsAreCountedWhereTheyAreSent(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fetch = function_body(read(MANAGER), "HttpResponse ThreatIntelFeedManager::FetchFeedData(")
+
+    def test_each_transport_counts_its_request_before_sending_it(self):
+        self.assertTrue(self.fetch, "FetchFeedData not found")
+        counts = [m.start() for m in re.finditer(r"CountRequestSent\(context\)", self.fetch)]
+        execute = self.fetch.find("httpClient->Execute(request)")
+        send = self.fetch.find("HttpSendRequestA(")
+        self.assertGreater(execute, 0)
+        self.assertGreater(send, 0)
+        self.assertEqual(2, len(counts), "a transport sends a request its quotas never count")
+        self.assertLess(counts[0], execute, "the injected client sends before the request is counted")
+        self.assertLess(execute, counts[1])
+        self.assertLess(counts[1], send, "WinINet sends before the request is counted, so a state "
+                                         "captured while it is in flight misses it")
+
+    def test_only_a_request_that_never_connected_is_given_back(self):
+        send = self.fetch.find("HttpSendRequestA(")
+        forgets = [m.start() for m in re.finditer(r"\.Forget\(", self.fetch)]
+        self.assertEqual(1, len(forgets), "a counted request is given back somewhere else")
+        self.assertGreater(forgets[0], send, "a request is given back before WinINet says why it failed")
+        condition = re.search(r"if\s*\(([^{]*)\)\s*\{\s*context\.requests\.Forget\(sentAtMs\)", self.fetch)
+        self.assertIsNotNone(condition, "giving the request back is not tied to WinINet's error")
+        self.assertEqual({"ERROR_INTERNET_NAME_NOT_RESOLVED", "ERROR_INTERNET_CANNOT_CONNECT"},
+                         set(re.findall(r"ERROR_INTERNET_\w+", condition.group(1))),
+                         "a request that failed after its connection was made may have reached the "
+                         "provider, and its quota counts it")
 
 
 if __name__ == "__main__":
