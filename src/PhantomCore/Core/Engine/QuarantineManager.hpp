@@ -1136,6 +1136,15 @@ struct QuarantineManagerConfig {
     
     /// @brief Verify integrity on restore
     bool verifyIntegrityOnRestore = true;
+
+    /// @brief Also grant the account this process runs as full access to the vault.
+    ///
+    /// The vault DACL is protected and lists SYSTEM and the Administrators only. The
+    /// service runs as LocalSystem and leaves this off. A non-elevated process that is
+    /// neither (the quarantine round-trip unit test) would lock itself out of the vault
+    /// it has just created, so only such a caller turns it on. The contract
+    /// test_quarantine_vault_acl_opt_in.py fails if anything under src/ sets it.
+    bool grantVaultAccessToCurrentAccount = false;
     
     // -------------------------------------------------------------------------
     // Forensics Settings

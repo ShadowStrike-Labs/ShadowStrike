@@ -1133,14 +1133,25 @@ public:
                 }
 
 #ifdef _WIN32
-                // Restrict vault directory ACL: SYSTEM and Administrators only
+                // Restrict vault directory ACL: SYSTEM and Administrators only. A caller
+                // that runs as neither (a non-elevated unit test) opts in to one more entry
+                // for its own account; the service runs as LocalSystem and never does.
                 {
                     PSECURITY_DESCRIPTOR pSD = nullptr;
                     PACL pDacl = nullptr;
-                    // SDDL: D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)
-                    // Only SYSTEM and Built-in Administrators get full access
+                    std::wstring vaultSddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+                    std::string grantedAccount;
+                    if (m_config.grantVaultAccessToCurrentAccount) {
+                        grantedAccount = GetCurrentUserSidInternal();
+                        if (grantedAccount == "S-1-5-18") {
+                            grantedAccount.clear();  // SYSTEM is in the list already
+                        }
+                        if (!grantedAccount.empty()) {
+                            vaultSddl += L"(A;OICI;FA;;;" + StringUtils::ToWide(grantedAccount) + L")";
+                        }
+                    }
                     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                            vaultSddl.c_str(),
                             SDDL_REVISION_1, &pSD, nullptr))
                     {
                         BOOL daclPresent = FALSE, daclDefaulted = FALSE;
@@ -1155,8 +1166,12 @@ public:
 
                             if (result != ERROR_SUCCESS) {
                                 SS_LOG_WARN(L"QuarantineManager", L"Failed to set vault ACL (error %d)", result);
-                            } else {
+                            } else if (grantedAccount.empty()) {
                                 SS_LOG_INFO(L"QuarantineManager", L"Vault ACL restricted to SYSTEM+Administrators");
+                            } else {
+                                SS_LOG_INFO(L"QuarantineManager",
+                                    L"Vault ACL restricted to SYSTEM+Administrators and the calling account %S",
+                                    grantedAccount.c_str());
                             }
                         }
                         LocalFree(pSD);
