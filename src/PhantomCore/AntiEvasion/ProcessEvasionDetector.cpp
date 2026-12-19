@@ -449,6 +449,17 @@ namespace ShadowStrike::AntiEvasion {
         mutable std::unordered_map<std::wstring, std::shared_ptr<const ModuleReference>> m_moduleReferences;
         mutable std::unordered_map<std::string, std::wstring> m_stubHosts;
 
+        /// The last SeDebugPrivilege sample of each process, keyed by pid and checked against
+        /// the process creation time, so an enablement between two analyses of one process
+        /// is told apart from the state it was created with (task 418)
+        struct PrivilegeBaseline {
+            uint64_t creationTime = 0;
+            PrivilegeSample sample;
+            std::chrono::steady_clock::time_point recorded;
+        };
+        std::mutex m_privilegeMutex;
+        std::unordered_map<uint32_t, PrivilegeBaseline> m_privilegeBaselines;
+
         /// Known legitimate process paths (for masquerading detection)
         std::unordered_map<std::wstring, std::wstring> m_legitimateProcessPaths = {
             {L"svchost.exe", L"C:\\Windows\\System32\\svchost.exe"},
@@ -538,9 +549,6 @@ namespace ShadowStrike::AntiEvasion {
         [[nodiscard]] bool DetectAntiDebugInstructions(HANDLE hProcess, const std::wstring& modulePath, std::vector<std::wstring>& techniques) const noexcept;
         [[nodiscard]] bool HasAntiDebugAPIs(const std::wstring& modulePath, std::vector<std::wstring>& apis) const noexcept;
 
-        // TLS callback analysis using PEParser
-        [[nodiscard]] bool AnalyzeTLSCallbacks(const std::wstring& modulePath, std::vector<uint64_t>& callbacks) const noexcept;
-
         // Import analysis using PEParser
         [[nodiscard]] bool AnalyzeSuspiciousImports(const std::wstring& modulePath, std::vector<std::wstring>& suspiciousImports) const noexcept;
 
@@ -556,7 +564,9 @@ namespace ShadowStrike::AntiEvasion {
         [[nodiscard]] bool CheckDebugFlags(HANDLE hProcess) const noexcept;
 
         // Privilege analysis
-        [[nodiscard]] bool CheckSeDebugPrivilege(HANDLE hProcess) const noexcept;
+        [[nodiscard]] std::optional<PrivilegeSample> SampleSeDebugPrivilege(HANDLE hProcess) const noexcept;
+        [[nodiscard]] std::optional<PrivilegeSample> RecordPrivilegeSample(
+            uint32_t processId, uint64_t creationTime, const PrivilegeSample& sample) noexcept;
         [[nodiscard]] bool CheckTokenIntegrity(HANDLE hProcess, std::wstring& integrityLevel) const noexcept;
 
         // PhantomDisassembler decoder access
@@ -2627,36 +2637,442 @@ namespace ShadowStrike::AntiEvasion {
     }
 
     // ========================================================================
-    // IMPL: TLS CALLBACK ANALYSIS
+    // TLS CALLBACK ANALYSIS (task 418)
     // ========================================================================
+    //
+    // A TLS CALLBACK IS NOT EVIDENCE BY BEING THERE. The rule here convicted every image
+    // with a non-empty callback array: 122 of 1,851 benign corpus files, msedgewebview2.exe
+    // with six among them, and the MSVC CRT registers callbacks for thread_local variables.
+    // What the check names is anti-debug code run from a callback, before the entry point,
+    // so the callback code is now decoded from the file and only that code convicts
+    // (FindTlsCallbackAntiDebug). Reading the file works for a process frozen at creation,
+    // as the presence test did.
+    //
+    // A trap is anti-debug only when an exception handler resumes after it. INT3 or UD2
+    // directly after a CALL is how MSVC marks a call that does not return (__fastfail,
+    // noreturn functions); counting traps before the first RET instead convicted 36 benign
+    // corpus files (build\inv418\report.md, 4.4).
 
-    bool ProcessEvasionDetector::Impl::AnalyzeTLSCallbacks(
-        const std::wstring& modulePath,
-        std::vector<uint64_t>& callbacks
-    ) const noexcept {
-        try {
-            callbacks.clear();
+    namespace {
+        constexpr size_t TLS_CALLBACKS_EXAMINED = 8;
+        constexpr uint32_t TLS_BODY_BYTES = 512;
+        constexpr uint32_t TLS_CALLEE_BYTES = 256;
+        constexpr size_t TLS_WALK_INSTRUCTIONS = 600;
+        constexpr size_t PEB_FIELD_WINDOW = 6;      ///< Instructions from the PEB load to the field read
+        constexpr uint32_t MAX_SCOPE_RECORDS = 64;
+        constexpr int MAX_UNWIND_CHAIN = 8;
 
-            PEParser::PEParser parser;
-            PEParser::PEInfo peInfo;
+        /// Imports whose use in a TLS callback asks whether a debugger is present
+        const std::unordered_set<std::string> DEBUGGER_QUERY_APIS = {
+            "IsDebuggerPresent", "CheckRemoteDebuggerPresent",
+            "NtQueryInformationProcess", "ZwQueryInformationProcess",
+            "NtSetInformationThread", "ZwSetInformationThread",
+            "NtQueryObject", "ZwQueryObject",
+            "NtQuerySystemInformation", "ZwQuerySystemInformation",
+            "DbgUiRemoteBreakin", "DebugActiveProcess",
+        };
 
-            if (!parser.ParseFile(modulePath, peInfo, nullptr)) {
+        /// The section's file bytes at an RVA, stopping at its raw end (headers when the RVA
+        /// precedes every section); returns the count copied
+        size_t ReadFileBytes(const PEParser::PEParser& parser, const PEParser::PEInfo& info,
+                             uint32_t rva, uint8_t* out, size_t size) noexcept {
+            const auto* reader = parser.GetReader();
+            if (!reader || size == 0) {
+                return 0;
+            }
+            for (const auto& section : info.sections) {
+                const uint64_t extent = std::max(section.virtualSize, section.rawSize);
+                if (rva >= section.virtualAddress && rva - section.virtualAddress < extent) {
+                    const uint64_t offset = rva - section.virtualAddress;
+                    if (offset >= section.rawSize) {
+                        return 0;
+                    }
+                    const size_t count = static_cast<size_t>(std::min<uint64_t>(size, section.rawSize - offset));
+                    return reader->ReadBytes(static_cast<size_t>(section.rawAddress + offset), out, count) ? count : 0;
+                }
+            }
+            if (rva < info.sizeOfHeaders) {
+                const size_t count = std::min<size_t>(size, info.sizeOfHeaders - rva);
+                return reader->ReadBytes(rva, out, count) ? count : 0;
+            }
+            return 0;
+        }
+
+        /// 0..15 for rax..r15 in any width, -1 for anything else
+        int RegisterFamily(Phantom::Disasm::Register reg) noexcept {
+            using R = Phantom::Disasm::Register;
+            const auto v = static_cast<int>(reg);
+            const auto in = [v](R first, R last) {
+                return v >= static_cast<int>(first) && v <= static_cast<int>(last);
+            };
+            if (in(R::RAX, R::R15)) return v - static_cast<int>(R::RAX);
+            if (in(R::EAX, R::R15D)) return v - static_cast<int>(R::EAX);
+            if (in(R::AX, R::R15W)) return v - static_cast<int>(R::AX);
+            if (in(R::AL, R::BL)) return v - static_cast<int>(R::AL);
+            if (in(R::AH, R::BH)) return v - static_cast<int>(R::AH);
+            if (in(R::SPL, R::DIL)) return 4 + (v - static_cast<int>(R::SPL));
+            if (in(R::R8B, R::R15B)) return 8 + (v - static_cast<int>(R::R8B));
+            return -1;
+        }
+
+        bool IsConditionalBranch(Phantom::Disasm::Mnemonic mnemonic) noexcept {
+            using M = Phantom::Disasm::Mnemonic;
+            switch (mnemonic) {
+            case M::JZ: case M::JNZ: case M::JO: case M::JNO: case M::JP: case M::JNP:
+            case M::JS: case M::JNS: case M::JB: case M::JBE: case M::JL: case M::JLE:
+            case M::JNB: case M::JNBE: case M::JNL: case M::JNLE:
+            case M::JCXZ: case M::JECXZ: case M::JRCXZ:
+            case M::LOOP: case M::LOOPE: case M::LOOPNE:
+                return true;
+            default:
                 return false;
             }
-
-            PEParser::TLSInfo tlsInfo;
-            if (!parser.ParseTLS(tlsInfo, nullptr)) {
-                return false; // No TLS
-            }
-
-            callbacks = tlsInfo.callbacks;
-
-            // TLS callbacks are often used by malware for anti-debug
-            return !callbacks.empty();
         }
-        catch (...) {
+
+        struct WalkedInstruction {
+            uint32_t rva = 0;
+            Phantom::Disasm::Mnemonic mnemonic = Phantom::Disasm::Mnemonic::UNKNOWN;
+            uint8_t length = 0;
+            Phantom::Disasm::Register segment = Phantom::Disasm::Register::NONE;
+            bool hasImmediate = false;      ///< ops[0] is an immediate (INT n)
+            int64_t immediate = 0;
+            bool relative = false;          ///< ops[0] is a relative branch target
+            int64_t displacement = 0;
+            int firstRegister = -1;         ///< family of ops[0] when it is a register
+            RawAccess raw;
+        };
+
+        /// Bounded recursive-descent walk of one function: branches inside [start, start +
+        /// limit) are followed, a path ends at RET, an unconditional jump, INT3 or UD2, and
+        /// INT3 or UD2 straight after a CALL ends it without being recorded.
+        std::vector<WalkedInstruction> WalkFunction(const ImageCodeView& image, uint32_t start, uint32_t limit) {
+            using M = Phantom::Disasm::Mnemonic;
+            using OT = Phantom::Disasm::OperandType;
+            std::vector<WalkedInstruction> walked;
+            Phantom::Disasm::Decoder decoder;
+            if (decoder.Init(image.is64Bit ? Phantom::Disasm::MachineMode::Long64
+                                           : Phantom::Disasm::MachineMode::Legacy32) != Phantom::Disasm::Status::Success) {
+                return walked;
+            }
+            const uint64_t end = static_cast<uint64_t>(start) + limit;
+            std::unordered_set<uint32_t> seen;
+            std::vector<std::pair<uint32_t, bool>> work{ { start, false } };
+            while (!work.empty() && walked.size() < TLS_WALK_INSTRUCTIONS) {
+                auto [rva, afterCall] = work.back();
+                work.pop_back();
+                if (seen.count(rva) != 0 || rva < start || rva >= end) {
+                    continue;
+                }
+                while (walked.size() < TLS_WALK_INSTRUCTIONS && seen.count(rva) == 0 && rva < end) {
+                    uint8_t bytes[Phantom::Disasm::MAX_INSTRUCTION_LENGTH] = {};
+                    const size_t available = image.read(rva, bytes, sizeof(bytes));
+                    Phantom::Disasm::DecodedInstruction ins;
+                    Phantom::Disasm::DecodedOperand ops[Phantom::Disasm::MAX_OPERANDS];
+                    if (available == 0 ||
+                        !Phantom::Disasm::IsSuccess(decoder.DecodeFull(bytes, available, ins, ops))) {
+                        break;
+                    }
+                    seen.insert(rva);
+                    const M mnemonic = ins.mnemonic;
+                    if ((mnemonic == M::INT3 || mnemonic == M::UD2) && afterCall) {
+                        break;   // the compiler's no-return marker: unreachable
+                    }
+                    WalkedInstruction step;
+                    step.rva = rva;
+                    step.mnemonic = mnemonic;
+                    step.length = ins.length;
+                    step.segment = ins.segment_override;
+                    step.raw = ReadRawAccess(bytes, available, ins, image.is64Bit);
+                    if (ins.operand_count > 0) {
+                        if (ops[0].type == OT::IMMEDIATE) {
+                            step.hasImmediate = true;
+                            step.immediate = ops[0].imm.value.s;
+                        }
+                        else if (ops[0].type == OT::RELATIVE_OFFSET) {
+                            step.relative = true;
+                            step.displacement = ops[0].imm.value.s;
+                        }
+                        else if (ops[0].type == OT::REGISTER) {
+                            step.firstRegister = RegisterFamily(ops[0].reg.value);
+                        }
+                    }
+                    walked.push_back(step);
+                    afterCall = (mnemonic == M::CALL);
+
+                    const int64_t next = static_cast<int64_t>(rva) + ins.length;
+                    const int64_t target = next + step.displacement;
+                    const bool targetValid = step.relative && target >= 0 && target <= UINT32_MAX;
+                    if (mnemonic == M::RET || mnemonic == M::RETF || mnemonic == M::INT3 || mnemonic == M::UD2) {
+                        break;
+                    }
+                    if (mnemonic == M::JMP) {
+                        if (targetValid) {
+                            work.emplace_back(static_cast<uint32_t>(target), false);
+                        }
+                        break;
+                    }
+                    if (IsConditionalBranch(mnemonic) && targetValid) {
+                        work.emplace_back(static_cast<uint32_t>(target), false);
+                    }
+                    if (next > UINT32_MAX) {
+                        break;
+                    }
+                    rva = static_cast<uint32_t>(next);
+                }
+            }
+            return walked;
+        }
+
+        /// x64: is rva inside an __except scope (C_SCOPE_TABLE record with a JumpTarget) of the
+        /// function whose RUNTIME_FUNCTION covers it? Chained unwind entries are followed.
+        bool SehExceptCovers(const ImageCodeView& image, uint32_t rva) {
+            const auto read32 = [&](uint64_t at, uint32_t& value) {
+                if (at > UINT32_MAX) return false;
+                uint8_t raw[4] = {};
+                if (image.read(static_cast<uint32_t>(at), raw, sizeof(raw)) != sizeof(raw)) return false;
+                std::memcpy(&value, raw, sizeof(value));
+                return true;
+            };
+            constexpr uint32_t entrySize = 12;
+            if (image.exceptionDirectoryRva == 0 || image.exceptionDirectorySize < entrySize) {
+                return false;
+            }
+            const uint32_t count = image.exceptionDirectorySize / entrySize;
+            uint32_t begin = 0, endRva = 0, unwind = 0;
+            bool found = false;
+            int64_t lo = 0, hi = static_cast<int64_t>(count) - 1;
+            while (lo <= hi) {
+                const int64_t mid = (lo + hi) / 2;
+                const uint64_t at = image.exceptionDirectoryRva + static_cast<uint64_t>(mid) * entrySize;
+                if (!read32(at, begin) || !read32(at + 4, endRva) || !read32(at + 8, unwind)) return false;
+                if (rva < begin) hi = mid - 1;
+                else if (rva >= endRva) lo = mid + 1;
+                else { found = true; break; }
+            }
+            if (!found) {
+                return false;
+            }
+            for (int link = 0; link < MAX_UNWIND_CHAIN; ++link) {
+                const uint32_t info = unwind & ~1u;
+                uint8_t header[4] = {};
+                if (image.read(info, header, sizeof(header)) != sizeof(header)) return false;
+                const uint8_t flags = static_cast<uint8_t>(header[0] >> 3);
+                const uint32_t codes = header[2];
+                const uint64_t tail = static_cast<uint64_t>(info) + 4 + 2ULL * (codes + (codes & 1));
+                if ((flags & 0x4) != 0) {   // UNW_FLAG_CHAININFO: the parent's RUNTIME_FUNCTION follows
+                    if (!read32(tail, begin) || !read32(tail + 4, endRva) || !read32(tail + 8, unwind)) return false;
+                    continue;
+                }
+                if ((flags & 0x3) == 0) {   // neither UNW_FLAG_EHANDLER nor UNW_FLAG_UHANDLER
+                    return false;
+                }
+                uint32_t records = 0;
+                if (!read32(tail + 4, records) || records == 0 || records > MAX_SCOPE_RECORDS) return false;
+                for (uint32_t i = 0; i < records; ++i) {
+                    uint32_t scopeBegin = 0, scopeEnd = 0, handler = 0, jumpTarget = 0;
+                    const uint64_t record = tail + 8 + 16ULL * i;
+                    if (!read32(record, scopeBegin) || !read32(record + 4, scopeEnd) ||
+                        !read32(record + 8, handler) || !read32(record + 12, jumpTarget)) return false;
+                    if (scopeBegin <= rva && rva < scopeEnd && jumpTarget != 0) {
+                        return true;   // __except; a __finally record has no JumpTarget
+                    }
+                }
+                return false;
+            }
             return false;
         }
+
+        /// The import a call, jump or load goes through, when its operand is an IAT slot
+        const std::string* ImportUsed(const ImageCodeView& image, const WalkedInstruction& step) {
+            if (!step.raw.memory) return nullptr;
+            uint64_t slot = 0;
+            if (image.is64Bit && step.raw.ripRelative) {
+                slot = static_cast<uint64_t>(step.rva) + step.length + static_cast<uint64_t>(step.raw.displacement);
+            }
+            else if (!image.is64Bit && step.raw.absolute && !step.raw.hasIndex) {
+                slot = (static_cast<uint64_t>(step.raw.displacement) & 0xFFFFFFFFULL) - (image.imageBase & 0xFFFFFFFFULL);
+            }
+            else {
+                return nullptr;
+            }
+            if (slot > UINT32_MAX) return nullptr;
+            const auto it = image.importSlots.find(static_cast<uint32_t>(slot));
+            return it == image.importSlots.end() ? nullptr : &it->second;
+        }
+
+        /// x86: `mov fs:[0], reg` - an SEH frame installed by hand
+        bool StoresToFsZero(const WalkedInstruction& step) noexcept {
+            if (step.mnemonic != Phantom::Disasm::Mnemonic::MOV || !step.raw.memory ||
+                step.segment != Phantom::Disasm::Register::FS || !step.raw.absolute ||
+                step.raw.hasIndex || step.raw.displacement != 0 || step.raw.opcodeMap != 0) {
+                return false;
+            }
+            const uint8_t op = step.raw.opcode;
+            return op == 0x88 || op == 0x89 || op == 0xC6 || op == 0xC7 || op == 0xA2 || op == 0xA3;
+        }
+
+        void FindAntiDebugIn(const ImageCodeView& image, const std::vector<WalkedInstruction>& walked,
+                             std::wstring_view where, std::vector<std::wstring>& evidence) {
+            using M = Phantom::Disasm::Mnemonic;
+            using R = Phantom::Disasm::Register;
+            const bool x64 = image.is64Bit;
+            const bool sehFrame = !x64 && std::any_of(walked.begin(), walked.end(), StoresToFsZero);
+            std::unordered_map<int, size_t> pebRegisters;   // register family -> index of the PEB load
+            for (size_t k = 0; k < walked.size(); ++k) {
+                const WalkedInstruction& step = walked[k];
+                const M m = step.mnemonic;
+                const bool interrupt = (m == M::INT && step.hasImmediate);
+                if (m == M::INT1 || (interrupt && (step.immediate == 0x2D || step.immediate == 0x01))) {
+                    evidence.push_back(std::format(L"{}: {} at RVA 0x{:X}", where,
+                        (interrupt && step.immediate == 0x2D) ? L"INT 2D" : L"ICEBP", step.rva));
+                }
+                else if (m == M::INT3 || m == M::UD2 || (interrupt && step.immediate == 0x03)) {
+                    if (x64 && SehExceptCovers(image, step.rva)) {
+                        evidence.push_back(std::format(L"{}: trap inside an __except scope at RVA 0x{:X}", where, step.rva));
+                    }
+                    else if (!x64 && sehFrame) {
+                        evidence.push_back(std::format(L"{}: trap after an fs:[0] handler install at RVA 0x{:X}", where, step.rva));
+                    }
+                }
+                if (m == M::CALL || m == M::JMP || m == M::MOV) {
+                    const std::string* name = ImportUsed(image, step);
+                    if (name && DEBUGGER_QUERY_APIS.count(*name) != 0) {
+                        evidence.push_back(std::format(L"{}: uses the import slot of {} at RVA 0x{:X}", where,
+                            Utils::StringUtils::ToWide(*name), step.rva));
+                    }
+                }
+                if (!step.raw.memory || step.mnemonic == M::LEA) {
+                    continue;
+                }
+                const bool noBase = step.raw.baseRegister < 0 && !step.raw.ripRelative;
+                const bool pebLoad = noBase &&
+                    ((x64 && step.segment == R::GS && step.raw.displacement == 0x60) ||
+                     (!x64 && step.segment == R::FS && step.raw.displacement == 0x30));
+                if (pebLoad) {
+                    const bool moffsLoad = step.raw.opcodeMap == 0 && (step.raw.opcode == 0xA0 || step.raw.opcode == 0xA1);
+                    const int destination = moffsLoad ? 0 : step.firstRegister;
+                    if (destination >= 0) {
+                        pebRegisters[destination] = k;
+                    }
+                }
+                else if (step.raw.baseRegister >= 0) {
+                    const auto loaded = pebRegisters.find(step.raw.baseRegister);
+                    const int64_t ntGlobalFlag = x64 ? 0xBC : 0x68;
+                    if (loaded != pebRegisters.end() && k - loaded->second <= PEB_FIELD_WINDOW &&
+                        (step.raw.displacement == 2 || step.raw.displacement == ntGlobalFlag)) {
+                        evidence.push_back(std::format(L"{}: reads PEB+0x{:X} ({}) at RVA 0x{:X}", where,
+                            step.raw.displacement, step.raw.displacement == 2 ? L"BeingDebugged" : L"NtGlobalFlag", step.rva));
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<std::wstring> ProcessEvasionDetector::FindTlsCallbackAntiDebug(
+        const ImageCodeView& image,
+        std::span<const uint64_t> callbackAddresses
+    ) noexcept {
+        std::vector<std::wstring> evidence;
+        try {
+            if (!image.read) {
+                return evidence;
+            }
+            const size_t count = std::min(callbackAddresses.size(), TLS_CALLBACKS_EXAMINED);
+            for (size_t i = 0; i < count; ++i) {
+                const uint64_t address = callbackAddresses[i];
+                if (address < image.imageBase || address - image.imageBase >= image.sizeOfImage) {
+                    continue;
+                }
+                const auto rva = static_cast<uint32_t>(address - image.imageBase);
+                const std::wstring where = std::format(L"TLS callback 0x{:X}", address);
+                const auto body = WalkFunction(image, rva, TLS_BODY_BYTES);
+                FindAntiDebugIn(image, body, where, evidence);
+                for (const auto& step : body) {   // one level of direct callees
+                    if (step.mnemonic != Phantom::Disasm::Mnemonic::CALL || !step.relative) {
+                        continue;
+                    }
+                    const int64_t callee = static_cast<int64_t>(step.rva) + step.length + step.displacement;
+                    if (callee > 0 && callee < static_cast<int64_t>(image.sizeOfImage)) {
+                        FindAntiDebugIn(image, WalkFunction(image, static_cast<uint32_t>(callee), TLS_CALLEE_BYTES),
+                            std::format(L"{} (callee RVA 0x{:X})", where, callee), evidence);
+                    }
+                }
+            }
+        }
+        catch (...) {
+            // Partial evidence is still evidence; an exception only ends the walk early
+        }
+        return evidence;
+    }
+
+    std::optional<size_t> ProcessEvasionDetector::FindTlsCallbackAntiDebugInFile(
+        const std::wstring& path,
+        std::vector<std::wstring>& evidence
+    ) noexcept {
+        try {
+            evidence.clear();
+            PEParser::PEParser parser;
+            PEParser::PEInfo info;
+            if (!parser.ParseFile(path, info, nullptr)) {
+                return std::nullopt;
+            }
+            PEParser::TLSInfo tls;
+            if (!parser.ParseTLS(tls, nullptr)) {
+                return std::nullopt;
+            }
+            if (tls.callbacks.empty()) {
+                return size_t{ 0 };
+            }
+
+            ImageCodeView view;
+            view.is64Bit = info.is64Bit;
+            view.imageBase = info.imageBase;
+            view.sizeOfImage = info.sizeOfImage;
+            const auto& exceptions = info.dataDirectories[PEParser::DataDirectory::EXCEPTION];
+            if (exceptions.present) {
+                view.exceptionDirectoryRva = exceptions.rva;
+                view.exceptionDirectorySize = exceptions.size;
+            }
+            std::vector<PEParser::ImportInfo> imports;
+            if (parser.ParseImports(imports, nullptr)) {
+                for (const auto& dll : imports) {
+                    for (const auto& function : dll.functions) {
+                        if (!function.byOrdinal && !function.name.empty()) {
+                            view.importSlots[static_cast<uint32_t>(function.iatRva)] = function.name;
+                        }
+                    }
+                }
+            }
+            std::vector<PEParser::DelayImportInfo> delayImports;
+            if (parser.ParseDelayImports(delayImports, nullptr)) {
+                const uint32_t pointerSize = info.is64Bit ? 8 : 4;
+                for (const auto& dll : delayImports) {
+                    for (size_t i = 0; i < dll.functions.size(); ++i) {
+                        if (!dll.functions[i].byOrdinal && !dll.functions[i].name.empty()) {
+                            view.importSlots[dll.iatRva + static_cast<uint32_t>(i) * pointerSize] = dll.functions[i].name;
+                        }
+                    }
+                }
+            }
+            view.read = [&parser, &info](uint32_t rva, uint8_t* out, size_t size) {
+                return ReadFileBytes(parser, info, rva, out, size);
+            };
+            evidence = FindTlsCallbackAntiDebug(view, tls.callbacks);
+            return tls.callbacks.size();
+        }
+        catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    bool ProcessEvasionDetector::IsRuntimePrivilegeEnablement(
+        const std::optional<PrivilegeSample>& earlier,
+        const PrivilegeSample& now
+    ) noexcept {
+        const auto enabled = [](const PrivilegeSample& sample) {
+            return sample.present && (sample.attributes & SE_PRIVILEGE_ENABLED) != 0;
+        };
+        return earlier.has_value() && !enabled(*earlier) && enabled(now);
     }
 
     // ========================================================================
@@ -3003,11 +3419,11 @@ namespace ShadowStrike::AntiEvasion {
         }
     }
 
-    bool ProcessEvasionDetector::Impl::CheckSeDebugPrivilege(HANDLE hProcess) const noexcept {
+    std::optional<PrivilegeSample> ProcessEvasionDetector::Impl::SampleSeDebugPrivilege(HANDLE hProcess) const noexcept {
         try {
             HANDLE hToken = nullptr;
             if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken)) {
-                return false;
+                return std::nullopt;
             }
             HandleGuard tokenGuard(hToken);
 
@@ -3015,35 +3431,60 @@ namespace ShadowStrike::AntiEvasion {
             GetTokenInformation(hToken, TokenPrivileges, nullptr, 0, &returnLength);
 
             if (returnLength == 0) {
-                return false;
+                return std::nullopt;
             }
 
             std::vector<uint8_t> buffer(returnLength);
             TOKEN_PRIVILEGES* privileges = reinterpret_cast<TOKEN_PRIVILEGES*>(buffer.data());
 
             if (!GetTokenInformation(hToken, TokenPrivileges, privileges, returnLength, &returnLength)) {
-                return false;
+                return std::nullopt;
             }
 
             LUID luid;
             if (!LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &luid)) {
-                return false;
+                return std::nullopt;
             }
 
+            PrivilegeSample sample;
             for (DWORD i = 0; i < privileges->PrivilegeCount; i++) {
                 if (privileges->Privileges[i].Luid.LowPart == luid.LowPart &&
                     privileges->Privileges[i].Luid.HighPart == luid.HighPart) {
-                    if (privileges->Privileges[i].Attributes & (SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT)) {
-                        return true;
-                    }
+                    sample.present = true;
+                    sample.attributes = privileges->Privileges[i].Attributes;
                     break;
                 }
             }
-
-            return false;
+            return sample;
         }
         catch (...) {
-            return false;
+            return std::nullopt;
+        }
+    }
+
+    std::optional<PrivilegeSample> ProcessEvasionDetector::Impl::RecordPrivilegeSample(
+        uint32_t processId,
+        uint64_t creationTime,
+        const PrivilegeSample& sample
+    ) noexcept {
+        try {
+            std::lock_guard lock(m_privilegeMutex);
+            std::optional<PrivilegeSample> earlier;
+            auto it = m_privilegeBaselines.find(processId);
+            if (it != m_privilegeBaselines.end() && it->second.creationTime == creationTime) {
+                earlier = it->second.sample;   // the same process: a pid reused since does not match
+            }
+            if (it == m_privilegeBaselines.end() &&
+                m_privilegeBaselines.size() >= ProcessEvasionConstants::MAX_TRACKED_PROCESSES) {
+                const auto oldest = std::min_element(m_privilegeBaselines.begin(), m_privilegeBaselines.end(),
+                    [](const auto& a, const auto& b) { return a.second.recorded < b.second.recorded; });
+                m_privilegeBaselines.erase(oldest);
+            }
+            m_privilegeBaselines[processId] = PrivilegeBaseline{ creationTime, sample, std::chrono::steady_clock::now() };
+            return earlier;
+        }
+        catch (...) {
+            return std::nullopt;
         }
     }
 
@@ -3729,10 +4170,32 @@ namespace ShadowStrike::AntiEvasion {
                 outInfo.detectedTechniques.push_back(L"Debug flags indicate debugging via NtQueryInformationProcess");
             }
 
-            // Check for debug privileges
-            if (m_impl->CheckSeDebugPrivilege(hProcess)) {
-                outInfo.hasDebugPrivilege = true;
-                outInfo.detectedTechniques.push_back(L"SeDebugPrivilege enabled");
+            // SeDebugPrivilege. The token's STATE is context: a process gets its token from its
+            // creator, and LocalSystem holds SeDebugPrivilege enabled by default, so testing the
+            // state convicted WMIADAP, wermgr and taskhostw started as SYSTEM (task 418). What
+            // the check names, acquisition, is an enablement between two samples of the same
+            // process; the first sample is its baseline. Between analyses, a runtime enablement
+            // is also recorded by PrivilegeEscalationDetector's token monitor, which
+            // RealTimeProtection starts with monitorTokenChanges (PrivilegeEnabled changes,
+            // PrivilegeEscalationDetector.cpp DetectTokenManipulation).
+            if (const auto now = m_impl->SampleSeDebugPrivilege(hProcess)) {
+                if (now->present && (now->attributes & SE_PRIVILEGE_ENABLED) != 0) {
+                    outInfo.hasDebugPrivilege = true;
+                    outInfo.detectedTechniques.push_back(L"SeDebugPrivilege enabled");
+                }
+                FILETIME creation = {};
+                FILETIME exited = {};
+                FILETIME kernelTime = {};
+                FILETIME userTime = {};
+                if (GetProcessTimes(hProcess, &creation, &exited, &kernelTime, &userTime)) {
+                    const uint64_t creationTime =
+                        (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+                    const auto earlier = m_impl->RecordPrivilegeSample(processId, creationTime, *now);
+                    if (IsRuntimePrivilegeEnablement(earlier, *now)) {
+                        outInfo.debugPrivilegeEnabledAtRuntime = true;
+                        outInfo.detectedTechniques.push_back(L"SeDebugPrivilege enabled at run time");
+                    }
+                }
             }
 
             // Check for hardware breakpoints
@@ -3745,9 +4208,13 @@ namespace ShadowStrike::AntiEvasion {
             // Check for anti-debug APIs in imports
             std::wstring processPath = m_impl->GetProcessPath(processId);
             if (!processPath.empty()) {
+                // Context, not a gate (task 418). The CRT start-up and fast-fail paths import
+                // QueryPerformanceCounter, GetTickCount and IsDebuggerPresent in 1,483 of
+                // 1,851 benign corpus files; as the anti-debug gate this only ever let the
+                // token state above convict. Every other input of CheckAntiDebugTechniques
+                // sets hasAntiDebug itself.
                 std::vector<std::wstring> antiDebugApis;
                 if (m_impl->HasAntiDebugAPIs(processPath, antiDebugApis)) {
-                    outInfo.hasAntiDebug = true;
                     for (const auto& api : antiDebugApis) {
                         outInfo.detectedTechniques.push_back(L"Anti-debug API imported: " + api);
                     }
@@ -3762,12 +4229,15 @@ namespace ShadowStrike::AntiEvasion {
                     }
                 }
 
-                // Check for TLS callbacks (often used for anti-debug)
-                std::vector<uint64_t> tlsCallbacks;
-                if (m_impl->AnalyzeTLSCallbacks(processPath, tlsCallbacks)) {
+                // TLS callbacks: only anti-debug code in them is evidence (task 418)
+                std::vector<std::wstring> tlsEvidence;
+                const auto tlsCallbacks = FindTlsCallbackAntiDebugInFile(processPath, tlsEvidence);
+                if (!tlsEvidence.empty()) {
                     outInfo.hasAntiDebug = true;
-                    outInfo.detectedTechniques.push_back(
-                        std::format(L"TLS callbacks detected: {} callbacks (potential anti-debug)", tlsCallbacks.size()));
+                    outInfo.detectedTechniques.push_back(std::format(
+                        L"TLS callback anti-debug: {} finding(s) in {} callback(s)",
+                        tlsEvidence.size(), tlsCallbacks.value_or(0)));
+                    outInfo.tlsCallbackAntiDebug = std::move(tlsEvidence);
                 }
             }
 
@@ -3860,7 +4330,7 @@ namespace ShadowStrike::AntiEvasion {
             if (HasFlag(config.flags, ProcessAnalysisFlags::CheckAntiDebug) &&
                 !outOfTime(L"anti-debug detection")) {
                 DetectAntiDebugCore(hProcess, processId, result.antiDebugInfo);
-                if (result.antiDebugInfo.hasAntiDebug) {
+                if (result.antiDebugInfo.hasAntiDebug || result.antiDebugInfo.debugPrivilegeEnabledAtRuntime) {
                     CheckAntiDebugTechniques(hProcess, result);
                 }
             }
@@ -3904,18 +4374,27 @@ namespace ShadowStrike::AntiEvasion {
                         processId, hookScan.exportsCompared, hookScan.notEvaluated.front().c_str());
                 }
 
-                // Analyze suspicious imports
+                // Injection-related imports: capability context, never evidence (task 418).
+                // Each was a Medium detection; msedgewebview2.exe imports four, and 109 of
+                // 1,851 benign corpus files at least one (Chromium-based browsers, game
+                // launchers and overlays, mavinject.exe). An import is what a process could
+                // do; at creation it has done none of it. What injection DOES is seen where it
+                // happens: the driver scores every remote thread's start address
+                // (ThreadNotify.c, PsSetCreateThreadNotifyRoutine) and RealTimeProtection
+                // raises a High or Critical "Thread Injection" alert naming the injector
+                // (FilterMessageType_ThreadNotify, Detail::EvaluateThreadInjection);
+                // DebuggerEvasionDetector::AnalyzeHandles reports a foreign process holding
+                // a write-capable handle to a new process (IsForeignWriteHolder, task 418);
+                // and this detector's own checks look at the injected process - remote
+                // threads, RWX and private executable regions, floating PE headers,
+                // hollowing, inline hooks. ProcessInjectionDetector is not cited: nothing in
+                // the service initialises or starts it.
                 if (!result.processPath.empty()) {
                     std::vector<std::wstring> suspiciousImports;
                     if (m_impl->AnalyzeSuspiciousImports(result.processPath, suspiciousImports)) {
                         for (const auto& imp : suspiciousImports) {
                             if (imp.find(L"[INJECTION]") != std::wstring::npos) {
-                                ProcessDetectedTechnique detection(ProcessEvasionTechnique::CODE_CrossProcessWrite);
-                                detection.severity = ProcessEvasionSeverity::Medium;
-                                detection.confidence = 0.6;
-                                detection.description = L"Injection-related API imported";
-                                detection.technicalDetails = imp;
-                                AddDetection(result, std::move(detection));
+                                result.injectionCapableImports.push_back(imp);
                             }
                         }
                     }
@@ -4156,13 +4635,28 @@ namespace ShadowStrike::AntiEvasion {
                 AddDetection(result, std::move(detection));
             }
 
-            // Debug privilege
-            if (result.antiDebugInfo.hasDebugPrivilege) {
+            // Debug privilege: enabled at run time, not merely held (task 418)
+            if (result.antiDebugInfo.debugPrivilegeEnabledAtRuntime) {
                 ProcessDetectedTechnique detection(ProcessEvasionTechnique::PRIV_SeDebugPrivilege);
                 detection.severity = ProcessEvasionSeverity::High;
                 detection.confidence = 0.8;
-                detection.description = L"SeDebugPrivilege acquisition detected";
+                detection.description = L"SeDebugPrivilege enabled at run time";
+                detection.technicalDetails =
+                    L"disabled or absent in an earlier sample of this process, enabled now";
 
+                AddDetection(result, std::move(detection));
+            }
+
+            // TLS callbacks that run an anti-debug check (task 418)
+            if (!result.antiDebugInfo.tlsCallbackAntiDebug.empty()) {
+                ProcessDetectedTechnique detection(ProcessEvasionTechnique::ANTI_TLSCallbackAntiDebug);
+                detection.severity = ProcessEvasionSeverity::Medium;
+                detection.confidence = 0.7;
+                detection.description = L"TLS callback runs an anti-debug check";
+                for (const auto& finding : result.antiDebugInfo.tlsCallbackAntiDebug) {
+                    if (!detection.technicalDetails.empty()) detection.technicalDetails += L"; ";
+                    detection.technicalDetails += finding;
+                }
                 AddDetection(result, std::move(detection));
             }
 
@@ -4173,14 +4667,6 @@ namespace ShadowStrike::AntiEvasion {
                     detection.severity = ProcessEvasionSeverity::High;
                     detection.confidence = 0.8;
                     detection.description = L"Timing-based debugger detection";
-                    detection.technicalDetails = tech;
-                    AddDetection(result, std::move(detection));
-                }
-                else if (tech.find(L"TLS callbacks") != std::wstring::npos) {
-                    ProcessDetectedTechnique detection(ProcessEvasionTechnique::ANTI_TLSCallbackAntiDebug);
-                    detection.severity = ProcessEvasionSeverity::Medium;
-                    detection.confidence = 0.7;
-                    detection.description = L"TLS callbacks detected (potential anti-debug)";
                     detection.technicalDetails = tech;
                     AddDetection(result, std::move(detection));
                 }

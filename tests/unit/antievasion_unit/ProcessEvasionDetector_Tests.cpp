@@ -806,4 +806,303 @@ TEST(ProcessEvasionDetector_LiveHooks, AProcessFrozenAtCreationIsNotEvaluated) {
     EXPECT_FALSE(scan.notEvaluated.empty());
 }
 
+// ============================================================================
+// TLS CALLBACK, TOKEN AND IMPORT EVIDENCE (task 418)
+// ============================================================================
+
+namespace {
+
+/// A small image laid out by RVA: code at 0x1000, import slots at 0x3000, .pdata at 0x2000.
+class FakeImage {
+public:
+    explicit FakeImage(bool is64Bit) : m_is64Bit(is64Bit), m_bytes(0x4000, 0xCC) {}
+
+    void Code(uint32_t rva, std::span<const uint8_t> code) {
+        std::copy(code.begin(), code.end(), m_bytes.begin() + rva);
+    }
+    void Code(uint32_t rva, std::initializer_list<uint8_t> code) {
+        Code(rva, std::span<const uint8_t>(code.begin(), code.size()));
+    }
+    void Put32(uint32_t rva, uint32_t value) { std::memcpy(m_bytes.data() + rva, &value, sizeof(value)); }
+    void Import(uint32_t slotRva, std::string name) { m_imports[slotRva] = std::move(name); }
+    void ExceptionDirectory(uint32_t rva, uint32_t size) { m_pdataRva = rva; m_pdataSize = size; }
+
+    [[nodiscard]] uint64_t Base() const { return m_is64Bit ? 0x140000000ULL : 0x400000ULL; }
+
+    [[nodiscard]] ImageCodeView View() const {
+        ImageCodeView view;
+        view.is64Bit = m_is64Bit;
+        view.imageBase = Base();
+        view.sizeOfImage = static_cast<uint32_t>(m_bytes.size());
+        view.exceptionDirectoryRva = m_pdataRva;
+        view.exceptionDirectorySize = m_pdataSize;
+        view.importSlots = m_imports;
+        view.read = [this](uint32_t rva, uint8_t* out, size_t size) -> size_t {
+            if (rva >= m_bytes.size()) return 0;
+            const size_t count = std::min(size, m_bytes.size() - rva);
+            std::memcpy(out, m_bytes.data() + rva, count);
+            return count;
+        };
+        return view;
+    }
+
+    [[nodiscard]] std::vector<std::wstring> Findings(uint32_t callbackRva = 0x1000) const {
+        const uint64_t callback = Base() + callbackRva;
+        return ProcessEvasionDetector::FindTlsCallbackAntiDebug(View(), std::span<const uint64_t>(&callback, 1));
+    }
+
+private:
+    bool m_is64Bit;
+    std::vector<uint8_t> m_bytes;
+    std::unordered_map<uint32_t, std::string> m_imports;
+    uint32_t m_pdataRva = 0;
+    uint32_t m_pdataSize = 0;
+};
+
+/// mov rax, gs:[60h] - the PEB, through the TEB
+constexpr std::array<uint8_t, 9> kLoadPeb64 = { 0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00 };
+
+/// x64 SEH metadata for a function at 0x1000-0x1040 with one scope [0x1000, 0x1010)
+void AddScope(FakeImage& image, uint32_t jumpTarget) {
+    image.Put32(0x2000, 0x1000);            // RUNTIME_FUNCTION.BeginAddress
+    image.Put32(0x2004, 0x1040);            // EndAddress
+    image.Put32(0x2008, 0x2100);            // UnwindInfoAddress
+    image.Code(0x2100, { 0x09, 0x00, 0x00, 0x00 });   // version 1, UNW_FLAG_EHANDLER, no codes
+    image.Put32(0x2104, 0x1F00);            // the language handler (__C_specific_handler)
+    image.Put32(0x2108, 1);                 // C_SCOPE_TABLE.Count
+    image.Put32(0x210C, 0x1000);            // ScopeRecord.BeginAddress
+    image.Put32(0x2110, 0x1010);            // EndAddress
+    image.Put32(0x2114, 1);                 // HandlerAddress (EXCEPTION_EXECUTE_HANDLER)
+    image.Put32(0x2118, jumpTarget);        // JumpTarget: 0 for __finally
+    image.ExceptionDirectory(0x2000, 12);
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_TlsCallbacks, ACallbackWithoutAntiDebugCodeIsNotEvidence) {
+    FakeImage image(true);
+    // sub rsp, 28h; xor eax, eax; add rsp, 28h; ret - with INT3 padding after the RET
+    image.Code(0x1000, { 0x48, 0x83, 0xEC, 0x28, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3 });
+    EXPECT_TRUE(image.Findings().empty());
+
+    // The PEB is read, but a field no debugger check uses (ImageBaseAddress, +10h)
+    FakeImage otherField(true);
+    otherField.Code(0x1000, kLoadPeb64);
+    otherField.Code(0x1009, { 0x48, 0x8B, 0x40, 0x10, 0xC3 });
+    EXPECT_TRUE(otherField.Findings().empty());
+
+    // An import that asks nothing about a debugger
+    FakeImage tickCount(true);
+    tickCount.Import(0x3000, "GetTickCount");
+    tickCount.Code(0x1000, { 0xFF, 0x15, 0xFA, 0x1F, 0x00, 0x00, 0xC3 });   // call [rip+1FFAh] -> 0x3000
+    EXPECT_TRUE(tickCount.Findings().empty());
+
+    // A callback address outside the image
+    EXPECT_TRUE(image.Findings(0x8000).empty());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, APebDebugFieldReadIsEvidence) {
+    for (const auto& read : { std::vector<uint8_t>{ 0x0F, 0xB6, 0x40, 0x02 },            // movzx eax, byte ptr [rax+2]
+                              std::vector<uint8_t>{ 0x80, 0x78, 0x02, 0x00 },            // cmp byte ptr [rax+2], 0
+                              std::vector<uint8_t>{ 0x8B, 0x80, 0xBC, 0x00, 0x00, 0x00 } }) {  // mov eax, [rax+0BCh]
+        FakeImage image(true);
+        image.Code(0x1000, kLoadPeb64);
+        std::vector<uint8_t> rest = read;
+        rest.push_back(0xC3);
+        image.Code(0x1009, rest);
+        const auto findings = image.Findings();
+        ASSERT_EQ(1u, findings.size()) << "field read opcode 0x" << std::hex << int(read[0]);
+        EXPECT_NE(std::wstring::npos, findings[0].find(L"reads PEB+0x"));
+    }
+
+    // x86: mov eax, fs:[30h] in its moffs form; movzx eax, byte ptr [eax+2]
+    FakeImage x86(false);
+    x86.Code(0x1000, { 0x64, 0xA1, 0x30, 0x00, 0x00, 0x00, 0x0F, 0xB6, 0x40, 0x02, 0xC3 });
+    EXPECT_EQ(1u, x86.Findings().size());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, APebFieldReadFarFromTheLoadIsNotEvidence) {
+    FakeImage image(true);
+    image.Code(0x1000, kLoadPeb64);
+    image.Code(0x1009, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x0F, 0xB6, 0x40, 0x02, 0xC3 });
+    EXPECT_TRUE(image.Findings().empty());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, ADebuggerQueryThroughTheImportTableIsEvidence) {
+    FakeImage call(true);
+    call.Import(0x3000, "IsDebuggerPresent");
+    call.Code(0x1000, { 0xFF, 0x15, 0xFA, 0x1F, 0x00, 0x00, 0x85, 0xC0, 0xC3 });   // call [rip+1FFAh]
+    EXPECT_EQ(1u, call.Findings().size());
+
+    FakeImage load(true);   // mov rax, [rip+1FF9h]; call rax
+    load.Import(0x3000, "NtQueryInformationProcess");
+    load.Code(0x1000, { 0x48, 0x8B, 0x05, 0xF9, 0x1F, 0x00, 0x00, 0xFF, 0xD0, 0xC3 });
+    EXPECT_EQ(1u, load.Findings().size());
+
+    FakeImage x86(false);   // call dword ptr [403000h]
+    x86.Import(0x3000, "CheckRemoteDebuggerPresent");
+    x86.Code(0x1000, { 0xFF, 0x15, 0x00, 0x30, 0x40, 0x00, 0xC3 });
+    EXPECT_EQ(1u, x86.Findings().size());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, DebugTrapsAreEvidence) {
+    FakeImage int2d(true);
+    int2d.Code(0x1000, { 0xCD, 0x2D, 0x31, 0xC0, 0xC3 });
+    EXPECT_EQ(1u, int2d.Findings().size());
+
+    FakeImage icebp(true);
+    icebp.Code(0x1000, { 0xF1, 0xC3 });
+    EXPECT_EQ(1u, icebp.Findings().size());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, ATrapCountsOnlyWhereAHandlerResumesAfterIt) {
+    FakeImage inExcept(true);   // INT3 inside an __except scope
+    inExcept.Code(0x1000, { 0xCC });
+    AddScope(inExcept, 0x1020);
+    EXPECT_EQ(1u, inExcept.Findings().size());
+
+    FakeImage inFinally(true);  // the same scope as a __finally
+    inFinally.Code(0x1000, { 0xCC });
+    AddScope(inFinally, 0);
+    EXPECT_TRUE(inFinally.Findings().empty());
+
+    FakeImage noScope(true);    // no unwind data at all
+    noScope.Code(0x1000, { 0x0F, 0x0B });
+    EXPECT_TRUE(noScope.Findings().empty());
+
+    FakeImage x86Frame(false);  // mov fs:[0], esp; int3
+    x86Frame.Code(0x1000, { 0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0xCC });
+    EXPECT_EQ(1u, x86Frame.Findings().size());
+
+    FakeImage x86Moffs(false);  // mov fs:[0], eax in its moffs form; ud2
+    x86Moffs.Code(0x1000, { 0x64, 0xA3, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x0B });
+    EXPECT_EQ(1u, x86Moffs.Findings().size());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, TheNoReturnMarkerAfterACallIsNotATrap) {
+    FakeImage x86(false);   // mov fs:[0], esp; call 1100h; int3 - the INT3 is unreachable
+    x86.Code(0x1000, { 0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0xE8, 0xF4, 0x00, 0x00, 0x00, 0xCC });
+    x86.Code(0x1100, { 0xC3 });
+    EXPECT_TRUE(x86.Findings().empty());
+
+    FakeImage x64(true);    // call 1100h; ud2 inside an __except scope
+    x64.Code(0x1000, { 0xE8, 0xFB, 0x00, 0x00, 0x00, 0x0F, 0x0B });
+    x64.Code(0x1100, { 0xC3 });
+    AddScope(x64, 0x1020);
+    EXPECT_TRUE(x64.Findings().empty());
+}
+
+TEST(ProcessEvasionDetector_TlsCallbacks, OneLevelOfCalleesIsExamined) {
+    FakeImage direct(true);   // call 1100h; ret / 1100h: PEB.BeingDebugged read
+    direct.Code(0x1000, { 0xE8, 0xFB, 0x00, 0x00, 0x00, 0xC3 });
+    direct.Code(0x1100, kLoadPeb64);
+    direct.Code(0x1109, { 0x0F, 0xB6, 0x40, 0x02, 0xC3 });
+    EXPECT_EQ(1u, direct.Findings().size());
+
+    FakeImage deeper(true);   // call 1100h / 1100h: call 1200h / 1200h: the read
+    deeper.Code(0x1000, { 0xE8, 0xFB, 0x00, 0x00, 0x00, 0xC3 });
+    deeper.Code(0x1100, { 0xE8, 0xFB, 0x00, 0x00, 0x00, 0xC3 });
+    deeper.Code(0x1200, kLoadPeb64);
+    deeper.Code(0x1209, { 0x0F, 0xB6, 0x40, 0x02, 0xC3 });
+    EXPECT_TRUE(deeper.Findings().empty());
+}
+
+TEST(ProcessEvasionDetector_Privilege, OnlyAnEnablementBetweenSamplesIsAcquisition) {
+    const PrivilegeSample absent{ false, 0 };
+    const PrivilegeSample disabled{ true, 0 };
+    const PrivilegeSample enabled{ true, SE_PRIVILEGE_ENABLED };
+    const PrivilegeSample systemDefault{ true, SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT };
+    const PrivilegeSample defaultButOff{ true, SE_PRIVILEGE_ENABLED_BY_DEFAULT };
+
+    // A first sample is a baseline, whatever it says: a SYSTEM token holds it enabled by default
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(std::nullopt, systemDefault));
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(std::nullopt, enabled));
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(systemDefault, systemDefault));
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(disabled, disabled));
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(enabled, disabled));
+    EXPECT_FALSE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(disabled, defaultButOff));
+
+    // AdjustTokenPrivileges between two samples, or a token that gained it
+    EXPECT_TRUE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(disabled, enabled));
+    EXPECT_TRUE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(defaultButOff, systemDefault));
+    EXPECT_TRUE(ProcessEvasionDetector::IsRuntimePrivilegeEnablement(absent, enabled));
+}
+
+namespace {
+
+std::wstring ThisExecutable() {
+    wchar_t path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return (length == 0 || length >= MAX_PATH) ? std::wstring() : std::wstring(path, length);
+}
+
+bool HasTechnique(const ProcessEvasionResult& result, ProcessEvasionTechnique technique) {
+    return std::any_of(result.detectedTechniques.begin(), result.detectedTechniques.end(),
+        [technique](const ProcessDetectedTechnique& t) { return t.technique == technique; });
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_LiveEvidence, AProcessAtCreationIsNotConvictedOnImportsTlsOrToken) {
+    // This test binary imports WriteProcessMemory (PatchedExport) and the CRT's
+    // QueryPerformanceCounter and IsDebuggerPresent. Frozen at creation, the way the kernel
+    // holds a process while it waits for a verdict, it has run none of its code.
+    const std::wstring image = ThisExecutable();
+    ASSERT_FALSE(image.empty());
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(image, L"--gtest_list_tests", CREATE_SUSPENDED)) << GetLastError();
+
+    ProcessEvasionDetector detector;
+    ASSERT_TRUE(detector.Initialize());
+    ProcessEvasionAnalysisConfig config;
+    config.flags = ProcessAnalysisFlags::Default | ProcessAnalysisFlags::DeepAnalysis;
+    config.enableDeepScan = true;
+    config.timeoutMs = 0;
+    const ProcessEvasionResult result = detector.AnalyzeProcess(child.Pid(), config);
+
+    EXPECT_FALSE(HasTechnique(result, ProcessEvasionTechnique::CODE_CrossProcessWrite));
+    EXPECT_FALSE(HasTechnique(result, ProcessEvasionTechnique::ANTI_TLSCallbackAntiDebug));
+    EXPECT_FALSE(HasTechnique(result, ProcessEvasionTechnique::PRIV_SeDebugPrivilege));
+    EXPECT_FALSE(result.antiDebugInfo.hasAntiDebug);
+    EXPECT_FALSE(result.isEvasive);
+    EXPECT_TRUE(std::any_of(result.injectionCapableImports.begin(), result.injectionCapableImports.end(),
+        [](const std::wstring& entry) { return entry.find(L"WriteProcessMemory") != std::wstring::npos; }))
+        << "the imports stay on the result as context";
+
+    std::vector<std::wstring> evidence;
+    const auto callbacks = ProcessEvasionDetector::FindTlsCallbackAntiDebugInFile(image, evidence);
+    ASSERT_TRUE(callbacks.has_value());
+    EXPECT_TRUE(evidence.empty());
+}
+
+TEST(ProcessEvasionDetector_LiveEvidence, AnEnablementBetweenTwoAnalysesIsReported) {
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(SystemFile(false, L"PING.EXE"), L"-n 1 127.0.0.1", CREATE_SUSPENDED)) << GetLastError();
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, child.Pid());
+    ASSERT_NE(nullptr, process);
+    HANDLE token = nullptr;
+    const BOOL opened = OpenProcessToken(process, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token);
+    CloseHandle(process);
+    ASSERT_TRUE(opened);
+
+    ProcessEvasionDetector detector;
+    AntiDebugInfo first;
+    (void)detector.DetectAntiDebug(child.Pid(), first);
+    EXPECT_FALSE(first.debugPrivilegeEnabledAtRuntime) << "a first sample is a baseline";
+
+    TOKEN_PRIVILEGES enable{};
+    enable.PrivilegeCount = 1;
+    enable.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    const bool adjusted = LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &enable.Privileges[0].Luid) &&
+        AdjustTokenPrivileges(token, FALSE, &enable, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(token);
+    if (!adjusted) {
+        GTEST_SKIP() << "this token holds no SeDebugPrivilege to enable (not elevated)";
+    }
+
+    AntiDebugInfo second;
+    (void)detector.DetectAntiDebug(child.Pid(), second);
+    EXPECT_TRUE(second.debugPrivilegeEnabledAtRuntime);
+}
+
 } // namespace ShadowStrike::AntiEvasion::Tests

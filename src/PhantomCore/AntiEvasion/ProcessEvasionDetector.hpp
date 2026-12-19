@@ -417,6 +417,18 @@ namespace ShadowStrike::AntiEvasion {
         ///        module does not perform. Kept as the named slot for that capability.
         bool hasSoftwareBreakpoints = false;
         std::vector<std::wstring> detectedTechniques;
+
+        /// @brief Anti-debug code found in the image's TLS callbacks (task 418). A callback
+        ///        is not evidence by being there: the MSVC CRT registers them for
+        ///        thread_local variables, and msedgewebview2.exe has six. Only what
+        ///        FindTlsCallbackAntiDebug finds in their code is.
+        std::vector<std::wstring> tlsCallbackAntiDebug;
+
+        /// @brief SeDebugPrivilege was not enabled in an earlier sample of this process and
+        ///        is now (task 418). hasDebugPrivilege is only the token's state, which a
+        ///        process receives from its creator: LocalSystem holds it enabled by default.
+        bool debugPrivilegeEnabledAtRuntime = false;
+
         bool valid = false;
     };
 
@@ -553,6 +565,12 @@ namespace ShadowStrike::AntiEvasion {
         ProcessMasqueradingInfo masqueradingInfo;
         AntiDebugInfo antiDebugInfo;
         std::vector<ProcessMemoryRegionInfo> suspiciousMemoryRegions;
+
+        /// @brief Injection-related functions the image imports. CONTEXT, NOT EVIDENCE, and
+        ///        scored by nothing (task 418): an import is a capability that browsers'
+        ///        sandbox brokers, launchers and Microsoft's mavinject.exe share with
+        ///        malware, and a process inspected at creation has used none of it.
+        std::vector<std::wstring> injectionCapableImports;
 
         // Detected techniques
         std::vector<ProcessDetectedTechnique> detectedTechniques;
@@ -711,6 +729,33 @@ namespace ShadowStrike::AntiEvasion {
             }
             return false;
         }
+    };
+
+    // ========================================================================
+    // TLS CALLBACK AND TOKEN EVIDENCE (task 418)
+    // ========================================================================
+
+    /**
+     * @brief An image file to decode TLS callbacks from: bytes by RVA as the file holds them.
+     */
+    struct ImageCodeView {
+        bool is64Bit = true;
+        uint64_t imageBase = 0;                  ///< Preferred base: callback addresses are VAs from it
+        uint32_t sizeOfImage = 0;
+        uint32_t exceptionDirectoryRva = 0;      ///< x64 RUNTIME_FUNCTION table (.pdata)
+        uint32_t exceptionDirectorySize = 0;
+        std::unordered_map<uint32_t, std::string> importSlots;   ///< IAT slot RVA -> function name
+        /// Copies up to size file bytes of the section holding rva, stopping at its raw end;
+        /// returns the count copied.
+        std::function<size_t(uint32_t rva, uint8_t* out, size_t size)> read;
+    };
+
+    /**
+     * @brief SeDebugPrivilege as one sample of a token saw it.
+     */
+    struct PrivilegeSample {
+        bool present = false;      ///< The token holds the privilege at all
+        uint32_t attributes = 0;   ///< SE_PRIVILEGE_* attributes when present
     };
 
     // ========================================================================
@@ -921,6 +966,41 @@ namespace ShadowStrike::AntiEvasion {
          *        (-w hidden). -NoProfile alone is none of these.
          */
         [[nodiscard]] static bool IsObfuscatedCommandLine(std::wstring_view commandLine) noexcept;
+
+        /**
+         * @brief Anti-debug checks in the code of TLS callbacks, decoded from the file.
+         *
+         * Each of the first eight callbacks is walked (512 bytes, branches followed) with
+         * one level of its direct callees (256 bytes). Evidence: a PEB.BeingDebugged or
+         * NtGlobalFlag read through gs:[60h] / fs:[30h]; a call, jump or load through the
+         * import slot of a debugger-query API; INT 2D or ICEBP; INT3, INT 3 or UD2 inside
+         * an x64 __except scope or after an x86 fs:[0] handler install. INT3 or UD2
+         * straight after a CALL is the compiler's no-return marker and ends the path.
+         * Returns one line per finding; empty when the callbacks do none of this.
+         */
+        [[nodiscard]] static std::vector<std::wstring> FindTlsCallbackAntiDebug(
+            const ImageCodeView& image,
+            std::span<const uint64_t> callbackAddresses
+        ) noexcept;
+
+        /**
+         * @brief FindTlsCallbackAntiDebug over an image file. Returns the number of TLS
+         *        callbacks the file registers, nullopt when it cannot be parsed.
+         */
+        [[nodiscard]] static std::optional<size_t> FindTlsCallbackAntiDebugInFile(
+            const std::wstring& path,
+            std::vector<std::wstring>& evidence
+        ) noexcept;
+
+        /**
+         * @brief True when SeDebugPrivilege was not enabled in an earlier sample of the same
+         *        process and is enabled now: an enablement at run time. A first sample is a
+         *        baseline and never one.
+         */
+        [[nodiscard]] static bool IsRuntimePrivilegeEnablement(
+            const std::optional<PrivilegeSample>& earlier,
+            const PrivilegeSample& now
+        ) noexcept;
 
         // ====================================================================
         // CALLBACKS
