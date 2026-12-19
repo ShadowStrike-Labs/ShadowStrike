@@ -3717,53 +3717,6 @@ bool QuarantineManager::AddRemediationAction(
 // FORENSICS
 // ============================================================================
 
-bool QuarantineManager::ExtractForAnalysis(
-    uint64_t entryId,
-    const std::wstring& destPath
-) {
-    if (!IsInitialized()) {
-        SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Not initialized");
-        return false;
-    }
-
-    try {
-        // Validate destination path
-        if (!IsValidQuarantinePath(destPath)) {
-            SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Invalid extraction destination path");
-            return false;
-        }
-
-        auto entryOpt = GetEntry(entryId);
-        if (!entryOpt) {
-            SS_LOG_ERROR(L"QuarantineManager",
-                L"QuarantineManager: Entry not found for extraction: %llu",
-                static_cast<unsigned long long>(entryId));
-            return false;
-        }
-
-        auto& entry = *entryOpt;
-
-        // Restore logic: read quarantine file, decrypt, write to destPath
-        RestoreRequest rr{};
-        rr.entryId = entryId;
-        rr.customPath = destPath;
-        rr.verifyIntegrity = true;
-
-        auto result = RestoreFile(rr);
-        if (!result.IsSuccess()) {
-            SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Extraction failed: %ls", result.message.c_str());
-            return false;
-        }
-
-        SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: File extracted for analysis to: %ls", destPath.c_str());
-        return true;
-
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: ExtractForAnalysis exception: %S", e.what());
-        return false;
-    }
-}
-
 std::string QuarantineManager::SubmitSample(uint64_t entryId) {
     if (!IsInitialized()) {
         SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Not initialized");

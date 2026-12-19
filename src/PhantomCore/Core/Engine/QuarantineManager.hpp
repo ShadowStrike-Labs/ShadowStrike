@@ -1009,12 +1009,6 @@ struct RestoreRequest {
     
     /// @brief Verify integrity
     bool verifyIntegrity = true;
-    
-    /// @brief Restore metadata
-    bool restoreMetadata = true;
-    
-    /// @brief Reason for restore
-    std::wstring restoreReason;
 };
 
 /**
@@ -1332,7 +1326,6 @@ using ProgressCallback = std::function<void(double progress, const std::wstring&
  * // Restore if false positive
  * RestoreRequest restore;
  * restore.entryId = result.entryId;
- * restore.restoreReason = L"False positive confirmed by analyst";
  * 
  * RestoreResult restoreResult = manager.RestoreFile(restore);
  * 
@@ -1631,14 +1624,6 @@ public:
     // =========================================================================
     // Forensics
     // =========================================================================
-
-    /**
-     * @brief Extract quarantined file for analysis.
-     * @param entryId Entry ID.
-     * @param destPath Destination path.
-     * @return true if extracted successfully.
-     */
-    bool ExtractForAnalysis(uint64_t entryId, const std::wstring& destPath);
 
     /**
      * @brief Submit sample for analysis.
