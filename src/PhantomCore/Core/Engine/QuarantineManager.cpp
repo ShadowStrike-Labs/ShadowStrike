@@ -2164,15 +2164,48 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
 
         result.originalPath = request.filePath;
 
+        // A folder on the path, or the file itself, leads to another location.
+        const auto refuseLinkedPath = [&]() {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: not quarantining %ls: the path leads to another location",
+                request.filePath.c_str());
+            result.status = QuarantineStatus::AccessDenied;
+            result.message = L"A folder on this path, or the file itself, is a link to another "
+                             L"location, so the file is not quarantined through it";
+            return result;
+        };
+
         // ====================================================================
         // STAGE 1: VALIDATION
         // ====================================================================
 
         // Validate path
-        if (!IsValidQuarantinePath(request.filePath)) {
+        const auto name = RestoreName(request.filePath);
+        if (!IsValidQuarantinePath(request.filePath) || !name) {
             SS_LOG_ERROR(L"QuarantineManager", L"Invalid file path");
             result.status = QuarantineStatus::FileNotFound;
             result.message = L"Invalid file path";
+            return result;
+        }
+
+        // THE FOLDER IS HELD FROM HERE TO THE END (task 417). Until the original's own
+        // handle exists (STAGE 4) every step names the file by path: its size, its
+        // metadata and hash, and the search for the processes holding it, which STAGE 3
+        // may terminate. Held without delete sharing, neither the folder nor one above it
+        // can be replaced by a junction meanwhile, so those steps reach the file the path
+        // names, not one a link leads to.
+        OwnedHandle pathFolder;
+        if (const DWORD folderError = OpenRestoreFolder(name->parent_path().wstring(), pathFolder);
+            folderError != ERROR_SUCCESS) {
+            if (folderError == ERROR_REPARSE_POINT_ENCOUNTERED) {
+                return refuseLinkedPath();
+            }
+            const bool missing = folderError == ERROR_PATH_NOT_FOUND;
+            SS_LOG_ERROR(L"QuarantineManager",
+                L"QuarantineManager: cannot open the folder of %ls (error %lu)",
+                request.filePath.c_str(), folderError);
+            result.status = missing ? QuarantineStatus::FileNotFound : QuarantineStatus::AccessDenied;
+            result.message = missing ? L"File not found" : L"Cannot open the file's folder";
             return result;
         }
 
@@ -2321,13 +2354,7 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         const DWORD openError = OpenQuarantineOriginal(request.filePath, original);
         if (openError != ERROR_SUCCESS) {
             if (openError == ERROR_REPARSE_POINT_ENCOUNTERED) {
-                SS_LOG_WARN(L"QuarantineManager",
-                    L"QuarantineManager: not quarantining %ls: the path leads to another location",
-                    request.filePath.c_str());
-                result.status = QuarantineStatus::AccessDenied;
-                result.message = L"A folder on this path, or the file itself, is a link to another "
-                                 L"location, so the file is not quarantined through it";
-                return result;
+                return refuseLinkedPath();
             }
             if (openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND) {
                 SS_LOG_ERROR(L"QuarantineManager", L"File not found");
