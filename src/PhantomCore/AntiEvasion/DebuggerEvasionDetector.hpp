@@ -165,8 +165,15 @@ namespace ShadowStrike {
             /// @brief Maximum memory regions to scan per process
             inline constexpr size_t MAX_MEMORY_REGIONS = 4096;
 
-            /// @brief Maximum process handles to enumerate
-            inline constexpr size_t MAX_HANDLES_TO_ENUMERATE = 65536;
+            /// @brief Largest system handle snapshot AnalyzeHandles allocates, in bytes.
+            ///
+            /// The snapshot is the whole SystemExtendedHandleInformation table, 40 bytes per
+            /// entry on x64; a desktop measured 118,228 entries (4.7 MB). 64 MB holds about
+            /// 1.6 million entries, the bound the driver's HandleTracker uses for the same
+            /// table. A larger table is reported as not evaluated instead of being read in
+            /// part: a partial table misses holders silently, which is what the former
+            /// 65,536-entry cap did on that desktop.
+            inline constexpr size_t MAX_HANDLE_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 
             /// @brief Default scan timeout in milliseconds
             inline constexpr uint32_t DEFAULT_SCAN_TIMEOUT_MS = 30000;
@@ -539,6 +546,11 @@ namespace ShadowStrike {
             /// @brief Mailslot for debugger detection
             OBJECT_MailslotDebugger = 136,
 
+            /// @brief Another process holds a write-capable handle (PROCESS_VM_WRITE,
+            ///        PROCESS_VM_OPERATION or PROCESS_CREATE_THREAD) to the target and is none
+            ///        of the holders every new process has; see AnalyzeHandles
+            OBJECT_ForeignWriteHandle = 137,
+
             // ========================================================================
             // PROCESS RELATIONSHIP TECHNIQUES (151-170)
             // ========================================================================
@@ -775,11 +787,16 @@ namespace ShadowStrike {
             IncludeDisassembly = 1 << 21,
 
             // Presets
-            QuickScan = ScanPEBTechniques | ScanAPITechniques | EnableCaching,
+            //
+            // ScanObjectHandles gates AnalyzeHandles. It is part of QuickScan because the
+            // handle stage has run in every preset since it existed - under
+            // ScanAPITechniques, which is the wrong bit - so every preset keeps it; a caller
+            // can now clear it without losing the debug-port checks.
+            QuickScan = ScanPEBTechniques | ScanAPITechniques | ScanObjectHandles | EnableCaching,
             StandardScan = QuickScan | ScanHardwareBreakpoints | ScanTimingTechniques |
             ScanExceptionTechniques | ScanProcessRelationships,
             DeepScan = StandardScan | ScanMemoryArtifacts | ScanThreadTechniques |
-            ScanObjectHandles | EnableSignatureMatching,
+            EnableSignatureMatching,
             ComprehensiveScan = 0x0FFF | EnableCaching | EnableParallelScan |
             EnableSignatureMatching | EnableThreatIntelCorrelation,
 
@@ -860,6 +877,11 @@ namespace ShadowStrike {
             case EvasionTechnique::API_NtSetInformationThread_HideFromDebugger:
                 return "T1106";
 
+                // A write-capable handle held by another process is what injection into
+                // the target needs; it says nothing about the target's own code
+            case EvasionTechnique::OBJECT_ForeignWriteHandle:
+                return "T1055";
+
             default:
                 return "T1622";
             }
@@ -918,6 +940,7 @@ namespace ShadowStrike {
             case EvasionTechnique::API_IsDebuggerPresent:
             case EvasionTechnique::API_CheckRemoteDebuggerPresent:
             case EvasionTechnique::PROCESS_ParentIsDebugger:
+            case EvasionTechnique::OBJECT_ForeignWriteHandle:
                 return EvasionSeverity::Medium;
 
                 // Low severity (common, possibly legitimate)
@@ -1145,6 +1168,89 @@ namespace ShadowStrike {
         };
 
         /**
+         * @brief One entry of the system handle table in the layout
+         *        SystemExtendedHandleInformation (class 0x40) returns.
+         *
+         * Owner pid and handle value are full width. SystemHandleInformation (class 0x10),
+         * which AnalyzeHandles used before, returns both as USHORT, so any pid or handle
+         * value above 0xFFFF aliases another entry.
+         */
+        struct SystemHandleTableEntryEx {
+            PVOID Object;
+            ULONG_PTR UniqueProcessId;
+            ULONG_PTR HandleValue;
+            ULONG GrantedAccess;
+            USHORT CreatorBackTraceIndex;
+            USHORT ObjectTypeIndex;
+            ULONG HandleAttributes;
+            ULONG Reserved;
+        };
+
+        /**
+         * @brief One process that holds handles to the analysed process.
+         *
+         * All of its handles to that process are counted once, with their access masks
+         * combined: a holder that keeps several handles is still one holder.
+         */
+        struct ProcessHandleHolder {
+            uint32_t pid = 0;
+            uint32_t handleCount = 0;
+            ACCESS_MASK grantedAccess = 0;
+
+            /// @brief Win32 image path; filled only for holders that reach the verdict
+            std::wstring imagePath;
+        };
+
+        /**
+         * @brief Whether a handle-table snapshot could be attributed to the analysed process.
+         */
+        enum class HandleHolderScanStatus : uint8_t {
+            /// @brief The analyser's own handle was found with its object address
+            Evaluated = 0,
+
+            /// @brief The snapshot has no entry for the analyser's own handle
+            OwnHandleNotFound = 1,
+
+            /// @brief The kernel returned Object = 0 for the analyser's own entry. Windows 11
+            ///        24H2 and later do this for callers without SeDebugPrivilege enabled.
+            ObjectAddressesWithheld = 2
+        };
+
+        /**
+         * @brief Holders of handles to the analysed process, from one snapshot.
+         */
+        struct HandleHolderScan {
+            HandleHolderScanStatus status = HandleHolderScanStatus::OwnHandleNotFound;
+            std::vector<ProcessHandleHolder> holders;
+        };
+
+        /**
+         * @brief Holders every new process has for a legitimate reason, each established by
+         *        a query about the analysed process, never by a process name.
+         *
+         * Zero means unknown and excludes nothing.
+         */
+        struct HandleHolderFacts {
+            /// @brief The analysed process; a handle it holds to itself is not foreign
+            uint32_t targetPid = 0;
+
+            /// @brief This process. Its own handle to the target is how the target is found
+            uint32_t analyzerPid = 0;
+
+            /// @brief InheritedFromUniqueProcessId of the target
+            uint32_t parentPid = 0;
+
+            /// @brief Kernel creatingProcessId; CreateProcess hands the creator a full handle
+            uint32_t creatorPid = 0;
+
+            /// @brief ProcessConsoleHostProcess of the target (low two flag bits cleared)
+            uint32_t consoleHostPid = 0;
+
+            /// @brief csrss.exe of the target's session, set only after IsSessionCsrss
+            uint32_t sessionCsrssPid = 0;
+        };
+
+        /**
          * @brief Kernel-enriched process context passed from kernel sensor callbacks.
          *
          * When the kernel notifies user-mode of a process creation, it provides
@@ -1198,9 +1304,6 @@ namespace ShadowStrike {
 
             /// @brief Maximum memory regions to scan
             size_t maxMemoryRegions = Constants::MAX_MEMORY_REGIONS;
-
-            /// @brief Maximum handles to enumerate
-            size_t maxHandles = Constants::MAX_HANDLES_TO_ENUMERATE;
 
             /// @brief Enable result caching
             bool enableCaching = true;
@@ -1892,6 +1995,70 @@ namespace ShadowStrike {
             void ClearCustomDetectionLists() noexcept;
 
             // ========================================================================
+            // PROCESS HANDLE HOLDER RULE
+            // ========================================================================
+            //
+            // Public and static so the rule can be tested without live processes, as
+            // EnvironmentEvasionDetector::CalibrateForHostContext is. AnalyzeHandles is the
+            // production caller: it supplies the snapshot and the facts.
+
+            /// @brief Process-handle rights that write into the target or start code in it.
+            ///        The same mask the driver treats as injection access
+            ///        (PP_DANGEROUS_INJECT_ACCESS, HT_PROCESS_INJECTION_ACCESS).
+            static constexpr ACCESS_MASK kWriteClassProcessAccess =
+                PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD;
+
+            /**
+             * @brief Group the snapshot entries that refer to the analysed process by owner.
+             *
+             * The analysed process is the object behind the analyser's own handle
+             * (analyzerPid, analyzerHandle). Every entry with that object address is a handle
+             * to it. Pids and handle values are compared at full width, over the whole table.
+             */
+            [[nodiscard]] static HandleHolderScan CollectHandleHolders(
+                std::span<const SystemHandleTableEntryEx> table,
+                ULONG_PTR analyzerPid,
+                ULONG_PTR analyzerHandle
+            );
+
+            /**
+             * @brief True when the holder has write-class access and is none of: PID 0 or 4,
+             *        the target itself, or a holder named in facts.
+             */
+            [[nodiscard]] static bool IsForeignWriteHolder(
+                const ProcessHandleHolder& holder,
+                const HandleHolderFacts& facts
+            ) noexcept;
+
+            /**
+             * @brief True when a process is the csrss.exe of the target's session.
+             *
+             * Requires all three: image path systemDirectory\csrss.exe, the target's session,
+             * and a protected process with the WinTcb signer. The image path alone is not a
+             * verification: System32\csrss.exe grants Users read and execute, so any user can
+             * start it as an ordinary process and hollow it. Only the session's own csrss
+             * runs protected, and an unprotected process cannot obtain write access to it.
+             *
+             * @param protection PS_PROTECTION byte from ProcessProtectionInformation
+             */
+            [[nodiscard]] static bool IsSessionCsrss(
+                std::wstring_view imagePath,
+                uint32_t sessionId,
+                uint8_t protection,
+                std::wstring_view systemDirectory,
+                uint32_t targetSessionId
+            ) noexcept;
+
+            /**
+             * @brief One OBJECT_ForeignWriteHandle detection per holder that
+             *        IsForeignWriteHolder accepts, in snapshot order.
+             */
+            [[nodiscard]] static std::vector<DetectedTechnique> EvaluateHandleHolders(
+                std::span<const ProcessHandleHolder> holders,
+                const HandleHolderFacts& facts
+            );
+
+            // ========================================================================
             // STATISTICS
             // ========================================================================
 
@@ -2132,11 +2299,13 @@ namespace ShadowStrike {
             ) noexcept;
 
             /**
-             * @brief Analyze process handles for debug objects
+             * @brief Report other processes that hold write access to the target.
+             * @param deadline The analysis deadline; time_point::max() means no limit.
              */
             void AnalyzeHandles(
                 HANDLE hProcess,
                 uint32_t processId,
+                std::chrono::steady_clock::time_point deadline,
                 DebuggerEvasionResult& result
             ) noexcept;
 

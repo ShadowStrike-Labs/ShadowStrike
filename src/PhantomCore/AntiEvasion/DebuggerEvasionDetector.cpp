@@ -205,32 +205,12 @@ extern "C" {
 #define SystemKernelDebuggerInformation 35
 #endif
 
-// SystemHandleInformation
-typedef struct _SYSTEM_HANDLE_TABLE_ENTRY_INFO {
-    USHORT UniqueProcessId;
-    USHORT CreatorBackTraceIndex;
-    UCHAR ObjectTypeIndex;
-    UCHAR HandleAttributes;
-    USHORT HandleValue;
-    PVOID Object;
-    ULONG GrantedAccess;
-} SYSTEM_HANDLE_TABLE_ENTRY_INFO, *PSYSTEM_HANDLE_TABLE_ENTRY_INFO;
-
-typedef struct _SYSTEM_HANDLE_INFORMATION {
-    ULONG NumberOfHandles;
-    SYSTEM_HANDLE_TABLE_ENTRY_INFO Handles[1];
-} SYSTEM_HANDLE_INFORMATION, *PSYSTEM_HANDLE_INFORMATION;
-
 // ProcessInstrumentationCallback Information
 typedef struct _PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION {
     ULONG Version;
     ULONG Reserved;
     PVOID Callback;
 } PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION, *PPROCESS_INSTRUMENTATION_CALLBACK_INFORMATION;
-
-#ifndef SystemHandleInformation
-#define SystemHandleInformation 16
-#endif
 
 // SystemProcessInformation
 typedef struct _SYSTEM_THREAD_INFORMATION_EX {
@@ -808,6 +788,7 @@ namespace ShadowStrike::AntiEvasion {
         case EvasionTechnique::EXCEPTION_UnhandledExceptionFilter: return L"UnhandledExceptionFilter Hook";
         case EvasionTechnique::OBJECT_DebugObjectHandle: return L"DebugObject Handle Found";
         case EvasionTechnique::OBJECT_ProcessHandleEnum: return L"Process Handle Enumeration";
+        case EvasionTechnique::OBJECT_ForeignWriteHandle: return L"Foreign Write-Capable Process Handle";
         case EvasionTechnique::PROCESS_ParentIsDebugger: return L"Parent Process is Debugger";
         case EvasionTechnique::PROCESS_ParentNotExplorer: return L"Parent Not Explorer";
         case EvasionTechnique::MEMORY_SoftwareBreakpoints: return L"Software Breakpoints (0xCC)";
@@ -948,6 +929,14 @@ namespace ShadowStrike::AntiEvasion {
 
         // Track whether we own the NTDLL reference (LoadLibrary vs GetModuleHandle)
         bool m_ownsNtDll = false;
+
+        // Size the last system handle snapshot needed, so the next one is usually taken in
+        // one call: an undersized call costs a walk of every handle table as well.
+        std::atomic<ULONG> m_handleSnapshotBytesHint{ 0 };
+
+        // Set once the kernel has been seen withholding handle object addresses, so that
+        // condition is logged once rather than for every analysed process.
+        std::atomic<bool> m_handleObjectsWithheldLogged{ false };
 
         Impl() = default;
 
@@ -2461,70 +2450,323 @@ namespace ShadowStrike::AntiEvasion {
     // HANDLE ANALYSIS
     // ========================================================================
 
+namespace {
+
+    // Information classes AnalyzeHandles reads that winternl.h does not name. The three
+    // process classes answer for a PROCESS_QUERY_LIMITED_INFORMATION handle (measured on
+    // Windows build 26300), the query right a protected csrss.exe still grants.
+    constexpr DWORD kSystemExtendedHandleInformation = 0x40;
+    constexpr DWORD kProcessSessionInformation = 24;
+    constexpr DWORD kProcessConsoleHostProcess = 49;
+    constexpr DWORD kProcessProtectionInformation = 61;
+    constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+
+}  // namespace
+
+    HandleHolderScan DebuggerEvasionDetector::CollectHandleHolders(
+        std::span<const SystemHandleTableEntryEx> table,
+        ULONG_PTR analyzerPid,
+        ULONG_PTR analyzerHandle
+    ) {
+        HandleHolderScan scan;
+        const auto own = std::find_if(table.begin(), table.end(),
+            [analyzerPid, analyzerHandle](const SystemHandleTableEntryEx& entry) {
+                return entry.UniqueProcessId == analyzerPid && entry.HandleValue == analyzerHandle;
+            });
+        if (own == table.end()) {
+            scan.status = HandleHolderScanStatus::OwnHandleNotFound;
+            return scan;
+        }
+        if (own->Object == nullptr) {
+            scan.status = HandleHolderScanStatus::ObjectAddressesWithheld;
+            return scan;
+        }
+
+        scan.status = HandleHolderScanStatus::Evaluated;
+        const PVOID target = own->Object;
+        for (const SystemHandleTableEntryEx& entry : table) {
+            if (entry.Object != target) {
+                continue;
+            }
+            // Process ids fit in 32 bits; every other pid in this detector is a uint32_t.
+            const auto pid = static_cast<uint32_t>(entry.UniqueProcessId);
+            auto holder = std::find_if(scan.holders.begin(), scan.holders.end(),
+                [pid](const ProcessHandleHolder& known) { return known.pid == pid; });
+            if (holder == scan.holders.end()) {
+                holder = scan.holders.insert(scan.holders.end(), ProcessHandleHolder{ pid });
+            }
+            ++holder->handleCount;
+            holder->grantedAccess |= entry.GrantedAccess;
+        }
+        return scan;
+    }
+
+    bool DebuggerEvasionDetector::IsForeignWriteHolder(
+        const ProcessHandleHolder& holder,
+        const HandleHolderFacts& facts
+    ) noexcept {
+        if ((holder.grantedAccess & kWriteClassProcessAccess) == 0) return false;
+        if (holder.pid == 0 || holder.pid == 4) return false;
+        if (holder.pid == facts.targetPid) return false;
+        if (holder.pid == facts.analyzerPid) return false;
+        if (holder.pid == facts.creatorPid) return false;
+        if (holder.pid == facts.parentPid) return false;
+        if (holder.pid == facts.consoleHostPid) return false;
+        if (holder.pid == facts.sessionCsrssPid) return false;
+        return true;
+    }
+
+    bool DebuggerEvasionDetector::IsSessionCsrss(
+        std::wstring_view imagePath,
+        uint32_t sessionId,
+        uint8_t protection,
+        std::wstring_view systemDirectory,
+        uint32_t targetSessionId
+    ) noexcept {
+        // PS_PROTECTION keeps the protection type in bits 0-2 and the signer in bits 4-7.
+        constexpr uint8_t kProtectionTypeMask = 0x07;
+        constexpr uint8_t kSignerWinTcb = 6;  // PsProtectedSignerWinTcb
+        constexpr std::wstring_view kFileName = L"\\csrss.exe";
+
+        if (!systemDirectory.empty() && systemDirectory.back() == L'\\') {
+            systemDirectory.remove_suffix(1);
+        }
+        const bool systemImage = !systemDirectory.empty() &&
+            imagePath.size() == systemDirectory.size() + kFileName.size() &&
+            Utils::StringUtils::IEquals(imagePath.substr(0, systemDirectory.size()), systemDirectory) &&
+            Utils::StringUtils::IEquals(imagePath.substr(systemDirectory.size()), kFileName);
+        const bool sameSession = (sessionId == targetSessionId);
+        const bool winTcbProtected = (protection & kProtectionTypeMask) != 0 &&
+            (protection >> 4) == kSignerWinTcb;
+        return systemImage && sameSession && winTcbProtected;
+    }
+
+    std::vector<DetectedTechnique> DebuggerEvasionDetector::EvaluateHandleHolders(
+        std::span<const ProcessHandleHolder> holders,
+        const HandleHolderFacts& facts
+    ) {
+        std::vector<DetectedTechnique> detections;
+        for (const ProcessHandleHolder& holder : holders) {
+            if (!IsForeignWriteHolder(holder, facts)) {
+                continue;
+            }
+            const std::wstring_view image = holder.imagePath.empty()
+                ? std::wstring_view(L"image not readable")
+                : std::wstring_view(holder.imagePath);
+            detections.push_back(DetectionPatternBuilder()
+                .Technique(EvasionTechnique::OBJECT_ForeignWriteHandle)
+                .Description(L"Another process holds a write-capable handle to this process")
+                .TechnicalDetails(std::format(
+                    L"holder PID {} ({}) holds access 0x{:X} over {} handle(s); it is not this "
+                    L"process's creator, parent, console host or session csrss.exe",
+                    holder.pid, image, holder.grantedAccess, holder.handleCount))
+                .Confidence(0.9)
+                .Severity(EvasionSeverity::Medium)
+                .Build());
+        }
+        return detections;
+    }
+
+    // Reports another process that holds a write-capable handle to the target
+    // (kWriteClassProcessAccess: PROCESS_VM_WRITE, PROCESS_VM_OPERATION,
+    // PROCESS_CREATE_THREAD) and is none of the holders every new process has. Such a
+    // handle is what injection into the target needs.
+    //
+    // This used to report one High detection for every handle that any other process held
+    // with PROCESS_VM_READ or PROCESS_VM_WRITE. Windows creates such handles for every
+    // process: CreateProcess gives the creator PROCESS_ALL_ACCESS, the session's csrss.exe
+    // takes a 0x1FFFFF handle to each new Win32 process, and a console child's conhost.exe
+    // holds 0x1FFFFF as well (task 418, measured). A clean VM logged "Debugger Evasion" with
+    // 2 such handles (score 14.4) for taskhostw, wermgr, WMIADAP and SearchFilterHost and 7
+    // for msedgewebview2, and one High detection makes a result evasive.
+    //
+    // Debugger attachment does not depend on this stage. A held handle never showed a
+    // debugger; attachment is read directly by AnalyzeAPIUsage on the same stage:
+    // CheckRemoteDebuggerPresent, ProcessDebugPort, ProcessDebugFlags and
+    // ProcessDebugObjectHandle, which the Windows debug API sets for an attached debugger.
+    //
+    // The legitimate holders are established by queries about the target, never by name:
+    // its creator (kernel creatingProcessId, when the call path has it), its parent
+    // (InheritedFromUniqueProcessId), its console host (ProcessConsoleHostProcess, whose low
+    // two bits are flags), csrss.exe of its session (IsSessionCsrss), PID 0 and 4, this
+    // service and the target itself. Only holders that would otherwise be reported are
+    // opened for the csrss test.
+    //
+    // Read access is not reported: a process that reads another is not evidence about the
+    // one being read. Chromium's crashpad handler holds 0x1F1C51 (read, duplicate-handle,
+    // WRITE_DAC) to every browser child, measured on the host, so a mask wider than the
+    // driver's injection mask would report every browser child.
+    //
+    // Medium, not High: the same crashpad handler holds 0x1F3FFF, write access included, to
+    // the browser process that started it. A foreign write-capable handle is suspicious, not
+    // proof, and says nothing about the target's own code. Alone it does not make a result
+    // evasive; with other findings it adds to the score.
+    //
+    // The whole table is read at full width: SystemExtendedHandleInformation instead of
+    // class 0x10 with its USHORT pid and handle value, and no entry cap. A desktop table
+    // held 111,000 to 118,000 entries, with a new process's entries near index 110,800,
+    // past the former 65,536-entry cap, so the newest processes were never examined. The
+    // buffer grows to the size the kernel reports, up to
+    // Constants::MAX_HANDLE_SNAPSHOT_BYTES and within the analysis deadline.
+    //
+    // The target is found through the object address of this service's own handle to it.
+    // Windows 11 24H2 and later return Object = 0 to callers without SeDebugPrivilege
+    // enabled (LocalSystem has it enabled). Then nothing can be attributed, and the stage
+    // says so in result.errors and in a one-time warning instead of returning a clean result.
     void DebuggerEvasionDetector::AnalyzeHandles(
         HANDLE hProcess,
         uint32_t processId,
+        std::chrono::steady_clock::time_point deadline,
         DebuggerEvasionResult& result
     ) noexcept {
-        if (!m_impl->m_NtQuerySystemInformation) return;
+        if (!m_impl->m_NtQuerySystemInformation || !m_impl->m_NtQueryInformationProcess) return;
 
-        // Get SystemHandleInformation
-        ULONG size = 1024 * 1024; // Start with 1MB
-        std::vector<uint8_t> buffer(size);
-        ULONG returnLength = 0;
+        const auto notEvaluated = [&result](Error error, const wchar_t* reason) {
+            error.message = reason;
+            result.errors.push_back(std::move(error));
+        };
 
-        NTSTATUS status = m_impl->m_NtQuerySystemInformation(SystemHandleInformation, buffer.data(), size, &returnLength);
-
-        while (status == 0xC0000004) { // STATUS_INFO_LENGTH_MISMATCH
-            size = returnLength + (128 * 1024);
-            if (size > 256 * 1024 * 1024) break; // Sanity limit: 256MB
-            buffer.resize(size);
-            status = m_impl->m_NtQuerySystemInformation(SystemHandleInformation, buffer.data(), size, &returnLength);
-        }
-
-        if (status < 0) return;
-
-        PSYSTEM_HANDLE_INFORMATION handleInfo = (PSYSTEM_HANDLE_INFORMATION)buffer.data();
-
-        // Identify Kernel Object Address of the target process
-        PVOID targetObjectAddress = nullptr;
-        DWORD myPid = GetCurrentProcessId();
-
-        for (ULONG i = 0; i < handleInfo->NumberOfHandles && i < result.config.maxHandles; i++) {
-            if (handleInfo->Handles[i].UniqueProcessId == myPid &&
-                handleInfo->Handles[i].HandleValue == (USHORT)(uintptr_t)hProcess) {
-                targetObjectAddress = handleInfo->Handles[i].Object;
-                break;
+        try {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                result.analysisTruncated = true;
+                return;
             }
-        }
 
-        // If we found the target object address, scan for other processes holding handles to it
-        if (targetObjectAddress) {
-            for (ULONG i = 0; i < handleInfo->NumberOfHandles && i < result.config.maxHandles; i++) {
-                // Skip our own handles and target's own handles
-                if (handleInfo->Handles[i].UniqueProcessId == myPid ||
-                    handleInfo->Handles[i].UniqueProcessId == processId ||
-                    handleInfo->Handles[i].UniqueProcessId == 0 || // System
-                    handleInfo->Handles[i].UniqueProcessId == 4)   // System
-                    continue;
-
-                if (handleInfo->Handles[i].Object == targetObjectAddress) {
-                    // Check access rights
-                    if ((handleInfo->Handles[i].GrantedAccess & (PROCESS_VM_READ | PROCESS_VM_WRITE)) != 0) {
-                        AddDetection(result, DetectionPatternBuilder()
-                            .Technique(EvasionTechnique::OBJECT_ProcessHandleEnum)
-                            .Description(L"External process holds open handle to target with VM access")
-                            .TechnicalDetails(std::format(L"PID: {}, Access: 0x{:X}",
-                                handleInfo->Handles[i].UniqueProcessId,
-                                handleInfo->Handles[i].GrantedAccess))
-                            .Confidence(0.9)
-                            .Severity(EvasionSeverity::High)
-                            .Build());
-
-                        result.handlesEnumerated++;
+            // Start from the size the last snapshot needed plus an eighth for handles opened
+            // since, and grow to the size the kernel reports.
+            const ULONG hint = m_impl->m_handleSnapshotBytesHint.load(std::memory_order_relaxed);
+            ULONG requested = std::max<ULONG>(1024 * 1024, hint + hint / 8);
+            std::unique_ptr<ULONG_PTR[]> buffer;
+            ULONG bufferBytes = 0;
+            ULONG returned = 0;
+            NTSTATUS status = kStatusInfoLengthMismatch;
+            for (int attempt = 0; attempt < 4 && status == kStatusInfoLengthMismatch; ++attempt) {
+                if (attempt > 0 && std::chrono::steady_clock::now() >= deadline) {
+                    result.analysisTruncated = true;
+                    return;
+                }
+                const size_t words = (std::min<size_t>(requested, Constants::MAX_HANDLE_SNAPSHOT_BYTES) +
+                    sizeof(ULONG_PTR) - 1) / sizeof(ULONG_PTR);
+                buffer = std::make_unique_for_overwrite<ULONG_PTR[]>(words);
+                bufferBytes = static_cast<ULONG>(words * sizeof(ULONG_PTR));
+                status = m_impl->m_NtQuerySystemInformation(
+                    kSystemExtendedHandleInformation, buffer.get(), bufferBytes, &returned);
+                if (status == kStatusInfoLengthMismatch) {
+                    if (returned > Constants::MAX_HANDLE_SNAPSHOT_BYTES) {
+                        notEvaluated(Error::FromNtStatus(status, L"AnalyzeHandles"),
+                            L"system handle table is larger than MAX_HANDLE_SNAPSHOT_BYTES; holders not evaluated");
+                        return;
                     }
+                    requested = std::max<ULONG>(1024 * 1024, returned + returned / 8);
                 }
             }
+            if (status < 0) {
+                notEvaluated(Error::FromNtStatus(status, L"AnalyzeHandles"),
+                    L"SystemExtendedHandleInformation failed; holders not evaluated");
+                return;
+            }
+
+            // SYSTEM_HANDLE_INFORMATION_EX: NumberOfHandles, Reserved, then the entries.
+            constexpr size_t kHeaderWords = 2;
+            const ULONG_PTR count = buffer[0];
+            const size_t capacity = (bufferBytes - kHeaderWords * sizeof(ULONG_PTR)) /
+                sizeof(SystemHandleTableEntryEx);
+            if (count > capacity) {
+                notEvaluated(Error::FromWin32(ERROR_INVALID_DATA, L"AnalyzeHandles"),
+                    L"handle count exceeds the returned buffer; holders not evaluated");
+                return;
+            }
+            m_impl->m_handleSnapshotBytesHint.store(returned, std::memory_order_relaxed);
+            result.handlesEnumerated = static_cast<uint32_t>(std::min<ULONG_PTR>(count, UINT32_MAX));
+
+            const std::span<const SystemHandleTableEntryEx> table(
+                reinterpret_cast<const SystemHandleTableEntryEx*>(buffer.get() + kHeaderWords),
+                static_cast<size_t>(count));
+            HandleHolderScan scan = CollectHandleHolders(
+                table, GetCurrentProcessId(), reinterpret_cast<ULONG_PTR>(hProcess));
+            buffer.reset();
+
+            if (scan.status == HandleHolderScanStatus::ObjectAddressesWithheld) {
+                if (!m_impl->m_handleObjectsWithheldLogged.exchange(true)) {
+                    SS_LOG_WARN(LOG_CATEGORY,
+                        L"AnalyzeHandles: the kernel withholds handle object addresses from this "
+                        L"process (SeDebugPrivilege not enabled); foreign write holders are not evaluated");
+                }
+                notEvaluated(Error::FromWin32(ERROR_PRIVILEGE_NOT_HELD, L"AnalyzeHandles"),
+                    L"handle object addresses withheld; holders not evaluated");
+                return;
+            }
+            if (scan.status != HandleHolderScanStatus::Evaluated) {
+                notEvaluated(Error::FromWin32(ERROR_NOT_FOUND, L"AnalyzeHandles"),
+                    L"this process's handle to the target is not in the snapshot; holders not evaluated");
+                return;
+            }
+
+            HandleHolderFacts facts;
+            facts.targetPid = processId;
+            facts.analyzerPid = GetCurrentProcessId();
+            ULONG length = 0;
+            PROCESS_BASIC_INFORMATION basic = {};
+            if (m_impl->m_NtQueryInformationProcess(
+                    hProcess, 0 /*ProcessBasicInformation*/, &basic, sizeof(basic), &length) >= 0) {
+                // winternl.h names InheritedFromUniqueProcessId Reserved3.
+                facts.parentPid = static_cast<uint32_t>(reinterpret_cast<ULONG_PTR>(basic.Reserved3));
+            }
+            if (result.config.kernelContext.has_value()) {
+                facts.creatorPid = result.config.kernelContext->creatingProcessId;
+                if (facts.parentPid == 0) {
+                    facts.parentPid = result.config.kernelContext->parentProcessId;
+                }
+            }
+            ULONG_PTR consoleHost = 0;
+            if (m_impl->m_NtQueryInformationProcess(
+                    hProcess, kProcessConsoleHostProcess, &consoleHost, sizeof(consoleHost), &length) >= 0) {
+                facts.consoleHostPid = static_cast<uint32_t>(consoleHost & ~static_cast<ULONG_PTR>(3));
+            }
+
+            ULONG targetSession = 0;
+            const bool targetSessionKnown = m_impl->m_NtQueryInformationProcess(
+                hProcess, kProcessSessionInformation, &targetSession, sizeof(targetSession), &length) >= 0;
+            wchar_t systemDirectory[MAX_PATH] = {};
+            const UINT systemDirectoryLength = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+            const std::wstring_view systemDir(systemDirectory,
+                systemDirectoryLength < MAX_PATH ? systemDirectoryLength : 0);
+
+            for (ProcessHandleHolder& holder : scan.holders) {
+                if (!IsForeignWriteHolder(holder, facts)) {
+                    continue;
+                }
+                ProcessHandleGuard holderProcess(
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, holder.pid));
+                if (!holderProcess) {
+                    continue;
+                }
+                wchar_t image[1024] = {};
+                DWORD imageLength = static_cast<DWORD>(std::size(image));
+                if (QueryFullProcessImageNameW(holderProcess.Get(), 0, image, &imageLength)) {
+                    holder.imagePath.assign(image, imageLength);
+                }
+                ULONG holderSession = 0;
+                UCHAR protection = 0;
+                if (targetSessionKnown && facts.sessionCsrssPid == 0 &&
+                    m_impl->m_NtQueryInformationProcess(holderProcess.Get(), kProcessSessionInformation,
+                        &holderSession, sizeof(holderSession), &length) >= 0 &&
+                    m_impl->m_NtQueryInformationProcess(holderProcess.Get(), kProcessProtectionInformation,
+                        &protection, sizeof(protection), &length) >= 0 &&
+                    IsSessionCsrss(holder.imagePath, holderSession, protection, systemDir, targetSession)) {
+                    facts.sessionCsrssPid = holder.pid;
+                }
+            }
+
+            std::vector<DetectedTechnique> detections = EvaluateHandleHolders(scan.holders, facts);
+            for (DetectedTechnique& detection : detections) {
+                SS_LOG_INFO(LOG_CATEGORY, L"AnalyzeHandles: PID %u: %ls",
+                    processId, detection.technicalDetails.c_str());
+                AddDetection(result, std::move(detection));
+            }
+        }
+        catch (...) {
+            SS_LOG_ERROR(LOG_CATEGORY, L"AnalyzeHandles: Exception");
         }
     }
 
@@ -5190,7 +5432,11 @@ namespace ShadowStrike::AntiEvasion {
             // 2. API/Object Analysis
             if (HasFlag(config.flags, AnalysisFlags::ScanAPITechniques)) {
                 AnalyzeAPIUsage(hProcess, processId, result);
-                AnalyzeHandles(hProcess, processId, result);
+            }
+            if (HasFlag(config.flags, AnalysisFlags::ScanObjectHandles)) {
+                AnalyzeHandles(hProcess, processId,
+                    dbgDeadlineEnabled ? dbgDeadline : std::chrono::steady_clock::time_point::max(),
+                    result);
             }
 
             if (dbgOutOfTime()) { result.analysisTruncated = true; return; }
