@@ -403,6 +403,18 @@ namespace {
     return false;
 }
 
+[[nodiscard]] bool IsOriginalAwaitingRestart(
+    const std::wstring& path,
+    const std::vector<PendingRestartOperation>& pending,
+    const std::vector<QuarantineEntry>& sameContent) {
+    if (!RestartOperationsChangePath(pending, path)) {
+        return false;
+    }
+    return std::any_of(sameContent.begin(), sameContent.end(), [&](const QuarantineEntry& entry) {
+        return entry.state == QuarantineState::Active && SameFileName(entry.originalPath, path);
+    });
+}
+
 [[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations() {
     std::vector<PendingRestartOperation> operations;
 
@@ -2010,6 +2022,24 @@ public:
         }
     }
 
+    // Whether the file at path, with this content, is an active entry's original that
+    // Windows deletes at the restart (IsOriginalAwaitingRestart).
+    [[nodiscard]] bool AwaitsRestart(const std::wstring& path, const std::string& sha256) const {
+        if (sha256.empty() || !m_database) {
+            return false;
+        }
+        Database::QuarantineDB::QueryFilter filter;
+        filter.status = Database::QuarantineDB::QuarantineStatus::Active;
+        filter.fileHashPattern = StringUtils::ToWide(sha256);
+        filter.maxResults = 10000;
+        std::vector<QuarantineEntry> sameContent;
+        for (const auto& db : m_database->Query(filter)) {
+            sameContent.push_back(FromDBEntry(db));
+        }
+        return !sameContent.empty() &&
+               IsOriginalAwaitingRestart(path, ReadPendingRestartOperations(), sameContent);
+    }
+
     // Where an original that is in use waits for the restart: inside the vault, so only
     // SYSTEM and the Administrators can reach it.
     [[nodiscard]] std::wstring RestartFolder() const {
@@ -2242,11 +2272,16 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
         auto metadata = m_impl->CollectMetadata(request.filePath);
         auto hashes = m_impl->CalculateHashes(request.filePath);
 
-        // Check if already quarantined
-        if (!hashes.sha256.empty() && IsQuarantined(hashes.sha256)) {
-            SS_LOG_WARN(L"QuarantineManager", L"QuarantineManager: File already quarantined");
+        // THE SAME FILE, NOT THE SAME CONTENT (task 408). The content of an active entry at
+        // another path, or dropped again where its original was removed, is quarantined like
+        // any other file. Only an original still at its path, queued for the restart, is
+        // already handled.
+        if (m_impl->AwaitsRestart(request.filePath, hashes.sha256)) {
+            SS_LOG_WARN(L"QuarantineManager",
+                L"QuarantineManager: %ls is already quarantined and deleted at the restart",
+                request.filePath.c_str());
             result.status = QuarantineStatus::AlreadyQuarantined;
-            result.message = L"File already in quarantine";
+            result.message = L"File already in quarantine; it is deleted when Windows restarts";
             return result;
         }
 
@@ -2401,10 +2436,10 @@ QuarantineResult QuarantineManager::QuarantineFile(const QuarantineRequest& requ
             SS_LOG_WARN(L"QuarantineManager",
                 L"QuarantineManager: %ls changed between its hash and its read; quarantining the bytes read",
                 request.filePath.c_str());
-            if (!read.sha256.empty() && IsQuarantined(read.sha256)) {
+            if (m_impl->AwaitsRestart(request.filePath, read.sha256)) {
                 CryptoUtils::SecureWipeMemory(fileContent.data(), fileContent.size());
                 result.status = QuarantineStatus::AlreadyQuarantined;
-                result.message = L"File already in quarantine";
+                result.message = L"File already in quarantine; it is deleted when Windows restarts";
                 return result;
             }
             hashes = std::move(read);

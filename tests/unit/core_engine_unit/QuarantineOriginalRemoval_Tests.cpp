@@ -613,6 +613,27 @@ TEST(QuarantineRestartOperationsTest, TheOriginalScheduledByQuarantineBlocksItsR
     EXPECT_TRUE(RestartOperationsChangePath(ParsePendingRestartOperations(value), original));
 }
 
+TEST(QuarantineRestartOperationsTest, OnlyAnActiveOriginalQueuedAtItsOwnPathAwaitsTheRestart) {
+    const std::wstring path = L"C:\\Users\\u\\Downloads\\tool.exe";
+    const auto queued = ParsePendingRestartOperations(L"\\??\\" + path + L"\0\0"s);
+    QuarantineEntry active{};
+    active.state = QuarantineState::Active;
+    active.originalPath = path;
+    QuarantineEntry restored = active;
+    restored.state = QuarantineState::Restored;
+    QuarantineEntry elsewhere = active;
+    elsewhere.originalPath = L"C:\\Users\\u\\Desktop\\tool.exe";
+
+    EXPECT_TRUE(IsOriginalAwaitingRestart(path, queued, {active}));
+    EXPECT_TRUE(IsOriginalAwaitingRestart(L"c:\\users\\U\\downloads\\TOOL.EXE", queued, {active}))
+        << "the same name in another case";
+    EXPECT_FALSE(IsOriginalAwaitingRestart(path, {}, {active}))
+        << "not queued: the original was removed, so this is another file";
+    EXPECT_FALSE(IsOriginalAwaitingRestart(path, queued, {restored}));
+    EXPECT_FALSE(IsOriginalAwaitingRestart(path, queued, {elsewhere})) << "the same content at another path";
+    EXPECT_FALSE(IsOriginalAwaitingRestart(path, queued, {}));
+}
+
 // ---------------------------------------------------------------------------
 // What the restart folder still holds when the service starts
 // ---------------------------------------------------------------------------

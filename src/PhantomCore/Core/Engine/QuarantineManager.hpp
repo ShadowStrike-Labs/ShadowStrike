@@ -2014,6 +2014,20 @@ struct PendingRestartOperation {
 [[nodiscard]] std::vector<PendingRestartOperation> ReadPendingRestartOperations();
 
 /**
+ * @brief Whether the file at @p path is the original of a quarantine still waiting for the
+ *        restart: an active entry of @p sameContent records that path, and Windows has the
+ *        path queued in @p pending (an original in use on a volume without links).
+ *
+ * The same content is not the same file. A second copy at another path, or the content
+ * dropped again where a quarantined original was removed, is a file of its own and is
+ * quarantined like any other (task 408).
+ */
+[[nodiscard]] bool IsOriginalAwaitingRestart(
+    const std::wstring& path,
+    const std::vector<PendingRestartOperation>& pending,
+    const std::vector<QuarantineEntry>& sameContent);
+
+/**
  * @brief Delete what earlier quarantines left in the vault's restart folder.
  *
  * Windows deletes a file moved there at the restart (RemoveQuarantinedOriginal). One that is

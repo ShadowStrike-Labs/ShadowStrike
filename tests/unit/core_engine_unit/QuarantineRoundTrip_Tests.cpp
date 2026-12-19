@@ -152,18 +152,43 @@ TEST_F(QuarantineRoundTripTest, ARestoreOntoAnExistingFileIsRefusedAndTheEntryKe
     EXPECT_EQ(QuarantineState::Active, entry->state) << "a refused restore lost the vault entry";
 }
 
-TEST_F(QuarantineRoundTripTest, TheSameFileQuarantinedAgainIsNotVaultedTwice) {
+TEST_F(QuarantineRoundTripTest, ASecondCopyAtAnotherPathIsQuarantinedToo) {
     ASSERT_TRUE(m_ready) << "QuarantineManager did not initialize on a temporary vault";
     auto& qm = QuarantineManager::Instance();
     const auto original = UserFile(L"tool.exe", "the same detected content");
-    ASSERT_TRUE(qm.QuarantineFile(original.wstring(), L"Test.RoundTrip", 0).IsSuccess());
+    const QuarantineResult first = qm.QuarantineFile(original.wstring(), L"Test.RoundTrip", 0);
+    ASSERT_TRUE(first.IsSuccess());
 
     const auto copy = UserFile(L"tool-copy.exe", "the same detected content");
-    const QuarantineResult again = qm.QuarantineFile(copy.wstring(), L"Test.RoundTrip", 0);
-    EXPECT_EQ(QuarantineStatus::AlreadyQuarantined, again.status);
-    // Task 408: the copy at the new path is left on disk. Pinned so a fix changes this
-    // line on purpose, not by accident.
-    EXPECT_TRUE(std::filesystem::exists(copy));
+    const QuarantineResult second = qm.QuarantineFile(copy.wstring(), L"Test.RoundTrip", 0);
+    ASSERT_TRUE(second.IsSuccess()) << "status " << static_cast<int>(second.status);
+    EXPECT_FALSE(std::filesystem::exists(copy)) << "the second copy was left on disk";
+    EXPECT_NE(first.entryId, second.entryId);
+    EXPECT_NE(first.quarantinePath, second.quarantinePath);
+
+    RestoreRequest request{};
+    request.entryId = second.entryId;
+    ASSERT_EQ(QuarantineStatus::Success, qm.RestoreFile(request).status);
+    EXPECT_EQ("the same detected content", ReadBytes(copy)) << "the copy did not come back where it was";
+    EXPECT_FALSE(std::filesystem::exists(original)) << "restoring the copy brought back the other one";
+    const auto other = qm.GetEntry(first.entryId);
+    ASSERT_TRUE(other.has_value());
+    EXPECT_EQ(QuarantineState::Active, other->state);
+}
+
+TEST_F(QuarantineRoundTripTest, TheContentDroppedAgainWhereItWasRemovedIsQuarantinedAgain) {
+    ASSERT_TRUE(m_ready) << "QuarantineManager did not initialize on a temporary vault";
+    auto& qm = QuarantineManager::Instance();
+    const auto path = UserFile(L"dropper.exe", "the same detected content");
+    const QuarantineResult first = qm.QuarantineFile(path.wstring(), L"Test.RoundTrip", 0);
+    ASSERT_TRUE(first.IsSuccess());
+    ASSERT_FALSE(std::filesystem::exists(path));
+
+    WriteBytes(path, "the same detected content");
+    const QuarantineResult second = qm.QuarantineFile(path.wstring(), L"Test.RoundTrip", 0);
+    ASSERT_TRUE(second.IsSuccess()) << "status " << static_cast<int>(second.status);
+    EXPECT_FALSE(std::filesystem::exists(path)) << "the file dropped again was left on disk";
+    EXPECT_NE(first.entryId, second.entryId);
 }
 
 }  // namespace ShadowStrike::Core::Engine::Test
