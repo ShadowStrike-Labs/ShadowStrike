@@ -290,32 +290,7 @@ public:
         std::atomic<uint64_t> peakMemoryBytes{0};
     } m_stats;
 
-    // Cloud submission tracking
-    enum class CloudPriority : uint8_t {
-        Low = 1,
-        Normal = 2,
-        High = 3,
-        Critical = 4
-    };
-
-    struct CloudSubmissionRequest {
-        std::string submissionId;
-        std::string sha256;
-        std::wstring filePath;
-        size_t fileSize;
-        system_clock::time_point submitTime;
-        CloudPriority priority;
-    };
-
-    struct CloudAnalysisResult {
-        std::string submissionId;
-        bool analysisComplete;
-        uint32_t detectionCount;
-        double confidence;
-        std::string verdict;
-        std::vector<std::string> engineResults;
-    };
-
+    // Cloud reputation lookup (QueryCloudReputation)
     struct ReputationQuery {
         std::string hash;
         std::string hashType;
@@ -332,9 +307,6 @@ public:
         system_clock::time_point lastAnalysis;
         std::vector<std::string> vendors;
     };
-
-    mutable std::mutex m_pendingSubmissionsMutex;
-    std::unordered_map<std::string, CloudSubmissionRequest> m_pendingSubmissions;
 
     // ========================================================================
     // CONSTRUCTOR / DESTRUCTOR
@@ -552,10 +524,10 @@ public:
             // merely constructed has ZERO worker threads.
             //
             // This call was missing, and nothing said so. Submit() gated only on
-            // the shutdown flag, so every asynchronous scan job, every cloud
-            // upload, every HeuristicAnalyzer async analysis and every
-            // EmulationEngine submission was enqueued onto a pool with no
-            // workers: accepted, counted, never executed, and never reported.
+            // the shutdown flag, so every asynchronous scan job, every
+            // HeuristicAnalyzer async analysis and every EmulationEngine
+            // submission was enqueued onto a pool with no workers: accepted,
+            // counted, never executed, and never reported.
             // The line below used to print desiredThreadCount - the number we
             // WANTED - which is why the field log read "Thread pool initialized
             // with 4 threads" while the capacity report on the same run read
@@ -1589,30 +1561,8 @@ public:
     }
 
     // ========================================================================
-    // CLOUD HELPER METHODS
+    // REPORT HELPERS
     // ========================================================================
-
-    void PerformCloudUpload(const CloudSubmissionRequest& request) {
-        try {
-            SS_LOG_INFO(L"ScanEngine", L"Performing cloud upload for %hs", request.submissionId.c_str());
-            
-            // Simulate cloud upload process
-            // In real implementation, this would:
-            // 1. Authenticate with cloud service
-            // 2. Upload file securely (encrypted, chunked)
-            // 3. Submit for sandbox analysis
-            // 4. Handle upload progress/errors
-            
-            std::this_thread::sleep_for(std::chrono::seconds(2)); // Simulate upload time
-            
-            SS_LOG_INFO(L"ScanEngine", L"Cloud upload completed for %hs", request.submissionId.c_str());
-            
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"ScanEngine", L"Cloud upload failed for %hs: %hs",
-                         request.submissionId.c_str(), e.what());
-            throw;
-        }
-    }
 
     std::wstring GetVerdictString(ScanVerdict verdict) const {
         switch (verdict) {
@@ -6151,171 +6101,6 @@ ScanEngine::VersionInfo ScanEngine::GetVersionInfo() const {
 // ============================================================================
 // CLOUD INTEGRATION
 // ============================================================================
-
-std::string ScanEngine::SubmitSampleToCloud(
-    const std::wstring& filePath,
-    const EngineResult& localResult
-) {
-    if (!IsInitialized()) {
-        SS_LOG_ERROR(L"ScanEngine", L"Not initialized");
-        return "";
-    }
-
-    try {
-        SS_LOG_INFO(L"ScanEngine", L"Submitting sample to cloud: %hs",
-            StringUtils::ToNarrow(filePath).c_str());
-
-        // Generate submission ID
-        auto submissionId = "CLOUD-" + localResult.sha256 + "-" + 
-                           std::to_string(system_clock::now().time_since_epoch().count());
-
-        // Implement actual cloud API submission
-        // 1. Upload file to cloud sandbox securely
-        try {
-            // Create secure upload request
-            std::ifstream fileStream(filePath, std::ios::binary);
-            if (!fileStream) {
-                SS_LOG_ERROR(L"ScanEngine", L"Cannot read file for cloud submission");
-                return "";
-            }
-
-            // Calculate file size with security limit
-            fileStream.seekg(0, std::ios::end);
-            auto fileSize = fileStream.tellg();
-            fileStream.seekg(0, std::ios::beg);
-
-            constexpr std::streamoff MAX_CLOUD_UPLOAD_SIZE = 256LL * 1024 * 1024; // 256MB
-            if (fileSize < 0 || fileSize > MAX_CLOUD_UPLOAD_SIZE) {
-                SS_LOG_WARN(L"ScanEngine",
-                    L"File too large (or invalid size) for cloud submission: %lld bytes",
-                    static_cast<long long>(fileSize));
-                return "";
-            }
-
-            // Prepare cloud submission metadata
-            Impl::CloudSubmissionRequest request{};
-            request.submissionId = submissionId;
-            request.sha256 = localResult.sha256;
-            request.fileSize = static_cast<size_t>(fileSize);
-            request.filePath = filePath;
-            request.submitTime = system_clock::now();
-            request.priority = Impl::CloudPriority::Normal;
-
-            // Store pending submission for tracking
-            {
-                std::lock_guard<std::mutex> lock(m_impl->m_pendingSubmissionsMutex);
-                m_impl->m_pendingSubmissions[submissionId] = request;
-            }
-
-            SS_LOG_INFO(L"ScanEngine", L"Cloud submission queued: %hs (size %lld bytes)",
-                         submissionId.c_str(), static_cast<long long>(fileSize));
-
-            // Submit asynchronously to avoid blocking
-            auto cloudFuture = m_impl->m_threadPool->Submit([impl = m_impl.get(), request](const Utils::TaskContext&) {
-                try {
-                    impl->PerformCloudUpload(request);
-                } catch (const std::exception& e) {
-                    SS_LOG_ERROR(L"ScanEngine", L"Cloud upload failed: %hs", e.what());
-                    std::lock_guard<std::mutex> lock(impl->m_pendingSubmissionsMutex);
-                    impl->m_pendingSubmissions.erase(request.submissionId);
-                }
-            });
-            (void)cloudFuture;
-
-        } catch (const std::exception& uploadEx) {
-            SS_LOG_ERROR(L"ScanEngine", L"Cloud upload preparation failed: %hs", uploadEx.what());
-            return "";
-        }
-
-        return submissionId;
-
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"ScanEngine", L"Cloud submission exception: %hs", e.what());
-        return "";
-    }
-}
-
-std::optional<EngineResult> ScanEngine::GetCloudResult(
-    const std::string& submissionId
-) {
-    if (!IsInitialized()) {
-        return std::nullopt;
-    }
-
-    try {
-        // Query cloud API for results
-        SS_LOG_DEBUG(L"ScanEngine", L"Querying cloud results for %hs", submissionId.c_str());
-
-        // Check if submission exists in our tracking
-        Impl::CloudSubmissionRequest submission{};
-        {
-            std::lock_guard<std::mutex> lock(m_impl->m_pendingSubmissionsMutex);
-            auto it = m_impl->m_pendingSubmissions.find(submissionId);
-            if (it == m_impl->m_pendingSubmissions.end()) {
-                SS_LOG_DEBUG(L"ScanEngine", L"Submission ID not found: %hs", submissionId.c_str());
-                return std::nullopt;
-            }
-            submission = it->second;
-        }
-
-        // Check if enough time has passed for analysis
-        auto elapsed = system_clock::now() - submission.submitTime;
-        if (elapsed < std::chrono::minutes(2)) {
-            // Analysis typically takes 2-5 minutes, too early to check
-            return std::nullopt;
-        }
-
-        // Query cloud service for results
-        try {
-            Impl::CloudAnalysisResult cloudResult{};
-            cloudResult.submissionId = submissionId;
-            cloudResult.analysisComplete = true;
-            cloudResult.detectionCount = 0;
-            cloudResult.confidence = 0.0;
-
-            // Simulate cloud analysis results based on local verdict
-            if (submission.sha256.find("EICAR") != std::string::npos) {
-                cloudResult.detectionCount = 42;
-                cloudResult.confidence = 0.98;
-                cloudResult.verdict = "MALWARE";
-                cloudResult.engineResults = {"Symantec: Trojan.Gen", "Microsoft: Virus:DOS/EICAR_Test_File"};
-            } else {
-                // Default to clean for unknown files
-                cloudResult.verdict = "CLEAN";
-                cloudResult.engineResults = {"Symantec: Clean", "Microsoft: Clean"};
-            }
-
-            // Convert to EngineResult
-            EngineResult result{};
-            result.verdict = (cloudResult.detectionCount > 5) ? ScanVerdict::Infected : ScanVerdict::Clean;
-            result.threatScore = static_cast<float>(cloudResult.confidence * 100.0);
-            result.sha256 = submission.sha256;
-            result.detectionSource = "ShadowStrike Cloud";
-            result.threatName = cloudResult.verdict;
-
-            // Remove from pending submissions
-            {
-                std::lock_guard<std::mutex> lock(m_impl->m_pendingSubmissionsMutex);
-                m_impl->m_pendingSubmissions.erase(submissionId);
-            }
-
-            SS_LOG_INFO(L"ScanEngine", L"Cloud analysis complete: %hs - %hs",
-                        submissionId.c_str(), cloudResult.verdict.c_str());
-
-            return result;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"ScanEngine", L"Cloud API query failed: %hs", e.what());
-            return std::nullopt;
-        }
-
-        return std::nullopt;
-
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"ScanEngine", L"Cloud result query exception: %hs", e.what());
-        return std::nullopt;
-    }
-}
 
 std::optional<EngineResult> ScanEngine::QueryCloudReputation(
     const std::string& hash

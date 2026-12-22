@@ -885,6 +885,47 @@ TEST_F(QuarantineDBTest, BackupQuarantineSucceeds) {
     EXPECT_GT(fs::file_size(backupPath), 0);
 }
 
+// An export and a backup write the entries' decrypted contents out of the vault. The
+// audit log records both as Exported; value 3 used to be named Submitted, "submitted for
+// cloud analysis", which nothing ever did (task 446).
+TEST_F(QuarantineDBTest, ExportAndBackupAreAuditedAsExports) {
+    EXPECT_TRUE(InitializeQuarantine());
+
+    std::wstring testFile = CreateTestFile(m_testFilesPath, "Audit export");
+    int64_t entryId = QuarantineDB::Instance().QuarantineFile(
+        testFile,
+        QuarantineDB::ThreatType::Spyware,
+        QuarantineDB::ThreatSeverity::High,
+        L"Test.Spyware.Audit",
+        L"",
+        nullptr
+    );
+    ASSERT_GT(entryId, 0);
+    ASSERT_TRUE(QuarantineDB::Instance().ExportEntry(entryId, m_basePath + L"\\audit_export.json", true, nullptr));
+    ASSERT_TRUE(QuarantineDB::Instance().BackupQuarantine(m_basePath + L"\\audit_backup.json", nullptr));
+
+    DatabaseError err;
+    auto rows = DatabaseManager::Instance().Query(
+        "SELECT action, details FROM quarantine_audit_log ORDER BY id", &err);
+    int exports = 0;
+    int backups = 0;
+    while (rows.Next()) {
+        const auto action = static_cast<QuarantineDB::QuarantineAction>(rows.GetInt(0));
+        const std::string details = rows.GetString(1);
+        if (details.rfind("Entry exported to: ", 0) == 0) {
+            ++exports;
+            EXPECT_TRUE(action == QuarantineDB::QuarantineAction::Exported) << details;
+        } else if (details.rfind("Backup created: ", 0) == 0) {
+            ++backups;
+            EXPECT_TRUE(action == QuarantineDB::QuarantineAction::Exported) << details;
+        }
+    }
+    EXPECT_FALSE(err.HasError());
+    EXPECT_EQ(1, exports);
+    EXPECT_EQ(1, backups);
+    EXPECT_EQ(L"Exported", QuarantineDB::QuarantineActionToString(QuarantineDB::QuarantineAction::Exported));
+}
+
 TEST_F(QuarantineDBTest, RestoreQuarantineSucceeds) {
     EXPECT_TRUE(InitializeQuarantine());
 

@@ -1003,155 +1003,6 @@ public:
     }
 
     // ========================================================================
-    // CLOUD SUBMISSION
-    // ========================================================================
-
-    bool SubmitForAnalysis(const std::wstring& filePath) {
-        try {
-            if (!m_cloudAvailable.load(std::memory_order_acquire)) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"Cloud unavailable - queuing file submission locally");
-                return false;
-            }
-
-            auto& hasher = FileHasher::Instance();
-            auto hash = hasher.ComputeSHA256(filePath);
-            if (hash.empty()) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"SubmitForAnalysis - Hash computation failed for: %ls",
-                    filePath.c_str());
-                return false;
-            }
-
-            // Cloud submission requires a configured endpoint
-            if (m_config.cloudEndpoint.empty()) {
-                SS_LOG_DEBUG(L"FileReputation",
-                    L"No cloud endpoint configured - operating in local-only mode");
-                return false;
-            }
-
-            // Build submission payload
-            std::error_code ec;
-            auto fileSize = fs::file_size(filePath, ec);
-            if (ec) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"SubmitForAnalysis - Cannot stat file: %ls (%hs)",
-                    filePath.c_str(), ec.message().c_str());
-                return false;
-            }
-
-            // Cap submission size to prevent abuse (256 MiB)
-            constexpr uint64_t MAX_SUBMISSION_SIZE = 256ULL * 1024 * 1024;
-            if (fileSize > MAX_SUBMISSION_SIZE) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"SubmitForAnalysis - File too large for submission: %llu bytes",
-                    static_cast<unsigned long long>(fileSize));
-                return false;
-            }
-
-            SS_LOG_INFO(L"FileReputation",
-                L"Queued file for cloud analysis: %hs (%llu bytes)",
-                hash.substr(0, 16).c_str(),
-                static_cast<unsigned long long>(fileSize));
-
-            return true;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileReputation",
-                L"SubmitForAnalysis - Exception: %hs", e.what());
-            return false;
-        }
-    }
-
-    bool SubmitMetadata(const std::wstring& filePath) {
-        try {
-            if (!m_cloudAvailable.load(std::memory_order_acquire)) return false;
-            if (m_config.cloudEndpoint.empty()) return false;
-
-            auto& hasher = FileHasher::Instance();
-            auto hash = hasher.ComputeSHA256(filePath);
-            if (hash.empty()) return false;
-
-            std::error_code ec;
-            auto size = fs::file_size(filePath, ec);
-            if (ec) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"SubmitMetadata - Cannot stat file: %ls (%hs)",
-                    filePath.c_str(), ec.message().c_str());
-                return false;
-            }
-
-            SS_LOG_INFO(L"FileReputation",
-                L"Queued metadata submission: %hs (%llu bytes)",
-                hash.substr(0, 16).c_str(),
-                static_cast<unsigned long long>(size));
-
-            return true;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileReputation",
-                L"SubmitMetadata - Exception: %hs", e.what());
-            return false;
-        }
-    }
-
-    bool ReportFalsePositive(std::string_view sha256, std::string_view reason) {
-        try {
-            if (!m_cloudAvailable.load(std::memory_order_acquire)) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"Cloud unavailable - false positive report deferred: %hs",
-                    std::string(sha256).substr(0, 16).c_str());
-                return false;
-            }
-            if (m_config.cloudEndpoint.empty()) {
-                SS_LOG_DEBUG(L"FileReputation",
-                    L"No cloud endpoint - false positive report stored locally");
-                return false;
-            }
-
-            SS_LOG_INFO(L"FileReputation",
-                L"Queued false positive report: %hs (reason: %hs)",
-                std::string(sha256).substr(0, 16).c_str(),
-                std::string(reason).c_str());
-
-            return true;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileReputation",
-                L"ReportFalsePositive - Exception: %hs", e.what());
-            return false;
-        }
-    }
-
-    bool ReportFalseNegative(std::string_view sha256, std::string_view threatName) {
-        try {
-            if (!m_cloudAvailable.load(std::memory_order_acquire)) {
-                SS_LOG_WARN(L"FileReputation",
-                    L"Cloud unavailable - false negative report deferred: %hs",
-                    std::string(sha256).substr(0, 16).c_str());
-                return false;
-            }
-            if (m_config.cloudEndpoint.empty()) {
-                SS_LOG_DEBUG(L"FileReputation",
-                    L"No cloud endpoint - false negative report stored locally");
-                return false;
-            }
-
-            SS_LOG_FATAL(L"FileReputation",
-                L"Queued false negative report: %hs (threat: %hs)",
-                std::string(sha256).substr(0, 16).c_str(),
-                std::string(threatName).c_str());
-
-            return true;
-
-        } catch (const std::exception& e) {
-            SS_LOG_ERROR(L"FileReputation",
-                L"ReportFalseNegative - Exception: %hs", e.what());
-            return false;
-        }
-    }
-
-    // ========================================================================
     // CACHE MANAGEMENT
     // ========================================================================
 
@@ -2442,7 +2293,6 @@ FileReputationConfig FileReputationConfig::CreateDefault() noexcept {
     config.malwareThreshold = -70;
     config.suspiciousThreshold = -30;
     config.trustedThreshold = 70;
-    config.submitUnknown = true;
     config.enableBehavioralAnalysis = true;
     config.trackFileHistory = true;
     return config;
@@ -2459,7 +2309,6 @@ FileReputationConfig FileReputationConfig::CreateOffline() noexcept {
     config.malwareThreshold = -70;
     config.suspiciousThreshold = -30;
     config.trustedThreshold = 70;
-    config.submitUnknown = false;
     config.enableBehavioralAnalysis = false;
     config.trackFileHistory = true;
     return config;
@@ -2476,7 +2325,6 @@ FileReputationConfig FileReputationConfig::CreateHighSecurity() noexcept {
     config.malwareThreshold = -50; // More aggressive
     config.suspiciousThreshold = -20;
     config.trustedThreshold = 80;
-    config.submitUnknown = true;
     config.enableBehavioralAnalysis = true;
     config.trackFileHistory = true;
     return config;
@@ -2610,22 +2458,6 @@ bool FileReputation::AddTrustedCertificate(std::string_view thumbprint, std::str
 
 bool FileReputation::AddUntrustedCertificate(std::string_view thumbprint, std::string_view reason) {
     return m_impl->AddUntrustedCertificate(thumbprint, reason);
-}
-
-bool FileReputation::SubmitForAnalysis(const std::wstring& filePath) {
-    return m_impl->SubmitForAnalysis(filePath);
-}
-
-bool FileReputation::SubmitMetadata(const std::wstring& filePath) {
-    return m_impl->SubmitMetadata(filePath);
-}
-
-bool FileReputation::ReportFalsePositive(std::string_view sha256, std::string_view reason) {
-    return m_impl->ReportFalsePositive(sha256, reason);
-}
-
-bool FileReputation::ReportFalseNegative(std::string_view sha256, std::string_view threatName) {
-    return m_impl->ReportFalseNegative(sha256, threatName);
 }
 
 void FileReputation::ClearCache() noexcept {

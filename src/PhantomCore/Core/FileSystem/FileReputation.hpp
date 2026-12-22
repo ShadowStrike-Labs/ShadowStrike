@@ -464,7 +464,6 @@ struct alignas(64) FileReputationConfig {
     // Cloud settings
     std::wstring cloudEndpoint;
     std::string apiKey;
-    bool submitUnknown{ true };
 
     // Behavioral
     bool enableBehavioralAnalysis{ true };
@@ -730,40 +729,6 @@ public:
      * @return True if added.
      */
     bool AddUntrustedCertificate(std::string_view thumbprint, std::string_view reason);
-
-    // ========================================================================
-    // CLOUD SUBMISSION
-    // ========================================================================
-
-    /**
-     * @brief Submits unknown file for analysis.
-     * @param filePath Path to file.
-     * @return True if submitted.
-     */
-    bool SubmitForAnalysis(const std::wstring& filePath);
-
-    /**
-     * @brief Submits file metadata only.
-     * @param filePath Path to file.
-     * @return True if submitted.
-     */
-    bool SubmitMetadata(const std::wstring& filePath);
-
-    /**
-     * @brief Reports false positive.
-     * @param sha256 Hash of file.
-     * @param reason Reason for report.
-     * @return True if reported.
-     */
-    bool ReportFalsePositive(std::string_view sha256, std::string_view reason);
-
-    /**
-     * @brief Reports false negative.
-     * @param sha256 Hash of file.
-     * @param threatName Threat name if known.
-     * @return True if reported.
-     */
-    bool ReportFalseNegative(std::string_view sha256, std::string_view threatName);
 
     // ========================================================================
     // CACHE MANAGEMENT

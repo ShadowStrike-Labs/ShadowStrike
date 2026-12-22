@@ -246,13 +246,14 @@ namespace ShadowStrike {
              * @brief Actions that can be performed on quarantined entries.
              * 
              * @details Used for audit logging to track what operations
-             * were performed on quarantine entries.
+             * were performed on quarantine entries. The value is stored in
+             * quarantine_audit_log.action, so none is renumbered.
              */
             enum class QuarantineAction : uint8_t {
                 Quarantined = 0,    ///< File was quarantined (isolated)
                 Restored = 1,       ///< File was restored to original location
                 Deleted = 2,        ///< File was permanently deleted
-                Submitted = 3,      ///< File was submitted for cloud analysis
+                Exported = 3,       ///< Entry contents written out of the vault (export, backup)
                 Whitelisted = 4,    ///< File was marked as safe (false positive)
                 Failed = 5,         ///< Operation failed
                 System = 6          ///< Quarantine subsystem lifecycle or maintenance event
@@ -890,7 +891,7 @@ namespace ShadowStrike {
             // ============================================================================
 
             /** @name Management Operations
-             *  Methods for cleanup, export, import, and analysis submission.
+             *  Methods for cleanup, export and import.
              *  @{
              */
 
@@ -947,25 +948,6 @@ namespace ShadowStrike {
              */
             [[nodiscard]] int64_t ImportEntry(std::wstring_view importPath,
                               DatabaseError* err = nullptr);
-
-            /**
-             * @brief Prepares a quarantined file for cloud analysis submission.
-             * 
-             * @param entryId ID of the entry to submit.
-             * @param submissionEndpoint API endpoint URL for tracking.
-             * @param err Optional error output parameter.
-             * @return true if submission was prepared and status updated.
-             * 
-             * @details Validates entry state, creates export preparation,
-             * updates status to Pending, and logs audit event. Actual network
-             * transmission should be handled by ThreatIntel module integration.
-             * 
-             * @pre Entry must be in Active or Pending status
-             * @post Entry status changed to Pending with submission notes
-             */
-            [[nodiscard]] bool SubmitForAnalysis(int64_t entryId,
-                                 std::wstring_view submissionEndpoint,
-                                 DatabaseError* err = nullptr);
 
             /** @} */ // end of Management Operations
 

@@ -67,7 +67,6 @@
  * - Scan job management with pause/resume/cancel
  * - Real-time progress callbacks
  * - Detection event callbacks
- * - Cloud sample submission
  * - Sandbox integration
  * - SIEM integration (JSON/CEF logging)
  *
@@ -291,7 +290,6 @@ struct ScanContext {
     // Performance hints
     uint32_t maxThreads = 0;            ///< 0 = auto-detect
     bool useCache = true;
-    bool submitToCloud = false;
 };
 
 /**
@@ -587,7 +585,6 @@ struct EngineConfig {
     std::chrono::milliseconds maxScanTime{ 300000 };    // 5 minutes
 
     // Cloud integration
-    bool submitUnknownSamples = false;
     std::string cloudApiEndpoint;
     std::string cloudApiKey;
 
@@ -1323,22 +1320,6 @@ public:
     // ========================================================================
     // CLOUD INTEGRATION
     // ========================================================================
-
-    /**
-     * @brief Submit sample to cloud for analysis.
-     * @return Submission ID for tracking.
-     */
-    [[nodiscard]] std::string SubmitSampleToCloud(
-        const std::wstring& filePath,
-        const EngineResult& localResult
-    );
-
-    /**
-     * @brief Check cloud analysis result.
-     */
-    [[nodiscard]] std::optional<EngineResult> GetCloudResult(
-        const std::string& submissionId
-    );
 
     /**
      * @brief Query cloud reputation for hash.

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Guard: nothing reports a sample submission that it never sends (task 425).
+"""Guard: nothing reports a sample submission that it never sends (tasks 425, 446).
 
 QuarantineManager::SubmitSample sent nothing. It checked two settings that are off,
 invented a submission ID, marked the entry submitted, counted it and logged "queued";
 there was no queue, no network code and no consent model, so the quarantine record would
 have claimed an upload that never happened. It is gone, with the settings, the entry's
 flag and ID, the counter, the Submitted state and the request flag that only it used.
+Three siblings went the same way (446): ScanEngine::SubmitSampleToCloud, whose upload
+slept two seconds on a scan worker and whose GetCloudResult answered "CLEAN" from
+invented engines; QuarantineDB::SubmitForAnalysis, which marked an entry Pending and
+audited a submission; and FileReputation's four cloud sends, which returned true after
+logging "Queued". The audit action an export and a backup recorded, Submitted, is
+Exported.
 
 A function reports a submission when it names, stores, counts, returns, logs or audits
 one. This check fails on such a function unless it also calls a network transport, and
@@ -19,13 +25,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = "src/PhantomCore/Core/Engine/"
+DATABASE = "src/PhantomCore/Database/"
+FILESYSTEM = "src/PhantomCore/Core/FileSystem/"
 UNITS = {
     "QuarantineManager": (ENGINE + "QuarantineManager.hpp", ENGINE + "QuarantineManager.cpp"),
+    "QuarantineDB": (DATABASE + "QuarantineDB.hpp", DATABASE + "QuarantineDB.cpp"),
+    "ScanEngine": (ENGINE + "ScanEngine.hpp", ENGINE + "ScanEngine.cpp"),
+    "FileReputation": (FILESYSTEM + "FileReputation.hpp", FILESYSTEM + "FileReputation.cpp"),
 }
 # Functions the parser must find, so a parser that finds nothing cannot pass.
 KNOWN = {
     "QuarantineManager": ("QuarantineManager::PreserveEvidence", "QuarantineManager::RestoreFile",
                           "CreateForensics"),
+    "QuarantineDB": ("QuarantineDB::ExportEntry", "QuarantineDB::BackupQuarantine",
+                     "QuarantineDB::QuarantineActionToString"),
+    "ScanEngine": ("ScanEngine::QueryCloudReputation", "ScanEngine::CreateScanJob",
+                   "GetVerdictString"),
+    "FileReputation": ("CheckCloudConnectivity", "PerformCloudQuery",
+                       "FileReputation::IsCloudAvailable"),
 }
 
 # What reports a submission. A bare Submit is ThreadPool::Submit: a job, not a sample.

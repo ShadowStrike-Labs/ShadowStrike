@@ -23,7 +23,7 @@
  * - configuration presets and statistics reset behavior
  * - initialization guards and empty-path handling
  * - whitelist/blacklist verdicts through the public query surface
- * - certificate trust bookkeeping and offline cloud submission behavior
+ * - certificate trust bookkeeping and offline cloud availability
  * - callback notification for unknown files and cache facade semantics
  */
 
@@ -93,7 +93,6 @@ TEST(FileReputationValueTests, ConfigPresetsAndStatisticsResetReflectOperational
     EXPECT_EQ(defaults.defaultMode, QueryMode::CloudEnabled);
     EXPECT_EQ(offline.defaultMode, QueryMode::LocalOnly);
     EXPECT_EQ(offline.cloudTimeout, 0u);
-    EXPECT_FALSE(offline.submitUnknown);
     EXPECT_EQ(highSecurity.defaultMode, QueryMode::Comprehensive);
     EXPECT_EQ(highSecurity.cachePolicy, CachePolicy::CacheNegative);
     EXPECT_GT(highSecurity.malwareThreshold, defaults.malwareThreshold);
@@ -177,15 +176,11 @@ TEST_F(FileReputationTest, CertificateTrustBookkeepingReturnsExpectedTrustLevels
     EXPECT_EQ(reputation.GetCertificateTrust(untrustedThumbprint), TrustLevel::Untrusted);
 }
 
-TEST_F(FileReputationTest, OfflineModeDisablesCloudSubmissionEndpoints) {
+TEST_F(FileReputationTest, OfflineModeReportsTheCloudUnavailable) {
     auto& reputation = FileReputation::Instance();
     ASSERT_TRUE(reputation.Initialize(FileReputationConfig::CreateOffline()));
 
     EXPECT_FALSE(reputation.IsCloudAvailable());
-    EXPECT_FALSE(reputation.SubmitForAnalysis(L"C:\\does-not-matter.bin"));
-    EXPECT_FALSE(reputation.SubmitMetadata(L"C:\\does-not-matter.bin"));
-    EXPECT_FALSE(reputation.ReportFalsePositive(MakeHexHash('f'), "offline"));
-    EXPECT_FALSE(reputation.ReportFalseNegative(MakeHexHash('g'), "offline"));
 }
 
 TEST_F(FileReputationTest, CheckFileRejectsEmptyPathBeforeHashing) {

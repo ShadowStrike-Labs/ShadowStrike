@@ -2002,7 +2002,7 @@ namespace ShadowStrike {
          * @return true if extraction succeeded, false otherwise.
          * 
          * @details Decrypts and decompresses the quarantined file without
-         * restoring it to disk. Useful for analysis or submission.
+         * restoring it to disk. Useful for analysis.
          */
         bool QuarantineDB::ExtractFileData(int64_t entryId,
                                           std::vector<uint8_t>& outData,
@@ -3869,7 +3869,7 @@ namespace ShadowStrike {
                 case QuarantineAction::Quarantined: return L"Quarantined";
                 case QuarantineAction::Restored: return L"Restored";
                 case QuarantineAction::Deleted: return L"Deleted";
-                case QuarantineAction::Submitted: return L"Submitted";
+                case QuarantineAction::Exported: return L"Exported";
                 case QuarantineAction::Whitelisted: return L"Whitelisted";
                 case QuarantineAction::Failed: return L"Failed";
                 case QuarantineAction::System: return L"System";
@@ -4227,7 +4227,7 @@ namespace ShadowStrike {
             }
 
             // Log audit event
-            logAuditEvent(QuarantineAction::Submitted, entryId, 
+            logAuditEvent(QuarantineAction::Exported, entryId, 
                          L"Entry exported to: " + std::wstring(exportPath));
 
             SS_LOG_INFO(L"QuarantineDB", L"Entry exported successfully: %lld", entryId);
@@ -4354,110 +4354,6 @@ namespace ShadowStrike {
             return entryId;
         }
 
-
-		// ============================================================================
-        //                    ANALYSIS SUBMISSION
-        // ============================================================================
-
-        /**
-         * @brief Submits a quarantined file for cloud analysis.
-         * 
-         * @param entryId Entry ID to submit.
-         * @param submissionEndpoint API endpoint for submission.
-         * @param err Optional error output parameter.
-         * @return true if submission was prepared and entry status updated.
-         * 
-         * @details Current Implementation:
-         * 1. Validates entry exists and is active
-         * 2. Exports entry data to temporary JSON file
-         * 3. Updates entry status to Pending
-         * 4. Logs audit event for compliance
-         * 5. Cleans up temporary export file
-         * 
-         * @note Network submission requires separate ThreatIntel module integration.
-         *       This method prepares the submission and updates tracking status.
-         *       Actual network transmission should be handled by:
-         *       - ThreatIntelDatabase::SubmitSample() for cloud analysis
-         *       - Async job queue for background processing
-         * 
-         * Future Enhancement:
-         * @code{.cpp}
-         * // Example integration with ThreatIntel module:
-         * auto& threatIntel = ThreatIntel::ThreatIntelDatabase::Instance();
-         * std::future<bool> result = threatIntel.SubmitSampleAsync(
-         *     entryId, fileData, submissionEndpoint);
-         * @endcode
-         */
-        bool QuarantineDB::SubmitForAnalysis(int64_t entryId, std::wstring_view submissionEndpoint,
-            DatabaseError* err)
-        {
-            SS_LOG_INFO(L"QuarantineDB", L"Preparing entry %lld for analysis submission to: %ls", 
-                       entryId, std::wstring(submissionEndpoint).c_str());
-
-            // Validate entry exists
-            auto entryOpt = GetEntry(entryId, err);
-            if (!entryOpt) {
-                SS_LOG_ERROR(L"QuarantineDB", L"Entry %lld not found for submission", entryId);
-                return false;
-            }
-
-            QuarantineEntry entry = *entryOpt;
-            
-            // Validate entry is in a submittable state
-            if (entry.status != QuarantineStatus::Active && 
-                entry.status != QuarantineStatus::Pending) {
-                if (err) {
-                    err->sqliteCode = SQLITE_CONSTRAINT;
-                    err->message = L"Entry is not in a submittable state (must be Active or Pending)";
-                }
-                SS_LOG_WARN(L"QuarantineDB", L"Entry %lld cannot be submitted, status: %ls",
-                    entryId, QuarantineStatusToString(entry.status).c_str());
-                return false;
-            }
-
-            // Create temporary export for submission preparation
-            std::wstring tempPath = m_config.quarantineBasePath + L"\\submission_prep_" + 
-                                   std::to_wstring(entryId) + L"_" +
-                                   std::to_wstring(std::chrono::system_clock::now().time_since_epoch().count()) +
-                                   L".json";
-
-            if (!ExportEntry(entryId, tempPath, true, err)) {
-                SS_LOG_ERROR(L"QuarantineDB", L"Failed to prepare export for entry %lld", entryId);
-                return false;
-            }
-
-            // Update entry status to track submission
-            entry.status = QuarantineStatus::Pending;
-            std::wstring timestampStr = ToWide(timePointToString(std::chrono::system_clock::now()));
-            entry.notes += L"\n[Submission prepared at: " + timestampStr + 
-                          L", Endpoint: " + std::wstring(submissionEndpoint) + L"]";
-            entry.lastAccessTime = std::chrono::system_clock::now();
-
-            if (!dbUpdateEntry(entry, err)) {
-                SS_LOG_WARN(L"QuarantineDB", L"Failed to update entry status after submission prep");
-            }
-
-            // Log audit event for compliance tracking
-            logAuditEvent(QuarantineAction::Submitted, entryId, 
-                         L"Submission prepared for endpoint: " + std::wstring(submissionEndpoint));
-
-            // Clean up temporary preparation file
-            Utils::FileUtils::Error fileErr;
-            if (Utils::FileUtils::RemoveFile(tempPath, &fileErr)) {
-                SS_LOG_DEBUG(L"QuarantineDB", L"Submission preparation file cleaned up: %ls", tempPath.c_str());
-            } else {
-                SS_LOG_DEBUG(L"QuarantineDB", L"Note: Submission preparation file retained for review: %ls", 
-                    tempPath.c_str());
-            }
-
-            SS_LOG_INFO(L"QuarantineDB", L"Entry %lld prepared for analysis submission", entryId);
-            
-            // NOTE: Actual network submission should be performed by the calling code
-            // using ThreatIntel module or dedicated submission service. This method
-            // handles the quarantine-side preparation and status tracking only.
-
-            return true;
-        }
 
 		// ============================================================================
         //                    REPORTING OPERATIONS
@@ -4882,7 +4778,7 @@ namespace ShadowStrike {
             }
 
             // Log audit event
-            logAuditEvent(QuarantineAction::Submitted, 0, 
+            logAuditEvent(QuarantineAction::Exported, 0, 
                          L"Backup created: " + std::wstring(backupPath) + 
                          L" (" + std::to_wstring(successCount) + L" entries)");
 
