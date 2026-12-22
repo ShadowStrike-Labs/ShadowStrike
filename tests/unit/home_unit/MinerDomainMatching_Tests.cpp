@@ -148,6 +148,12 @@ TEST(MinerDomainMatching, SitesThatMerelyEmbeddedAMinerAreNoLongerDomainBlocked)
     EXPECT_FALSE(IsKnownMiningDomain("kiwifarms.net"));
     EXPECT_FALSE(IsKnownMiningDomain("vidoza.net"));
     EXPECT_FALSE(IsKnownMiningDomain("joyreactor.cc"));
+    // kisshentai.net is a streaming site that served its own copy of the Coinhive script;
+    // its infrastructure neighbours in the list stay blocked.
+    EXPECT_FALSE(IsKnownMiningDomain("kisshentai.net"));
+    EXPECT_FALSE(IsKnownMiningDomain("www.kisshentai.net"));
+    EXPECT_TRUE(IsKnownMiningDomain("coinblind.com"));
+    EXPECT_TRUE(IsKnownMiningDomain("coin-have.com"));
     EXPECT_FALSE(IsKnownMiningDomain("bitcoincore.io"));
     EXPECT_FALSE(IsKnownMiningDomain("cookiescript.info"));
     // gus.host was removed after verification (task 311): it resolves to GitHub Pages

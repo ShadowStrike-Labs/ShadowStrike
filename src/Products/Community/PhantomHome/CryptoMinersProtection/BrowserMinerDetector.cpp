@@ -609,9 +609,12 @@ constexpr std::array<uint8_t, 4> WASM_MAGIC = {0x00, 0x61, 0x73, 0x6D};
 // domain blocks nothing). Task 311 removed the entries that were SITES WHICH ONCE
 // EMBEDDED a miner (kiwifarms.net, joyreactor.cc, kickass.cd, vidoza.net,
 // miner.pr0gramm.com, okestream.com, streamfe.com, dmdamedia.hu, pazanchik.com,
-// hallaert.online) because those are still-live ordinary sites and a domain block is a
-// false positive on every visit - an embedded miner is caught by this module's script
-// and WASM analysis instead, which detects the miner rather than remembering the host.
+// hallaert.online, kisshentai.net) because those are still-live ordinary sites and a
+// domain block is a false positive on every visit - an embedded miner is caught by this
+// module's script and WASM analysis instead, which detects the miner rather than
+// remembering the host. kisshentai.net is a streaming site of the KissAnime family; the
+// public NoCoin blacklist names it only by the Coinhive copy it served
+// (/Content/js/c-hive.js), the form that list gives kiwifarms.net and kickass.cd too.
 // Also removed bitcoincore.io (the legitimate Bitcoin Core project) and
 // cookiescript.info (a cookie-consent CDN, an injection victim not an operator).
 // Verified before beta (task 311): rocks.io (maltiverse: CryptoMining hostname) and
@@ -623,7 +626,7 @@ constexpr std::array<uint8_t, 4> WASM_MAGIC = {0x00, 0x61, 0x73, 0x6D};
 constexpr auto KNOWN_MINING_DOMAINS = std::to_array<std::string_view>({
     "coinhive.com", "coin-hive.com", "authedmine.com", "cryptoloot.pro",
     "crypto-loot.com", "webminepool.com", "webminepool.tk", "jsecoin.com",
-    "coinblind.com", "coin-have.com", "kisshentai.net",
+    "coinblind.com", "coin-have.com",
     "monerominer.rocks", "ppoi.org", "minero.cc", "freecontent.stream",
     "hemnes.win", "cloudcoins.co", "2giga.link", "ad-miner.com",
     "afminer.com", "beatingheart.pro", "bmst.pw", "cnt.statistic.date",
