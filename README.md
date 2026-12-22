@@ -394,7 +394,7 @@ All three tiers share the same kernel sensor, detection engines, AI models, and 
 
 **Quick build (user-mode only):**
 ```powershell
-MSBuild.exe ShadowStrike.sln /p:Configuration=Release /p:Platform=x64 /t:ShadowStrike /m
+MSBuild.exe ShadowStrike.sln /p:Configuration=Release /p:Platform=x64 /t:ShadowStrikePhantomService /m
 ```
 
 **Full build (includes kernel driver — requires WDK):**

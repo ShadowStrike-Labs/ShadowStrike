@@ -6237,11 +6237,11 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
     Scoped deliberately:
       * the source-existence rule covers every user-mode project, because a listed
         file that is absent is unambiguously wrong wherever it appears;
-      * the object-path rule now covers PhantomHomeModules AND ShadowStrike.  It was
-        PhantomHome-only until task 197, because ShadowStrike carried nine same-named
-        pairs with no ObjectFileName, and a guard that cannot pass is a guard nobody
-        keeps.  ShadowStrike measured MSB8027 x9 plus MSB8028 x1 before that fix and
-        0 Warning(s) after, so the rule holds for both and is asserted for both.
+      * the object-path rule covers PhantomHomeModules.  From task 197 it also covered
+        ShadowStrike.vcxproj (MSB8027 x9 plus MSB8028 x1 before that fix, 0 Warning(s)
+        after) until task 343 retired that project.  PhantomCoreLib, PhantomTests and
+        the Service name each same-named source's object file per item, which this
+        definition-level rule does not read, so they are not listed.
 
     PhantomEDR and PhantomXDR are deliberately absent from the project list.  Both
     still name an uninstalled toolset so they cannot be evaluated at all (task 202),
@@ -6266,7 +6266,6 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
 
     _USER_MODE_PROJECTS = (
         "PhantomHomeModules.vcxproj",
-        "ShadowStrike.vcxproj",
         "PhantomCoreLib.vcxproj",
         "PhantomTests.vcxproj",
         "ShadowStrikePhantomService.vcxproj",
@@ -6279,8 +6278,8 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
     _INSTALLED_USER_MODE_TOOLSETS = ("v143",)
 
     # ---------------------------------------------------------------------------
-    # Two project-file defects that are now ABSENT from the two in-scope projects
-    # and still PRESENT in the two that are not.  Both are expressed as SHRINK-ONLY
+    # Two project-file defects that are now ABSENT from the in-scope project and
+    # still PRESENT in the two that are not.  Both are expressed as SHRINK-ONLY
     # ceilings rather than equalities, for a reason worth stating: an equality
     # guard over the whole tree would be red on arrival, and a guard that cannot
     # pass is a guard nobody keeps (the same reasoning that scopes the object-path
@@ -6303,7 +6302,6 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
     # control - it can only ever start being wrong, never start being useful.
     _ABSOLUTE_TOOLCHAIN_PATH_CEILING = {
         "PhantomHomeModules.vcxproj": 0,
-        "ShadowStrike.vcxproj": 0,
         "PhantomEDR.vcxproj": 2,
         "PhantomXDR.vcxproj": 2,
     }
@@ -6318,7 +6316,6 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
     # pair is what makes this a measured typo rather than a style judgement.
     _BROKEN_PCH_OUTPUT_NAME_CEILING = {
         "PhantomHomeModules.vcxproj": 0,
-        "ShadowStrike.vcxproj": 0,
         "PhantomEDR.vcxproj": 2,
         "PhantomXDR.vcxproj": 2,
     }
@@ -6360,10 +6357,10 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
         )
         self.assertGreater(
             total,
-            1200,
+            900,
             msg=(
-                "expected the six user-mode projects to list >1200 sources, walked "
-                f"{total} ({per_project})"
+                f"expected the {len(per_project)} user-mode projects to list >900 "
+                f"sources (948 at task 343), walked {total} ({per_project})"
             ),
         )
         self.assertEqual(
@@ -6447,7 +6444,6 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
     # asserting this rule there would measure a stale file list.
     _OBJECT_PATH_RULE_PROJECTS = {
         "PhantomHomeModules.vcxproj": 50,
-        "ShadowStrike.vcxproj": 400,
     }
 
     def test_every_in_scope_project_gives_every_object_file_a_distinct_path(self) -> None:
@@ -6583,12 +6579,14 @@ class ProductProjectBuildabilityContractTests(unittest.TestCase):
             name for name, ceiling in self._ABSOLUTE_TOOLCHAIN_PATH_CEILING.items()
             if ceiling == 0
         )
+        # One project since task 343 retired ShadowStrike.vcxproj, the other one
+        # this defect had been removed from.
         self.assertGreaterEqual(
             len(at_zero),
-            2,
+            1,
             msg=(
-                f"only {len(at_zero)} project(s) are required to be at zero; the "
-                "anti-deletion check below would cover almost nothing"
+                "no project is required to be at zero, so the anti-deletion "
+                "check below would cover nothing"
             ),
         )
         for project in at_zero:
@@ -7466,7 +7464,8 @@ class ShippedBinaryIdentityContractTests(unittest.TestCase):
 
     # Outputs of projects that exist to build, analyse or test the tree.  None is a
     # product and none may appear in installer authoring.  PhantomHome.exe is listed
-    # deliberately: the pre-rename name must not come back either.
+    # deliberately: the pre-rename name must not come back either.  So is
+    # ShadowStrike.exe, the output of the aggregate test runner retired by task 343.
     _NOT_SHIPPED = (
         "PhantomHomeModules.exe",
         "PhantomHome.exe",
@@ -29276,10 +29275,11 @@ class PrecompiledHeaderIsIncludedWhereUsedTests(unittest.TestCase):
     ShadowStrike.vcxproj set PrecompiledHeader=Use project-wide and listed 170 sources that never
     include pch.h - every PhantomDisassembler and PhantomEmulator file among them - so each failed
     with C1010. PhantomCoreLib gives the same files NotUsing, which is why only one project broke.
+    Task 343 retired that project; the rule holds for the projects that remain.
     """
 
-    PROJECTS = ("ShadowStrike.vcxproj", "PhantomCoreLib.vcxproj", "PhantomTests.vcxproj",
-                "PhantomHomeModules.vcxproj", "ShadowStrikePhantomService.vcxproj")
+    PROJECTS = ("PhantomCoreLib.vcxproj", "PhantomTests.vcxproj", "PhantomHomeModules.vcxproj",
+                "ShadowStrikePhantomService.vcxproj")
 
     @staticmethod
     def _first_include(path):
@@ -29308,16 +29308,7 @@ class PrecompiledHeaderIsIncludedWhereUsedTests(unittest.TestCase):
                     offenders.append(inc)
             with self.subTest(project=name):
                 self.assertEqual([], offenders[:10], f"{len(offenders)} sources use {header} without including it")
-        self.assertGreater(checked, 900, "the walk proved nothing")   # 935 measured
-
-    def test_the_disassembler_and_emulator_resolve_their_includes(self):
-        text = (ROOT / "ShadowStrike.vcxproj").read_text(encoding="utf-8-sig")
-        dirs = re.findall(r"<AdditionalIncludeDirectories>([^<]+)</AdditionalIncludeDirectories>", text)
-        self.assertTrue(dirs)
-        for d in dirs:
-            entries = d.split(";")
-            self.assertIn("$(ProjectDir)", entries, "PhantomDisassembler/... resolves from the root")
-            self.assertIn("$(ProjectDir)PhantomEmulator", entries)
+        self.assertGreater(checked, 400, "the walk proved nothing")   # 433 measured
 
 
 class IpClassificationHasOneDefinitionTests(unittest.TestCase):

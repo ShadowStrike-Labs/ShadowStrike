@@ -141,17 +141,7 @@ jobs:
                   /p:PlatformToolset=v143
 
               # -----------------------------------------------------------
-              # Phase 5: ShadowStrike main engine executable
-              # -----------------------------------------------------------
-              Write-Host "=== Building ShadowStrike (main engine) ==="
-              cov-build --dir cov-int msbuild `
-                  ShadowStrike.vcxproj `
-                  /t:Rebuild `
-                  /p:Configuration=Debug /p:Platform=x64 `
-                  /p:PlatformToolset=v143
-
-              # -----------------------------------------------------------
-              # Phase 6: PhantomEDR and PhantomXDR modules
+              # Phase 5: PhantomEDR and PhantomXDR modules
               # -----------------------------------------------------------
               Write-Host "=== Building PhantomEDR ==="
               cov-build --dir cov-int msbuild `
