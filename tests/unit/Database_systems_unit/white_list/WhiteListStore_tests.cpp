@@ -559,6 +559,69 @@ TEST_F(WhitelistStoreTest, PurgeExpired_AfterACachedHitIncludingExpired_IsNotFou
         << "the purged hash is served from the cache";
 }
 
+TEST_F(WhitelistStoreTest, IsHashWhitelisted_DisabledEntryCachedIncludingDisabled_IsNotFoundByDefault) {
+    // A lookup that includes disabled entries finds this one and caches it; a
+    // default lookup of the same hash must not be served that allow.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("disabled_after_add");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    const auto added = store->IsHashWhitelisted(hash);
+    ASSERT_TRUE(added.found);
+    ASSERT_TRUE(store->UpdateEntryFlags(added.entryId, WhitelistFlags::None).IsSuccess());
+    QueryOptions includeDisabled;
+    includeDisabled.includeDisabled = true;
+    ASSERT_TRUE(store->IsHashWhitelisted(hash, includeDisabled).found);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash, includeDisabled).cacheHit);
+
+    EXPECT_FALSE(store->IsHashWhitelisted(hash).found)
+        << "a disabled entry cached for a lookup that includes disabled entries allows the file";
+}
+
+TEST_F(WhitelistStoreTest, IsHashWhitelisted_EachOptionThatChangesTheAnswer_KeysTheCache) {
+    // A result is served only to a lookup with the same answer-deciding
+    // options, in both directions.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    QueryOptions includeExpired;
+    includeExpired.includeExpired = true;
+    QueryOptions includeDisabled;
+    includeDisabled.includeDisabled = true;
+    QueryOptions withoutBloomFilter;
+    withoutBloomFilter.useBloomFilter = false;
+    const std::pair<const char*, QueryOptions> cases[] = {
+        {"includeExpired", includeExpired},
+        {"includeDisabled", includeDisabled},
+        {"useBloomFilter = false", withoutBloomFilter},
+    };
+    for (const auto& [name, options] : cases) {
+        SCOPED_TRACE(name);
+        const HashValue hash = CreateHash(std::string("keyed_by_") + name);
+        ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+        ASSERT_FALSE(store->IsHashWhitelisted(hash).cacheHit);
+        ASSERT_TRUE(store->IsHashWhitelisted(hash).cacheHit);
+
+        EXPECT_FALSE(store->IsHashWhitelisted(hash, options).cacheHit)
+            << "served the result a default lookup cached";
+        ASSERT_TRUE(store->IsHashWhitelisted(hash, options).cacheHit);
+        EXPECT_FALSE(store->IsHashWhitelisted(hash).cacheHit)
+            << "a default lookup is served the result cached under other options";
+    }
+}
+
+TEST_F(WhitelistStoreTest, SetBloomFilterEnabled_False_ABloomFilteredResultIsNotServed) {
+    // With the bloom filter off a lookup answers from the index: the negative
+    // the filter gave while it was on must not be served instead.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("filtered_before_disable");
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).bloomFilterChecked);
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).cacheHit);
+
+    store->SetBloomFilterEnabled(false);
+
+    const auto result = store->IsHashWhitelisted(hash);
+    EXPECT_FALSE(result.found);
+    EXPECT_FALSE(result.bloomFilterChecked) << "the bloom filter's negative is served after it was disabled";
+}
+
 // ============================================================================
 // PATH OPERATIONS TESTS
 // ============================================================================

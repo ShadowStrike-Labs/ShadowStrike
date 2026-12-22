@@ -194,6 +194,26 @@ void RetireUnindexedEntry(WhitelistEntry* entry) noexcept {
     SecureZeroMemory(entry->hashData.data(), entry->hashData.size());
 }
 
+/**
+ * @brief The inputs besides the store's contents that decide what a hash lookup
+ *        answers, as the query cache key's options (CacheEntry::answerOptions)
+ *
+ * The contents are versioned by the cache generation; these must match too, or
+ * a result computed under some options would be served under others. A lookup
+ * that includes disabled entries finds what a default lookup must not, one that
+ * includes expired entries finds them past their expiry, and one that does not
+ * consult the bloom filter must not be given that filter's negative. The other
+ * QueryOptions do not change the answer: hash lookups do not read timeoutMs,
+ * useCache decides whether the cache is used at all, logLookup only whether the
+ * match callback runs, and caseSensitive applies to paths.
+ */
+[[nodiscard]] constexpr uint8_t HashAnswerOptions(const QueryOptions& options,
+                                                  bool consultsBloomFilter) noexcept {
+    return static_cast<uint8_t>((options.includeExpired ? 0x01u : 0u) |
+                                (options.includeDisabled ? 0x02u : 0u) |
+                                (consultsBloomFilter ? 0x04u : 0u));
+}
+
 } // anonymous namespace
 
 
@@ -1135,9 +1155,14 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     // under it (see m_cacheGeneration).
     const uint64_t cacheGeneration = m_cacheGeneration.load(std::memory_order_acquire);
     
+    // Read once: the bloom filter step and the cache key must agree on it.
+    const bool consultBloomFilter = options.useBloomFilter &&
+        m_bloomFilterEnabled.load(std::memory_order_acquire) && m_hashBloomFilter;
+    const uint8_t answerOptions = HashAnswerOptions(options, consultBloomFilter);
+    
     // Step 1: Query cache check
     if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-        auto cached = GetFromCache(hash, cacheGeneration);
+        auto cached = GetFromCache(hash, answerOptions, cacheGeneration);
         if (cached.has_value()) {
             // IMPORTANT: Re-validate expiration even for cached results
             // Cache may have been populated before entry expired
@@ -1170,7 +1195,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     }
     
     // Step 2: Bloom filter pre-check
-    if (options.useBloomFilter && m_bloomFilterEnabled.load(std::memory_order_acquire) && m_hashBloomFilter) {
+    if (consultBloomFilter) {
         result.bloomFilterChecked = true;
         
         if (!m_hashBloomFilter->MightContain(hash)) {
@@ -1183,7 +1208,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
             
             // Cache negative result
             if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-                AddToCache(hash, CachedLookup::Of(result), cacheGeneration);
+                AddToCache(hash, answerOptions, CachedLookup::Of(result), cacheGeneration);
             }
             
             return result;
@@ -1206,7 +1231,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
         
         // Cache negative result
         if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-            AddToCache(hash, CachedLookup::Of(result), cacheGeneration);
+            AddToCache(hash, answerOptions, CachedLookup::Of(result), cacheGeneration);
         }
         
         return result;
@@ -1284,7 +1309,8 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     
     // Cache positive result
     if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-        AddToCache(hash, CachedLookup::Of(result, entry->descriptionOffset, entry->descriptionLength),
+        AddToCache(hash, answerOptions,
+                   CachedLookup::Of(result, entry->descriptionOffset, entry->descriptionLength),
                    cacheGeneration);
     }
     
@@ -5905,7 +5931,8 @@ uint64_t WhitelistStore::GetEntryCount() const noexcept {
 // CACHE MANAGEMENT (Internal)
 // ============================================================================
 
-std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, uint64_t generation) const noexcept {
+std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, uint8_t answerOptions,
+                                                         uint64_t generation) const noexcept {
     /*
      * ========================================================================
      * CACHE LOOKUP WITH SEQLOCK
@@ -5949,8 +5976,10 @@ std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, 
     
     // Check if this entry holds our hash, cached in the generation this lookup
     // loaded: one from an earlier generation may predate a mutation that
-    // changed the answer.
-    if (entry.generation != generation || !(entry.hash == hash)) {
+    // changed the answer. It must also have been computed under the same
+    // answer-deciding options (HashAnswerOptions).
+    if (entry.generation != generation || entry.answerOptions != answerOptions ||
+        !(entry.hash == hash)) {
         return std::nullopt;
     }
     
@@ -5975,7 +6004,7 @@ std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, 
     return std::nullopt;
 }
 
-void WhitelistStore::AddToCache(const HashValue& hash, const CachedLookup& result,
+void WhitelistStore::AddToCache(const HashValue& hash, uint8_t answerOptions, const CachedLookup& result,
                                 uint64_t generation) const noexcept {
     /*
      * ========================================================================
@@ -6025,6 +6054,7 @@ void WhitelistStore::AddToCache(const HashValue& hash, const CachedLookup& resul
     
     // Update entry data
     entry.hash = hash;
+    entry.answerOptions = answerOptions;
     entry.result = result;
     entry.generation = generation;
     
@@ -6326,6 +6356,7 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
         for (auto& entry : m_queryCache) {
             entry.seqlock.store(0, std::memory_order_relaxed);
             entry.hash = HashValue{};
+            entry.answerOptions = 0;
             entry.result = CachedLookup{};
             entry.accessTime = 0;
             entry.generation = 0;

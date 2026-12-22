@@ -1414,6 +1414,10 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     /// @brief Cached hash value
     HashValue hash{};
     
+    /// @brief The lookup options the result was computed under (HashAnswerOptions
+    ///        in WhiteListStore.cpp); with the hash, the key GetFromCache matches
+    uint8_t answerOptions{0};
+    
     /// @brief Cached lookup result, without its description (see CachedLookup)
     CachedLookup result{};
     
@@ -1439,6 +1443,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     CacheEntry(const CacheEntry& other) noexcept
         : seqlock(0)  // Reset seqlock - new entry starts fresh
         , hash(other.hash)
+        , answerOptions(other.answerOptions)
         , result(other.result)
         , accessTime(other.accessTime)
         , generation(other.generation) {
@@ -1448,6 +1453,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     CacheEntry(CacheEntry&& other) noexcept
         : seqlock(0)  // Reset seqlock - new entry starts fresh
         , hash(std::move(other.hash))
+        , answerOptions(other.answerOptions)
         , result(std::move(other.result))
         , accessTime(other.accessTime)
         , generation(other.generation) {
@@ -1461,6 +1467,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
             // Wait for current write to complete, then start new write
             BeginWrite();
             hash = other.hash;
+            answerOptions = other.answerOptions;
             result = other.result;
             accessTime = other.accessTime;
             generation = other.generation;
@@ -1474,6 +1481,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
         if (this != &other) {
             BeginWrite();
             hash = std::move(other.hash);
+            answerOptions = other.answerOptions;
             result = std::move(other.result);
             accessTime = other.accessTime;
             generation = other.generation;
@@ -1549,6 +1557,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     void Reset() noexcept {
         BeginWrite();
         hash = HashValue{};
+        answerOptions = 0;
         result = CachedLookup{};
         accessTime = 0;
         generation = 0;
@@ -1563,6 +1572,7 @@ static_assert(sizeof(CacheEntry) <= 4 * ShadowStrike::Whitelist::CACHE_LINE_SIZE
 // GetFromCache reads these members while AddToCache may be writing them, and
 // the SeqLock only discards a torn copy after it was made.
 static_assert(std::is_trivially_copyable_v<decltype(CacheEntry::hash)> &&
+              std::is_trivially_copyable_v<decltype(CacheEntry::answerOptions)> &&
               std::is_trivially_copyable_v<decltype(CacheEntry::result)> &&
               std::is_trivially_copyable_v<decltype(CacheEntry::generation)>,
     "every CacheEntry member read under the SeqLock must be safe to copy in any state");
@@ -2081,13 +2091,17 @@ private:
     /// @brief Initialize indices after loading
     [[nodiscard]] StoreError InitializeIndices() noexcept;
     
-    /// @brief Lookup in query cache (SeqLock read); a result cached in another
-    ///        generation than @p generation, the one the lookup loaded, is a miss
-    [[nodiscard]] std::optional<CachedLookup> GetFromCache(const HashValue& hash, uint64_t generation) const noexcept;
+    /// @brief Lookup in query cache (SeqLock read); a result cached under other
+    ///        @p answerOptions, or in another generation than @p generation, the
+    ///        one the lookup loaded, is a miss
+    [[nodiscard]] std::optional<CachedLookup> GetFromCache(const HashValue& hash, uint8_t answerOptions,
+                                                           uint64_t generation) const noexcept;
     
-    /// @brief Add result to cache, unless the generation has moved on from
-    ///        @p generation, the one the lookup loaded before reading the indices
-    void AddToCache(const HashValue& hash, const CachedLookup& result, uint64_t generation) const noexcept;
+    /// @brief Add result to cache under @p hash and @p answerOptions, unless the
+    ///        generation has moved on from @p generation, the one the lookup
+    ///        loaded before reading the indices
+    void AddToCache(const HashValue& hash, uint8_t answerOptions, const CachedLookup& result,
+                    uint64_t generation) const noexcept;
 
     /// @brief The description at @p offset and @p length (bytes) in the string
     ///        pool, as UTF-8; empty when there is none or it cannot be read
