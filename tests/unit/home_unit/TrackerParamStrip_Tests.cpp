@@ -156,5 +156,29 @@ TEST_F(TrackerParamStripTest, RefIsPreservedBecauseSomeSitesNeedItFunctionally) 
         << "'ref_src' must still be stripped";
 }
 
+TEST_F(TrackerParamStripTest, RefSurvivesWhileTheUtmParametersAroundItAreStripped) {
+    // task 279, decided: 'ref' stays out of the default set. The case above holds it alone; this
+    // one holds it among every utm_* tag, the shape of a shared link to a branch, so the
+    // functional parameter is kept and each tracking one is removed in the same rewrite.
+    EXPECT_EQ("https://git.example.com/repo/tree?ref=main",
+              Strip("https://git.example.com/repo/tree?utm_source=a&ref=main&utm_medium=b"
+                    "&utm_campaign=c&utm_term=d&utm_content=e&utm_id=f&utm_cid=g"))
+        << "'ref' was stripped, or a utm_* tag survived next to it";
+}
+
+TEST_F(TrackerParamStripTest, EveryDefaultTrackingParameterIsStripped) {
+    // Named here rather than read from DEFAULT_STRIP_PARAMS, so dropping a real tracker from the
+    // list fails this case instead of shrinking it. 'ref' is the one entry taken out (task 279).
+    for (const char* param : {"utm_source", "utm_medium", "utm_campaign", "utm_term",
+                              "utm_content", "utm_id", "utm_cid", "fbclid", "gclid", "gclsrc",
+                              "dclid", "zanpid", "msclkid", "_ga", "_gl", "mc_cid", "mc_eid",
+                              "yclid", "wickedid", "igshid", "twclid", "ttclid", "li_fat_id",
+                              "ref_src"}) {
+        EXPECT_EQ("https://example.com/page?q=1",
+                  Strip(std::string("https://example.com/page?q=1&") + param + "=x"))
+            << param << " is no longer stripped";
+    }
+}
+
 }  // namespace
 }  // namespace ShadowStrike::WebBrowser::Test
