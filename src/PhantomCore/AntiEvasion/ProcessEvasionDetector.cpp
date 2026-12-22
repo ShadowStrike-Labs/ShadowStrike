@@ -49,6 +49,8 @@
 #include <queue>
 #include <sstream>
 #include <format>
+#include <charconv>
+#include <cstring>
 
 // ============================================================================
 // WINDOWS SDK INCLUDES
@@ -147,6 +149,18 @@ namespace ShadowStrike::AntiEvasion {
 
         /// Instructions looked at for the jump of a forwarding stub (hot-patch preamble included)
         constexpr int STUB_WALK_INSTRUCTIONS = 6;
+
+        /// Forwarders followed from one import, API-set contracts included (task 421)
+        constexpr int MAX_FORWARDER_HOPS = 8;
+
+        /// Main-image import tables kept, and API-set resolutions (task 421)
+        constexpr size_t MAX_IMPORT_TABLES = 64;
+        constexpr size_t MAX_API_SET_RESOLUTIONS = 4096;
+
+        /// Bounds on an export table read from a target (task 421)
+        constexpr uint32_t MAX_EXPORT_DIRECTORY_BYTES = 16u * 1024u * 1024u;
+        constexpr uint32_t MAX_EXPORTED_FUNCTIONS = 65536;
+        constexpr size_t MAX_EXPORT_NAME_BYTES = 512;
 
         /// Module files kept as comparison references (ntdll and kernel32, both architectures)
         constexpr size_t MAX_MODULE_REFERENCES = 16;
@@ -449,6 +463,28 @@ namespace ShadowStrike::AntiEvasion {
         mutable std::unordered_map<std::wstring, std::shared_ptr<const ModuleReference>> m_moduleReferences;
         mutable std::unordered_map<std::string, std::wstring> m_stubHosts;
 
+        /// The import table of a main image, from its file (task 421)
+        struct ImportTable {
+            struct Import {
+                std::string dll;              ///< As the image names it
+                std::string function;         ///< Empty when imported by ordinal
+                uint32_t ordinal = 0;
+                bool byOrdinal = false;
+                uint32_t slotRva = 0;
+                uint64_t fileValue = 0;       ///< The slot as the file holds it, before binding
+            };
+            ImageIdentity identity;
+            std::vector<Import> imports;
+            std::vector<std::wstring> dllNames;   ///< The DLLs the image names, lower case
+        };
+
+        /// Main-image import tables by file path and architecture, the API-set schema and
+        /// its resolutions by contract and importer; under m_referenceMutex (task 421)
+        mutable std::unordered_map<std::wstring, std::shared_ptr<const ImportTable>> m_importTables;
+        mutable std::vector<uint8_t> m_apiSetSchema;
+        mutable bool m_apiSetSchemaLoaded = false;
+        mutable std::unordered_map<std::wstring, std::optional<std::wstring>> m_apiSetHosts;
+
         /// The last SeDebugPrivilege sample of each process, keyed by pid and checked against
         /// the process creation time, so an enablement between two analyses of one process
         /// is told apart from the state it was created with (task 418)
@@ -543,7 +579,10 @@ namespace ShadowStrike::AntiEvasion {
         void DetectInlineHooks(HANDLE hProcess, bool is64Bit, InlineHookScan& out) const noexcept;
         [[nodiscard]] std::shared_ptr<const ModuleReference> GetModuleReference(const std::wstring& path, bool is64Bit) const noexcept;
         [[nodiscard]] std::wstring ResolveStubHost(const std::string& importedFrom) const noexcept;
-        [[nodiscard]] bool DetectIATHooks(HANDLE hProcess, const std::wstring& modulePath, std::vector<std::wstring>& hookedImports) const noexcept;
+        // Import-slot detection: the main image's slots against the exports they bind to (task 421)
+        void DetectIATHooks(HANDLE hProcess, bool is64Bit, ImportSlotScan& out) const noexcept;
+        [[nodiscard]] std::shared_ptr<const ImportTable> GetImportTable(const std::wstring& path, bool is64Bit) const noexcept;
+        [[nodiscard]] std::optional<std::wstring> ApiSetHost(const std::wstring& contract, const std::wstring& importer) const noexcept;
 
         // Anti-debug detection using PhantomDisassembler
         [[nodiscard]] bool DetectAntiDebugInstructions(HANDLE hProcess, const std::wstring& modulePath, std::vector<std::wstring>& techniques) const noexcept;
@@ -2344,107 +2383,538 @@ namespace ShadowStrike::AntiEvasion {
         }
     }
 
-    bool ProcessEvasionDetector::Impl::DetectIATHooks(
-        HANDLE hProcess,
-        const std::wstring& modulePath,
-        std::vector<std::wstring>& hookedImports
-    ) const noexcept {
+    // ========================================================================
+    // IMPL: IMPORT-SLOT DETECTION (task 421)
+    // ========================================================================
+    //
+    // A SLOT IS JUDGED AGAINST WHAT THE LOADER BINDS IT TO. The check written here first
+    // called a slot hooked when it pointed outside the DLL the import names, and nothing
+    // called it: kernel32.dll forwards much of its surface to kernelbase.dll and ntdll.dll,
+    // so on 72 x64 host processes it convicted 885 main-image slots, all but five holding
+    // exactly what the loader binds, and it skipped every API-set import
+    // (build\inv418\iat421_live.main.out.txt). Each import of
+    // the main image is now resolved the way the loader resolves it - an API-set contract to
+    // its host for this importer, then forwarders - against the export tables the process
+    // has mapped, and the slot must hold exactly that export. The main image's import table
+    // comes from its file, so a slot cannot be hidden by rewriting the names it is looked up
+    // by. Export tables are read where the loader read them, in the process: an export table
+    // changed in memory (the Chromium sandbox redirects kernel32!GetModuleFileNameW in its
+    // children that way) binds every later import through it and is not an import-slot hook.
+    // Only the main image is checked: across every module of the same processes, a security
+    // product's UI and an OEM tool redirect system DLLs' imports into their own code.
+
+    namespace {
+        /// A module's export table as the target's memory holds it
+        struct MemoryExportTable {
+            uint32_t directoryRva = 0;
+            uint32_t directorySize = 0;
+            uint32_t ordinalBase = 0;
+            std::vector<uint32_t> functions;                         ///< RVA per function index
+            std::unordered_map<std::string, uint32_t> indexByName;
+            std::vector<uint8_t> directory;                          ///< [directoryRva, +directorySize)
+
+            /// The forwarder string of a function whose RVA lies inside the export directory
+            [[nodiscard]] std::optional<std::string> Forwarder(uint32_t index) const {
+                const uint32_t rva = functions[index];
+                if (rva < directoryRva || rva - directoryRva >= directory.size()) {
+                    return std::nullopt;
+                }
+                const auto* text = reinterpret_cast<const char*>(directory.data() + (rva - directoryRva));
+                return std::string(text, strnlen(text, directory.size() - (rva - directoryRva)));
+            }
+        };
+
+        using TargetReader = std::function<bool(uint64_t address, void* buffer, size_t size)>;
+
+        std::optional<MemoryExportTable> ReadMemoryExportTable(const TargetReader& read, uint64_t base, uint64_t size) {
+            std::array<uint8_t, 0x1000> header{};
+            if (size < header.size() || !read(base, header.data(), header.size())) {
+                return std::nullopt;
+            }
+            uint32_t ntOffset = 0;
+            std::memcpy(&ntOffset, header.data() + 0x3C, sizeof(ntOffset));
+            if (header[0] != 'M' || header[1] != 'Z' || ntOffset > header.size() - 0x108 ||
+                std::memcmp(header.data() + ntOffset, "PE\0\0", 4) != 0) {
+                return std::nullopt;
+            }
+            const uint8_t* optional = header.data() + ntOffset + 24;
+            uint16_t magic = 0;
+            std::memcpy(&magic, optional, sizeof(magic));
+            if (magic != 0x10B && magic != 0x20B) {
+                return std::nullopt;
+            }
+            uint32_t directoryCount = 0;
+            std::memcpy(&directoryCount, optional + (magic == 0x20B ? 108 : 92), sizeof(directoryCount));
+            MemoryExportTable table;
+            if (directoryCount == 0) {
+                return table;   // exports nothing
+            }
+            std::memcpy(&table.directoryRva, optional + (magic == 0x20B ? 112 : 96), sizeof(uint32_t));
+            std::memcpy(&table.directorySize, optional + (magic == 0x20B ? 116 : 100), sizeof(uint32_t));
+            if (table.directoryRva == 0 || table.directorySize < 40) {
+                return table;
+            }
+            if (table.directorySize > MAX_EXPORT_DIRECTORY_BYTES || table.directoryRva >= size ||
+                size - table.directoryRva < table.directorySize) {
+                return std::nullopt;
+            }
+            table.directory.resize(table.directorySize);
+            if (!read(base + table.directoryRva, table.directory.data(), table.directory.size())) {
+                return std::nullopt;
+            }
+            const auto field = [&](size_t offset) {
+                uint32_t value = 0;
+                std::memcpy(&value, table.directory.data() + offset, sizeof(value));
+                return value;
+            };
+            table.ordinalBase = field(0x10);
+            const uint32_t functionCount = field(0x14);
+            const uint32_t nameCount = field(0x18);
+            if (functionCount > MAX_EXPORTED_FUNCTIONS || nameCount > MAX_EXPORTED_FUNCTIONS) {
+                return std::nullopt;
+            }
+            // The arrays lie inside the export directory in every image linked by MSVC; read
+            // them from the target when another linker put them elsewhere
+            const auto copy = [&](uint32_t rva, size_t bytes, void* out) {
+                if (bytes == 0) return true;
+                if (rva >= table.directoryRva && rva - table.directoryRva <= table.directory.size() &&
+                    table.directory.size() - (rva - table.directoryRva) >= bytes) {
+                    std::memcpy(out, table.directory.data() + (rva - table.directoryRva), bytes);
+                    return true;
+                }
+                return rva < size && size - rva >= bytes && read(base + rva, out, bytes);
+            };
+            table.functions.resize(functionCount);
+            std::vector<uint32_t> names(nameCount);
+            std::vector<uint16_t> nameOrdinals(nameCount);
+            if (!copy(field(0x1C), sizeof(uint32_t) * functionCount, table.functions.data()) ||
+                !copy(field(0x20), sizeof(uint32_t) * nameCount, names.data()) ||
+                !copy(field(0x24), sizeof(uint16_t) * nameCount, nameOrdinals.data())) {
+                return std::nullopt;
+            }
+            table.indexByName.reserve(nameCount);
+            for (uint32_t i = 0; i < nameCount; ++i) {
+                if (nameOrdinals[i] >= functionCount) continue;
+                const uint32_t rva = names[i];
+                std::string name;
+                if (rva >= table.directoryRva && rva - table.directoryRva < table.directory.size()) {
+                    const auto* text = reinterpret_cast<const char*>(table.directory.data() + (rva - table.directoryRva));
+                    name.assign(text, strnlen(text, std::min(MAX_EXPORT_NAME_BYTES, table.directory.size() - (rva - table.directoryRva))));
+                }
+                else {
+                    std::array<char, MAX_EXPORT_NAME_BYTES> text{};
+                    const size_t length = (rva < size) ? static_cast<size_t>(std::min<uint64_t>(text.size() - 1, size - rva)) : 0;
+                    if (length == 0 || !read(base + rva, text.data(), length)) continue;
+                    name.assign(text.data(), strnlen(text.data(), length));
+                }
+                table.indexByName.emplace(std::move(name), nameOrdinals[i]);
+            }
+            return table;
+        }
+
+        std::wstring WithTrailingSlash(std::wstring path) {
+            if (!path.empty() && path.back() != L'\\') path += L'\\';
+            return path;
+        }
+    }
+
+    ImportSlotState ProcessEvasionDetector::ClassifyImportSlot(
+        uint64_t value,
+        uint64_t fileValue,
+        uint64_t boundTo
+    ) noexcept {
+        if (value == boundTo) {
+            return ImportSlotState::Bound;
+        }
+        if (value == fileValue) {
+            return ImportSlotState::NotYetBound;
+        }
+        return ImportSlotState::Redirected;
+    }
+
+    std::optional<std::wstring> ProcessEvasionDetector::ResolveApiSetHost(
+        std::span<const uint8_t> schema,
+        std::wstring_view contract,
+        std::wstring_view importer
+    ) noexcept {
         try {
-            hookedImports.clear();
-
-            // Parse the PE file to get expected IAT entries
-            PEParser::PEParser parser;
-            PEParser::PEInfo peInfo;
-
-            if (!parser.ParseFile(modulePath, peInfo, nullptr)) {
-                return false;
+            std::wstring name = LowerAscii(contract);
+            if (name.size() > 4 && name.ends_with(L".dll")) {
+                name.resize(name.size() - 4);
             }
-
-            std::vector<PEParser::ImportInfo> imports;
-            if (!parser.ParseImports(imports, nullptr)) {
-                return false;
+            if (!name.starts_with(L"api-") && !name.starts_with(L"ext-")) {
+                return std::nullopt;
             }
-
-            // Get the module base in the target process
-            HMODULE hModules[MAX_MODULES] = {};
-            DWORD cbNeeded = 0;
-
-            if (!EnumProcessModules(hProcess, hModules, sizeof(hModules), &cbNeeded)) {
-                return false;
+            // The loader matches a contract without its version suffix: up to the last hyphen
+            const size_t hyphen = name.rfind(L'-');
+            const std::wstring_view key(name.data(), hyphen);
+            const auto read32 = [&](size_t offset) -> std::optional<uint32_t> {
+                if (offset > schema.size() || schema.size() - offset < sizeof(uint32_t)) return std::nullopt;
+                uint32_t value = 0;
+                std::memcpy(&value, schema.data() + offset, sizeof(value));
+                return value;
+            };
+            const auto text = [&](std::optional<uint32_t> offset, std::optional<uint32_t> bytes) -> std::optional<std::wstring> {
+                if (!offset || !bytes || *bytes % 2 != 0 || *offset > schema.size() || schema.size() - *offset < *bytes) {
+                    return std::nullopt;
+                }
+                std::wstring value(*bytes / 2, L'\0');
+                std::memcpy(value.data(), schema.data() + *offset, *bytes);
+                return LowerAscii(value);
+            };
+            const auto version = read32(0);
+            const auto count = read32(12);
+            const auto entries = read32(16);
+            if (!version || *version != 6 || !count || !entries) {
+                return std::wstring();   // not a schema this resolver reads
             }
-
-            HMODULE targetModule = nullptr;
-            const DWORD moduleCount = cbNeeded / sizeof(HMODULE);
-
-            for (DWORD i = 0; i < moduleCount && i < MAX_MODULES; ++i) {
-                wchar_t modPath[MAX_PATH] = {};
-                if (GetModuleFileNameExW(hProcess, hModules[i], modPath, MAX_PATH)) {
-                    if (_wcsicmp(modPath, modulePath.c_str()) == 0) {
-                        targetModule = hModules[i];
+            const std::wstring importerName = LowerAscii(importer);
+            for (uint32_t i = 0; i < *count; ++i) {
+                const size_t entry = static_cast<size_t>(*entries) + 24ull * i;
+                const auto hashed = text(read32(entry + 4), read32(entry + 12));
+                if (!hashed) {
+                    return std::wstring();
+                }
+                if (*hashed != key) continue;
+                const auto values = read32(entry + 16);
+                const auto valueCount = read32(entry + 20);
+                if (!values || !valueCount || *valueCount == 0) {
+                    return std::wstring();
+                }
+                // The first value is the default host; the rest name the importers that get
+                // another one
+                std::optional<std::wstring> host = text(read32(*values + 12), read32(*values + 16));
+                for (uint32_t j = 1; j < *valueCount; ++j) {
+                    const size_t value = static_cast<size_t>(*values) + 20ull * j;
+                    if (text(read32(value + 4), read32(value + 8)) == importerName) {
+                        host = text(read32(value + 12), read32(value + 16));
                         break;
                     }
                 }
+                return host.value_or(std::wstring());
             }
+            return std::wstring();
+        }
+        catch (...) {
+            return std::wstring();
+        }
+    }
 
-            if (!targetModule) {
+    bool ProcessEvasionDetector::IsApplicationOwnModule(
+        std::wstring_view imagePath,
+        std::wstring_view modulePath,
+        std::span<const std::wstring> importedDllNames,
+        std::wstring_view windowsDirectory
+    ) noexcept {
+        try {
+            const std::wstring image = LowerAscii(imagePath);
+            const std::wstring module = LowerAscii(modulePath);
+            const size_t slash = image.find_last_of(L'\\');
+            if (slash == std::wstring::npos) {
                 return false;
             }
+            const std::wstring directory = image.substr(0, slash + 1);
+            if (module.size() <= directory.size() || !module.starts_with(directory) ||
+                module.find(L'\\', directory.size()) != std::wstring::npos) {
+                return false;   // not in the image's own directory
+            }
+            const std::wstring windows = WithTrailingSlash(LowerAscii(windowsDirectory));
+            if (windows.size() <= 1 || directory.starts_with(windows)) {
+                return false;   // every system binary shares its directory with the system DLLs
+            }
+            const std::wstring fileName = module.substr(directory.size());
+            return std::any_of(importedDllNames.begin(), importedDllNames.end(),
+                [&](const std::wstring& name) { return LowerAscii(name) == fileName; });
+        }
+        catch (...) {
+            return false;
+        }
+    }
 
-            // For each imported DLL, check if IAT entries point to expected modules
-            for (const auto& importDll : imports) {
-                // Resolve the imported DLL in the TARGET process (not EDR) to handle
-                // ASLR differences and WoW64 cross-arch correctly
-                HMODULE hTargetImportDll = nullptr;
-                for (DWORD i = 0; i < moduleCount && i < MAX_MODULES; ++i) {
-                    wchar_t modBaseName[MAX_PATH] = {};
-                    if (GetModuleBaseNameW(hProcess, hModules[i], modBaseName, MAX_PATH)) {
-                        if (_wcsicmp(modBaseName, importDll.dllName.c_str()) == 0) {
-                            hTargetImportDll = hModules[i];
+    std::shared_ptr<const ProcessEvasionDetector::Impl::ImportTable>
+    ProcessEvasionDetector::Impl::GetImportTable(const std::wstring& path, bool is64Bit) const noexcept {
+        try {
+            const std::wstring key = LowerAscii(path) + (is64Bit ? L"|64" : L"|32");
+            {
+                std::lock_guard lock(m_referenceMutex);
+                const auto it = m_importTables.find(key);
+                if (it != m_importTables.end()) {
+                    return it->second;
+                }
+            }
+            PEParser::PEParser parser;
+            PEParser::PEInfo info;
+            std::vector<PEParser::ImportInfo> imports;
+            if (!parser.ParseFile(path, info, nullptr) || info.is64Bit != is64Bit || !parser.ParseImports(imports, nullptr)) {
+                return nullptr;
+            }
+            auto table = std::make_shared<ImportTable>();
+            table->identity = ImageIdentity{ info.machine, info.timeDateStamp, info.sizeOfImage, info.checksum };
+            const size_t pointerSize = is64Bit ? 8 : 4;
+            for (const auto& dll : imports) {
+                if (dll.isDelayLoad) continue;
+                const std::string dllName = Utils::StringUtils::ToNarrow(dll.dllName);
+                table->dllNames.push_back(LowerAscii(dll.dllName));
+                for (const auto& function : dll.functions) {
+                    ImportTable::Import entry;
+                    entry.dll = dllName;
+                    entry.function = function.byOrdinal ? std::string() : function.name;
+                    entry.ordinal = function.ordinal;
+                    entry.byOrdinal = function.byOrdinal;
+                    entry.slotRva = static_cast<uint32_t>(function.iatRva);
+                    std::array<uint8_t, 8> raw{};
+                    ReadMappedImage(parser, info, entry.slotRva, std::span<uint8_t>(raw.data(), pointerSize));
+                    std::memcpy(&entry.fileValue, raw.data(), pointerSize);
+                    table->imports.push_back(std::move(entry));
+                }
+            }
+            std::lock_guard lock(m_referenceMutex);
+            if (m_importTables.size() >= MAX_IMPORT_TABLES) {
+                m_importTables.clear();
+            }
+            m_importTables.emplace(key, table);
+            return table;
+        }
+        catch (...) {
+            return nullptr;
+        }
+    }
+
+    std::optional<std::wstring> ProcessEvasionDetector::Impl::ApiSetHost(
+        const std::wstring& contract,
+        const std::wstring& importer
+    ) const noexcept {
+        try {
+            if (!contract.starts_with(L"api-") && !contract.starts_with(L"ext-")) {
+                return std::nullopt;
+            }
+            std::lock_guard lock(m_referenceMutex);
+            if (!m_apiSetSchemaLoaded) {
+                // The schema the kernel maps into every process, 32-bit ones included
+                m_apiSetSchemaLoaded = true;
+                wchar_t system[MAX_PATH] = {};
+                const UINT length = GetSystemDirectoryW(system, MAX_PATH);
+                PEParser::PEParser parser;
+                PEParser::PEInfo info;
+                if (length != 0 && length < MAX_PATH &&
+                    parser.ParseFile(std::wstring(system, length) + L"\\apisetschema.dll", info, nullptr)) {
+                    for (const auto& section : info.sections) {
+                        if (section.name == ".apiset" && section.rawSize != 0) {
+                            m_apiSetSchema.resize(section.rawSize);
+                            ReadMappedImage(parser, info, section.virtualAddress, m_apiSetSchema);
+                        }
+                    }
+                }
+            }
+            const std::wstring key = contract + L"|" + importer;
+            if (const auto it = m_apiSetHosts.find(key); it != m_apiSetHosts.end()) {
+                return it->second;
+            }
+            const auto host = ResolveApiSetHost(m_apiSetSchema, contract, importer);
+            if (m_apiSetHosts.size() >= MAX_API_SET_RESOLUTIONS) {
+                m_apiSetHosts.clear();
+            }
+            m_apiSetHosts.emplace(key, host);
+            return host;
+        }
+        catch (...) {
+            return std::wstring();
+        }
+    }
+
+    void ProcessEvasionDetector::Impl::DetectIATHooks(
+        HANDLE hProcess,
+        bool is64Bit,
+        ImportSlotScan& out
+    ) const noexcept {
+        try {
+            out = ImportSlotScan{};
+            std::vector<HMODULE> modules(MAX_MODULES);
+            DWORD needed = 0;
+            if (!EnumProcessModulesEx(hProcess, modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)),
+                                      &needed, is64Bit ? LIST_MODULES_64BIT : LIST_MODULES_32BIT)) {
+                // A process frozen inside its creation callback has no loader data yet
+                out.notEvaluated.push_back(std::format(L"module list unavailable (error {})", GetLastError()));
+                return;
+            }
+            struct LoadedModule {
+                std::wstring name;
+                uint64_t base = 0;
+                uint64_t size = 0;
+            };
+            std::vector<LoadedModule> loaded;
+            const size_t count = std::min<size_t>(needed / sizeof(HMODULE), modules.size());
+            for (size_t i = 0; i < count; ++i) {
+                wchar_t name[MAX_PATH] = {};
+                MODULEINFO info = {};
+                if (GetModuleBaseNameW(hProcess, modules[i], name, MAX_PATH) &&
+                    GetModuleInformation(hProcess, modules[i], &info, sizeof(info))) {
+                    loaded.push_back(LoadedModule{ LowerAscii(name), reinterpret_cast<uint64_t>(info.lpBaseOfDll),
+                                                   info.SizeOfImage });
+                }
+            }
+            if (loaded.empty()) {
+                out.notEvaluated.push_back(L"module list empty");
+                return;
+            }
+            const TargetReader readTarget = [&](uint64_t address, void* buffer, size_t size) {
+                SIZE_T got = 0;
+                return ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(address), buffer, size, &got) && got == size;
+            };
+
+            // The main image: the loader lists the executable first
+            const LoadedModule& image = loaded.front();
+            const std::wstring imagePath = MappedImagePath(hProcess, reinterpret_cast<const void*>(image.base));
+            const auto table = imagePath.empty() ? nullptr : GetImportTable(imagePath, is64Bit);
+            if (!table) {
+                out.notEvaluated.push_back(std::format(L"{}: import table of '{}' could not be read", image.name, imagePath));
+                return;
+            }
+            std::vector<uint8_t> header(0x1000);
+            const auto identity = readTarget(image.base, header.data(), header.size())
+                ? ReadImageIdentity(header) : std::nullopt;
+            if (!identity || *identity != table->identity) {
+                out.notEvaluated.push_back(std::format(L"{}: image differs from '{}'", image.name, imagePath));
+                return;
+            }
+
+            std::unordered_map<uint64_t, std::optional<MemoryExportTable>> exportTables;
+            const auto exportsOf = [&](const LoadedModule& module) -> const MemoryExportTable* {
+                auto it = exportTables.find(module.base);
+                if (it == exportTables.end()) {
+                    it = exportTables.emplace(module.base, ReadMemoryExportTable(readTarget, module.base, module.size)).first;
+                }
+                return it->second ? &*it->second : nullptr;
+            };
+            const uint64_t addressMask = is64Bit ? ~0ULL : 0xFFFFFFFFULL;
+
+            // Where the loader binds an import found in module: its export, forwarders
+            // followed, each forwarder's API-set contract resolved for the forwarding module
+            const auto bindFrom = [&](const LoadedModule* module, std::string function, uint32_t ordinal,
+                                      bool byOrdinal) -> std::optional<uint64_t> {
+                for (int hop = 0; hop <= MAX_FORWARDER_HOPS && module != nullptr; ++hop) {
+                    const MemoryExportTable* exports = exportsOf(*module);
+                    if (!exports) return std::nullopt;
+                    std::optional<uint32_t> index;
+                    if (byOrdinal) {
+                        if (ordinal >= exports->ordinalBase) index = ordinal - exports->ordinalBase;
+                    }
+                    else if (const auto it = exports->indexByName.find(function); it != exports->indexByName.end()) {
+                        index = it->second;
+                    }
+                    if (!index || *index >= exports->functions.size() || exports->functions[*index] == 0) {
+                        return std::nullopt;
+                    }
+                    const auto forwarder = exports->Forwarder(*index);
+                    if (!forwarder) {
+                        return (module->base + exports->functions[*index]) & addressMask;
+                    }
+                    const size_t dot = forwarder->rfind('.');
+                    if (dot == std::string::npos || dot == 0 || dot + 1 >= forwarder->size()) {
+                        return std::nullopt;
+                    }
+                    const std::string target = forwarder->substr(dot + 1);
+                    byOrdinal = (target.front() == '#');
+                    if (byOrdinal) {
+                        const auto digits = std::string_view(target).substr(1);
+                        uint32_t parsed = 0;
+                        if (std::from_chars(digits.data(), digits.data() + digits.size(), parsed).ec != std::errc{}) {
+                            return std::nullopt;
+                        }
+                        ordinal = parsed;
+                        function.clear();
+                    }
+                    else {
+                        function = target;
+                    }
+                    std::wstring next = LowerAscii(Utils::StringUtils::ToWide(forwarder->substr(0, dot)));
+                    if (next.find(L'.') == std::wstring::npos) next += L".dll";
+                    if (const auto host = ApiSetHost(next, module->name)) {
+                        if (host->empty()) return std::nullopt;
+                        next = *host;
+                    }
+                    module = nullptr;
+                    for (const auto& candidate : loaded) {
+                        if (candidate.name == next) {
+                            module = &candidate;
                             break;
                         }
                     }
                 }
-                if (!hTargetImportDll) continue;
+                return std::nullopt;
+            };
 
-                MODULEINFO modInfo = {};
-                if (!GetModuleInformation(hProcess, hTargetImportDll, &modInfo, sizeof(modInfo))) {
+            const size_t pointerSize = is64Bit ? 8 : 4;
+            std::wstring windows(MAX_PATH, L'\0');
+            const UINT windowsLength = GetSystemWindowsDirectoryW(windows.data(), MAX_PATH);
+            windows.resize(windowsLength < MAX_PATH ? windowsLength : 0);
+            uint32_t notBound = 0;
+            uint32_t unresolved = 0;
+            std::wstring firstUnresolved;
+            for (const auto& import : table->imports) {
+                std::wstring dll = LowerAscii(Utils::StringUtils::ToWide(import.dll));
+                if (dll.find(L'.') == std::wstring::npos) dll += L".dll";
+                if (const auto host = ApiSetHost(dll, image.name)) {
+                    dll = host->empty() ? std::wstring() : *host;
+                }
+                uint64_t value = 0;
+                if (!readTarget(image.base + import.slotRva, &value, pointerSize)) {
+                    ++unresolved;
                     continue;
                 }
-
-                for (const auto& func : importDll.functions) {
-                    if (func.byOrdinal) continue;
-
-                    // Read IAT entry from target process
-                    uint64_t iatValue = 0;
-                    SIZE_T bytesRead = 0;
-
-                    void* iatAddress = reinterpret_cast<void*>(
-                        reinterpret_cast<uintptr_t>(targetModule) + func.iatRva);
-
-                    if (!ReadProcessMemory(hProcess, iatAddress, &iatValue,
-                        peInfo.is64Bit ? 8 : 4, &bytesRead)) {
-                        continue;
+                // A module name can be mapped twice (side-by-side comctl32.dll); the slot is
+                // bound when it holds the export of either
+                std::optional<uint64_t> boundTo;
+                for (const auto& candidate : loaded) {
+                    if (dll.empty() || candidate.name != dll) continue;
+                    const auto bound = bindFrom(&candidate, import.function, import.ordinal, import.byOrdinal);
+                    if (bound && (!boundTo || *bound == value)) boundTo = bound;
+                }
+                const std::wstring name = Utils::StringUtils::ToWide(import.dll) + L"!" + (import.byOrdinal
+                    ? std::format(L"#{}", import.ordinal) : Utils::StringUtils::ToWide(import.function));
+                if (!boundTo) {
+                    if (value == import.fileValue) {
+                        ++notBound;
                     }
-
-                    // Check if IAT value points outside the expected module
-                    uintptr_t modBase = reinterpret_cast<uintptr_t>(modInfo.lpBaseOfDll);
-                    uintptr_t modEnd = modBase + modInfo.SizeOfImage;
-
-                    if (iatValue != 0 && (iatValue < modBase || iatValue >= modEnd)) {
-                        std::wstring hookInfo = std::format(L"{}!{} -> 0x{:X} (outside {})",
-                            importDll.dllName,
-                            Utils::StringUtils::ToWide(func.name),
-                            iatValue,
-                            importDll.dllName);
-                        hookedImports.push_back(hookInfo);
+                    else {
+                        if (unresolved++ == 0) firstUnresolved = name;
+                    }
+                    continue;
+                }
+                const ImportSlotState state = ClassifyImportSlot(value, import.fileValue, *boundTo);
+                if (state == ImportSlotState::NotYetBound) {
+                    ++notBound;
+                    continue;
+                }
+                ++out.slotsCompared;
+                if (state == ImportSlotState::Bound) {
+                    continue;
+                }
+                ImportSlotFinding finding;
+                finding.import = name;
+                finding.value = value;
+                finding.expected = *boundTo;
+                for (const auto& module : loaded) {
+                    if (value >= module.base && value - module.base < module.size) {
+                        finding.destinationModule = module.name;
+                        finding.intoOwnModule = IsApplicationOwnModule(imagePath,
+                            MappedImagePath(hProcess, reinterpret_cast<const void*>(module.base)),
+                            table->dllNames, windows);
+                        break;
                     }
                 }
+                out.findings.push_back(std::move(finding));
             }
-
-            return !hookedImports.empty();
+            if (notBound != 0) {
+                out.notEvaluated.push_back(std::format(L"{}: {} import slots not bound yet", image.name, notBound));
+            }
+            if (unresolved != 0) {
+                out.notEvaluated.push_back(std::format(L"{}: {} imports not resolved, first {}", image.name, unresolved,
+                    firstUnresolved.empty() ? std::wstring(L"an unreadable slot") : firstUnresolved));
+            }
         }
         catch (...) {
-            return false;
+            out.notEvaluated.push_back(L"import-slot check failed");
         }
     }
 
@@ -3982,6 +4452,35 @@ namespace ShadowStrike::AntiEvasion {
         }
     }
 
+    bool ProcessEvasionDetector::DetectIATHooks(
+        uint32_t processId,
+        ImportSlotScan& outScan,
+        ProcessEvasionError* err
+    ) noexcept {
+        try {
+            outScan = ImportSlotScan{};
+
+            HandleGuard hProcess(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processId));
+            if (!hProcess) {
+                if (err) {
+                    err->win32Code = GetLastError();
+                    err->message = L"Failed to open process";
+                }
+                return false;
+            }
+
+            m_impl->DetectIATHooks(hProcess.get(), m_impl->IsProcess64Bit(hProcess.get()), outScan);
+            return outScan.HasHook();
+        }
+        catch (...) {
+            if (err) {
+                err->win32Code = ERROR_INTERNAL_ERROR;
+                err->message = L"Import-slot detection failed";
+            }
+            return false;
+        }
+    }
+
     bool ProcessEvasionDetector::ScanMemory(
         uint32_t processId,
         std::vector<ProcessMemoryRegionInfo>& outRegions,
@@ -4349,7 +4848,7 @@ namespace ShadowStrike::AntiEvasion {
             // Deep analysis - additional checks
             if ((config.enableDeepScan ||
                  HasFlag(config.flags, ProcessAnalysisFlags::DeepAnalysis)) &&
-                !outOfTime(L"deep analysis (inline hooks and suspicious imports)")) {
+                !outOfTime(L"deep analysis (hooks and suspicious imports)")) {
                 // Check for inline hooks: the target's bytes against the module file (task 418)
                 InlineHookScan hookScan;
                 m_impl->DetectInlineHooks(hProcess, is64Bit, hookScan);
@@ -4377,6 +4876,35 @@ namespace ShadowStrike::AntiEvasion {
                     SS_LOG_DEBUG(LOG_CATEGORY,
                         L"Inline-hook check for PID %u: %u exports compared, not evaluated: %ls",
                         processId, hookScan.exportsCompared, hookScan.notEvaluated.front().c_str());
+                }
+
+                // Import slots of the main image, each against the export the loader binds it
+                // to (task 421). Here, behind the deadline, rather than in the injection stage:
+                // it reads the export table of every module the image imports from. A slot
+                // the application's own module took over (IsApplicationOwnModule) is context.
+                ImportSlotScan slotScan;
+                m_impl->DetectIATHooks(hProcess, is64Bit, slotScan);
+                for (const auto& finding : slotScan.findings) {
+                    if (!finding.IsHook()) {
+                        SS_LOG_DEBUG(LOG_CATEGORY, L"PID %u: %ls redirected into its own module %ls",
+                            processId, finding.import.c_str(), finding.destinationModule.c_str());
+                        continue;
+                    }
+                    ProcessDetectedTechnique detection(ProcessEvasionTechnique::CODE_IATHooking);
+                    detection.severity = ProcessEvasionSeverity::High;
+                    detection.confidence = 0.85;
+                    detection.description = L"Import slot redirected";
+                    detection.technicalDetails = std::format(L"{} holds 0x{:X} ({}), bound to 0x{:X}",
+                        finding.import, finding.value,
+                        finding.destinationModule.empty() ? std::wstring(L"no module") : finding.destinationModule,
+                        finding.expected);
+                    AddDetection(result, std::move(detection));
+                    result.injectionInfo.hasInjection = true;   // another module's code took the call over
+                }
+                if (!slotScan.notEvaluated.empty()) {
+                    SS_LOG_DEBUG(LOG_CATEGORY,
+                        L"Import-slot check for PID %u: %u slots compared, not evaluated: %ls",
+                        processId, slotScan.slotsCompared, slotScan.notEvaluated.front().c_str());
                 }
 
                 // Injection-related imports: capability context, never evidence (task 418).

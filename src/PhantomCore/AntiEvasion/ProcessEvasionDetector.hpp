@@ -733,6 +733,54 @@ namespace ShadowStrike::AntiEvasion {
     };
 
     // ========================================================================
+    // IMPORT-SLOT EVIDENCE (task 421)
+    // ========================================================================
+
+    /**
+     * @brief What one import slot of a module holds, against what the loader binds it to.
+     */
+    enum class ImportSlotState : uint8_t {
+        Bound = 0,     ///< The export the loader binds the import to
+        NotYetBound,   ///< Still the file's own thunk: the loader has not bound it yet
+        Redirected,    ///< Anything else: the slot was rewritten after binding
+    };
+
+    /**
+     * @brief One rewritten import slot of a process's main image.
+     */
+    struct ImportSlotFinding {
+        std::wstring import;              ///< e.g. "KERNEL32.dll!CreateFileW", as the image names it
+        uint64_t value = 0;               ///< What the slot holds
+        uint64_t expected = 0;            ///< The export the loader binds it to
+        std::wstring destinationModule;   ///< The module holding value; empty when no image does
+        /// value lies in a DLL the image imports by name from its own directory, outside the
+        /// Windows directory: the application redirecting its own import (Chromium's
+        /// msedge_elf.dll pins SetUnhandledExceptionFilter of msedgewebview2.exe this way)
+        bool intoOwnModule = false;
+
+        [[nodiscard]] bool IsHook() const noexcept { return !intoOwnModule; }
+    };
+
+    /**
+     * @brief Result of one import-slot check of a process.
+     *
+     * An empty findings list means clean only for the slotsCompared slots. A process frozen
+     * inside its creation callback has no module list yet; it is reported in notEvaluated.
+     */
+    struct ImportSlotScan {
+        std::vector<ImportSlotFinding> findings;   ///< Redirected slots
+        uint32_t slotsCompared = 0;                ///< Bound slots compared with their export
+        std::vector<std::wstring> notEvaluated;    ///< What could not be compared, and why
+
+        [[nodiscard]] bool HasHook() const noexcept {
+            for (const auto& finding : findings) {
+                if (finding.IsHook()) return true;
+            }
+            return false;
+        }
+    };
+
+    // ========================================================================
     // TLS CALLBACK AND TOKEN EVIDENCE (task 418)
     // ========================================================================
 
@@ -906,6 +954,20 @@ namespace ShadowStrike::AntiEvasion {
             ProcessEvasionError* err = nullptr
         ) noexcept;
 
+        /**
+         * @brief Compare each import slot of a process's main image with the export the
+         *        loader binds it to (task 421). Returns true when a slot was rewritten.
+         *
+         * The import table is read from the image's file; each import is resolved the way
+         * the loader resolves it - an API-set contract to its host for this importer, a
+         * forwarder to its target - against the export tables the process has mapped.
+         */
+        [[nodiscard]] bool DetectIATHooks(
+            uint32_t processId,
+            ImportSlotScan& outScan,
+            ProcessEvasionError* err = nullptr
+        ) noexcept;
+
         // ====================================================================
         // EVIDENCE PREDICATES (pure and deterministic; task 418)
         // ====================================================================
@@ -1027,6 +1089,46 @@ namespace ShadowStrike::AntiEvasion {
         [[nodiscard]] static bool IsRuntimePrivilegeEnablement(
             const std::optional<PrivilegeSample>& earlier,
             const PrivilegeSample& now
+        ) noexcept;
+
+        /**
+         * @brief Classify the value of one import slot (task 421).
+         *
+         * fileValue is what the image file holds in the slot. A slot that still holds it has
+         * not been bound yet - a process analysed during its own loader initialisation - and
+         * proves nothing either way. boundTo is the export the loader binds the import to.
+         */
+        [[nodiscard]] static ImportSlotState ClassifyImportSlot(
+            uint64_t value,
+            uint64_t fileValue,
+            uint64_t boundTo
+        ) noexcept;
+
+        /**
+         * @brief The DLL an API-set contract resolves to for an importing module (task 421).
+         *
+         * schema is the API-set schema (version 6), the .apiset section of apisetschema.dll
+         * that the kernel maps into every process. The contract is matched without its
+         * version suffix, as the loader matches it; an importer named in the contract's
+         * exception list gets its own host. nullopt when contract is no API-set name, an
+         * empty string when the schema gives it no host.
+         */
+        [[nodiscard]] static std::optional<std::wstring> ResolveApiSetHost(
+            std::span<const uint8_t> schema,
+            std::wstring_view contract,
+            std::wstring_view importer
+        ) noexcept;
+
+        /**
+         * @brief True when modulePath is the importing image's own module: a DLL the image
+         *        imports by name (importedDllNames), mapped from the image's own directory,
+         *        which lies outside windowsDirectory (task 421).
+         */
+        [[nodiscard]] static bool IsApplicationOwnModule(
+            std::wstring_view imagePath,
+            std::wstring_view modulePath,
+            std::span<const std::wstring> importedDllNames,
+            std::wstring_view windowsDirectory
         ) noexcept;
 
         // ====================================================================

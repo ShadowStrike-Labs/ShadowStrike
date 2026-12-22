@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "../../../src/PhantomCore/AntiEvasion/ProcessEvasionDetector.hpp"
+#include "../../../src/PhantomCore/PEParser/PEParser.hpp"
 #include "../../../src/PhantomCore/Utils/StringUtils.hpp"
 
 #include <array>
@@ -1278,6 +1279,296 @@ TEST(ProcessEvasionDetector_Truncation, ATruncatedAnalysisIsNeitherCompleteNorCa
     EXPECT_TRUE(full.analysisComplete);
     EXPECT_TRUE(detector.GetCachedResult(child.Pid()).has_value());
     EXPECT_TRUE(detector.AnalyzeProcess(child.Pid(), config).fromCache);
+}
+
+// ============================================================================
+// IMPORT-SLOT EVIDENCE (task 421)
+// ============================================================================
+//
+// A slot holds exactly the export the loader binds it to - through API-set contracts and
+// forwarders - or it was rewritten; only an application's own module may take one over.
+
+namespace {
+
+/// A contract of a synthetic API-set schema: its name without ".dll" and its values, the
+/// first the default host, the rest (importer, host) exceptions
+struct SchemaContract {
+    std::wstring name;
+    std::vector<std::pair<std::wstring, std::wstring>> values;
+};
+
+/// The version-6 layout the kernel maps from apisetschema.dll: a 28-byte header, 24-byte
+/// entries, 20-byte values and UTF-16 names, all by offset from the start
+std::vector<uint8_t> BuildApiSetSchema(const std::vector<SchemaContract>& contracts) {
+    std::vector<uint8_t> out(28 + 24 * contracts.size());
+    const auto put32 = [&](size_t at, size_t value) {
+        const auto v = static_cast<uint32_t>(value);
+        std::memcpy(out.data() + at, &v, sizeof(v));
+    };
+    const auto addText = [&](const std::wstring& text) {
+        const size_t at = out.size();
+        out.resize(out.size() + text.size() * sizeof(wchar_t));
+        std::memcpy(out.data() + at, text.data(), text.size() * sizeof(wchar_t));
+        return at;
+    };
+    put32(0, 6);
+    put32(12, contracts.size());
+    put32(16, 28);
+    for (size_t i = 0; i < contracts.size(); ++i) {
+        const auto& contract = contracts[i];
+        const size_t nameAt = addText(contract.name);
+        const size_t valuesAt = out.size();
+        out.resize(out.size() + 20 * contract.values.size());
+        for (size_t j = 0; j < contract.values.size(); ++j) {
+            const size_t importerAt = addText(contract.values[j].first);
+            const size_t hostAt = addText(contract.values[j].second);
+            const size_t value = valuesAt + 20 * j;
+            put32(value + 4, importerAt);
+            put32(value + 8, contract.values[j].first.size() * sizeof(wchar_t));
+            put32(value + 12, hostAt);
+            put32(value + 16, contract.values[j].second.size() * sizeof(wchar_t));
+        }
+        const size_t entry = 28 + 24 * i;
+        put32(entry + 4, nameAt);
+        put32(entry + 8, contract.name.size() * sizeof(wchar_t));
+        put32(entry + 12, contract.name.rfind(L'-') * sizeof(wchar_t));
+        put32(entry + 16, valuesAt);
+        put32(entry + 20, contract.values.size());
+    }
+    return out;
+}
+
+/// The regular imports of an image file, and the IAT slot RVA of one of them by name
+struct FileImports {
+    uint32_t count = 0;
+    std::optional<uint32_t> slot;
+};
+
+FileImports ImportsOf(const std::wstring& path, const std::string& function) {
+    FileImports out;
+    PEParser::PEParser parser;
+    PEParser::PEInfo info;
+    std::vector<PEParser::ImportInfo> imports;
+    if (!parser.ParseFile(path, info, nullptr) || !parser.ParseImports(imports, nullptr)) {
+        return out;
+    }
+    for (const auto& dll : imports) {
+        if (dll.isDelayLoad) continue;
+        for (const auto& imported : dll.functions) {
+            ++out.count;
+            if (!imported.byOrdinal && imported.name == function) out.slot = static_cast<uint32_t>(imported.iatRva);
+        }
+    }
+    return out;
+}
+
+/// Writes into a child's read-only data the way an import-table hook does: the page made
+/// writable for the write (WriteProcessMemory refuses read-only data), its protection put back
+bool WriteReadOnly(HANDLE process, uint64_t address, const void* data, size_t size) {
+    DWORD old = 0;
+    if (!VirtualProtectEx(process, reinterpret_cast<void*>(address), size, PAGE_READWRITE, &old)) {
+        return false;
+    }
+    SIZE_T done = 0;
+    const BOOL written = WriteProcessMemory(process, reinterpret_cast<void*>(address), data, size, &done);
+    DWORD ignored = 0;
+    (void)VirtualProtectEx(process, reinterpret_cast<void*>(address), size, old, &ignored);
+    return written && done == size;
+}
+
+const ImportSlotFinding* FindingFor(const ImportSlotScan& scan, const std::wstring& import) {
+    for (const auto& finding : scan.findings) {
+        if (finding.import == import) return &finding;
+    }
+    return nullptr;
+}
+
+std::string FirstOf(const ImportSlotScan& scan) {
+    if (!scan.findings.empty()) {
+        return Utils::StringUtils::ToNarrow(scan.findings.front().import + L" -> " + scan.findings.front().destinationModule);
+    }
+    return scan.notEvaluated.empty() ? std::string() : Utils::StringUtils::ToNarrow(scan.notEvaluated.front());
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_ImportSlots, ASlotHoldsItsExportOrWasRewritten) {
+    constexpr uint64_t bound = kModuleBase + 0x33160;
+    constexpr uint64_t thunk = 0x5A3C2;   // the file's hint/name RVA, before binding
+    EXPECT_EQ(ImportSlotState::Bound, ProcessEvasionDetector::ClassifyImportSlot(bound, thunk, bound));
+    EXPECT_EQ(ImportSlotState::NotYetBound, ProcessEvasionDetector::ClassifyImportSlot(thunk, thunk, bound));
+    EXPECT_EQ(ImportSlotState::Redirected, ProcessEvasionDetector::ClassifyImportSlot(kFarAway, thunk, bound));
+    EXPECT_EQ(ImportSlotState::Redirected, ProcessEvasionDetector::ClassifyImportSlot(bound + 0x10, thunk, bound));
+    // An image prebound where it loaded holds its export in the file already
+    EXPECT_EQ(ImportSlotState::Bound, ProcessEvasionDetector::ClassifyImportSlot(bound, bound, bound));
+}
+
+TEST(ProcessEvasionDetector_ImportSlots, AContractResolvesToItsHostForTheImporter) {
+    const auto schema = BuildApiSetSchema({
+        { L"api-ms-win-core-processthreads-l1-1-3", { { L"", L"kernel32.dll" }, { L"kernel32.dll", L"kernelbase.dll" } } },
+        { L"api-ms-win-core-synch-l1-2-1", { { L"", L"kernelbase.dll" } } },
+        { L"ext-ms-win-ntos-ksr-l1-1-5", {} },
+    });
+    // The version after the last hyphen is not matched, case is not, ".dll" is optional
+    EXPECT_EQ(L"kernel32.dll", ProcessEvasionDetector::ResolveApiSetHost(
+        schema, L"api-ms-win-core-processthreads-l1-1-0.dll", L"ping.exe").value_or(L"?"));
+    EXPECT_EQ(L"kernelbase.dll", ProcessEvasionDetector::ResolveApiSetHost(
+        schema, L"API-MS-Win-Core-ProcessThreads-L1-1-1.dll", L"KERNEL32.DLL").value_or(L"?"))
+        << "an importer named in the exceptions gets its own host";
+    EXPECT_EQ(L"kernelbase.dll", ProcessEvasionDetector::ResolveApiSetHost(
+        schema, L"api-ms-win-core-synch-l1-2-0", L"ping.exe").value_or(L"?"));
+    // No host, an unknown contract, and a schema of another version resolve to nothing
+    EXPECT_EQ(L"", ProcessEvasionDetector::ResolveApiSetHost(schema, L"ext-ms-win-ntos-ksr-l1-1-5.dll", L"x.exe").value_or(L"?"));
+    EXPECT_EQ(L"", ProcessEvasionDetector::ResolveApiSetHost(schema, L"api-ms-win-core-file-l1-1-0.dll", L"x.exe").value_or(L"?"));
+    EXPECT_EQ(L"", ProcessEvasionDetector::ResolveApiSetHost(
+        std::vector<uint8_t>(28, 0), L"api-ms-win-core-synch-l1-2-0", L"x.exe").value_or(L"?"));
+    // A DLL name is no contract
+    EXPECT_FALSE(ProcessEvasionDetector::ResolveApiSetHost(schema, L"kernel32.dll", L"ping.exe").has_value());
+}
+
+TEST(ProcessEvasionDetector_ImportSlots, OnlyAnApplicationsOwnModuleMayTakeItsImportOver) {
+    const std::wstring dir = L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\159.0.4402.72\\";
+    const std::vector<std::wstring> imported = { L"msedge_elf.dll", L"KERNEL32.dll", L"ntdll.dll" };
+    const std::wstring image = dir + L"msedgewebview2.exe";
+    EXPECT_TRUE(ProcessEvasionDetector::IsApplicationOwnModule(image, dir + L"MSEDGE_ELF.DLL", imported, L"C:\\Windows"));
+    EXPECT_FALSE(ProcessEvasionDetector::IsApplicationOwnModule(image, dir + L"plugin.dll", imported, L"C:\\Windows"))
+        << "not a DLL the image imports";
+    EXPECT_FALSE(ProcessEvasionDetector::IsApplicationOwnModule(image, L"C:\\Users\\Public\\msedge_elf.dll", imported, L"C:\\Windows"));
+    EXPECT_FALSE(ProcessEvasionDetector::IsApplicationOwnModule(image, dir + L"sub\\msedge_elf.dll", imported, L"C:\\Windows"));
+    // A system binary shares its directory with every system DLL
+    const std::vector<std::wstring> pingImports = { L"IPHLPAPI.DLL", L"msvcrt.dll" };
+    EXPECT_FALSE(ProcessEvasionDetector::IsApplicationOwnModule(L"C:\\Windows\\System32\\PING.EXE",
+        L"C:\\Windows\\System32\\IPHLPAPI.DLL", pingImports, L"C:\\WINDOWS\\"));
+}
+
+TEST(ProcessEvasionDetector_ImportSlots, EverySlotOfThisProcessHoldsTheExportItBindsTo) {
+    // This binary imports KERNEL32.dll by name, and kernel32.dll forwards much of it to
+    // kernelbase.dll and ntdll.dll, some through API-set contracts it resolves for itself
+    ProcessEvasionDetector detector;
+    ImportSlotScan scan;
+    EXPECT_FALSE(detector.DetectIATHooks(GetCurrentProcessId(), scan));
+    EXPECT_EQ(ImportsOf(ThisExecutable(), std::string()).count, scan.slotsCompared);
+    EXPECT_TRUE(scan.findings.empty()) << FirstOf(scan);
+    EXPECT_TRUE(scan.notEvaluated.empty()) << FirstOf(scan);
+}
+
+namespace {
+
+/// Where a module is mapped in another process, in its 32-bit or 64-bit module list
+uint64_t ModuleBaseIn(uint32_t pid, const wchar_t* name, DWORD filter) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (process == nullptr) {
+        return 0;
+    }
+    std::vector<HMODULE> modules(1024);
+    DWORD needed = 0;
+    uint64_t base = 0;
+    if (EnumProcessModulesEx(process, modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)),
+                             &needed, filter)) {
+        for (size_t i = 0; i < std::min<size_t>(needed / sizeof(HMODULE), modules.size()) && base == 0; ++i) {
+            wchar_t moduleName[MAX_PATH] = {};
+            if (GetModuleBaseNameW(process, modules[i], moduleName, MAX_PATH) && _wcsicmp(moduleName, name) == 0) {
+                base = reinterpret_cast<uint64_t>(modules[i]);
+            }
+        }
+    }
+    CloseHandle(process);
+    return base;
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_ImportSlots, ARewrittenSlotOfAChildIsAHighDetection) {
+    const std::wstring ping = SystemFile(false, L"PING.EXE");
+    const FileImports icmp6 = ImportsOf(ping, "Icmp6CreateFile");
+    const FileImports ipError = ImportsOf(ping, "GetIpErrorString");
+    ASSERT_TRUE(icmp6.slot.has_value() && ipError.slot.has_value());
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(ping, L"-n 30 127.0.0.1", 0)) << GetLastError();
+    ProcessEvasionDetector detector;
+    ASSERT_TRUE(detector.Initialize());
+    ImportSlotScan before;
+    for (int attempt = 0; attempt < 50 && before.slotsCompared != icmp6.count; ++attempt) {   // until bound
+        (void)detector.DetectIATHooks(child.Pid(), before);
+        Sleep(100);
+    }
+    ASSERT_EQ(icmp6.count, before.slotsCompared) << FirstOf(before);
+    ASSERT_TRUE(before.findings.empty()) << FirstOf(before);
+
+    // An IPv4 ping that succeeds calls neither function
+    const uint64_t image = ModuleBaseIn(child.Pid(), L"PING.EXE", LIST_MODULES_64BIT);
+    const uint64_t iphlpapi = ModuleBaseIn(child.Pid(), L"IPHLPAPI.DLL", LIST_MODULES_64BIT);
+    ASSERT_NE(0u, image);
+    ASSERT_NE(0u, iphlpapi);
+    const uint64_t intoNoModule = kFarAway;
+    const uint64_t intoTheNamedDll = iphlpapi + 0x1000;   // inside the DLL the import names, at no export
+    HANDLE process = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, child.Pid());
+    ASSERT_NE(nullptr, process);
+    const bool written = WriteReadOnly(process, image + *icmp6.slot, &intoNoModule, sizeof(uint64_t)) &&
+                         WriteReadOnly(process, image + *ipError.slot, &intoTheNamedDll, sizeof(uint64_t));
+    CloseHandle(process);
+    ASSERT_TRUE(written) << GetLastError();
+
+    ImportSlotScan scan;
+    EXPECT_TRUE(detector.DetectIATHooks(child.Pid(), scan));
+    ASSERT_EQ(2u, scan.findings.size()) << FirstOf(scan);
+    const ImportSlotFinding* nowhere = FindingFor(scan, L"IPHLPAPI.DLL!Icmp6CreateFile");
+    const ImportSlotFinding* named = FindingFor(scan, L"IPHLPAPI.DLL!GetIpErrorString");
+    ASSERT_NE(nullptr, nowhere);
+    ASSERT_NE(nullptr, named);
+    EXPECT_EQ(kFarAway, nowhere->value);
+    EXPECT_TRUE(nowhere->destinationModule.empty());
+    EXPECT_TRUE(nowhere->IsHook());
+    EXPECT_EQ(L"iphlpapi.dll", named->destinationModule);
+    EXPECT_TRUE(named->IsHook()) << "System32 is no application's own directory";
+
+    ProcessEvasionAnalysisConfig config;
+    config.flags = ProcessAnalysisFlags::Default | ProcessAnalysisFlags::DeepAnalysis;
+    config.enableDeepScan = true;
+    config.timeoutMs = 0;
+    const ProcessEvasionResult result = detector.AnalyzeProcess(child.Pid(), config);
+    EXPECT_TRUE(result.injectionInfo.hasInjection);
+    EXPECT_EQ(2, std::count_if(result.detectedTechniques.begin(), result.detectedTechniques.end(),
+        [](const ProcessDetectedTechnique& t) {
+            return t.technique == ProcessEvasionTechnique::CODE_IATHooking &&
+                   t.severity == ProcessEvasionSeverity::High && t.description == L"Import slot redirected";
+        }));
+}
+
+TEST(ProcessEvasionDetector_ImportSlots, AWow64ChildsSlotsAreReadAtTheirOwnWidth) {
+    const std::wstring ping = SystemFile(true, L"PING.EXE");
+    if (ping.empty() || GetFileAttributesW(ping.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        GTEST_SKIP() << "no WoW64 subsystem";
+    }
+    const FileImports icmp6 = ImportsOf(ping, "Icmp6CreateFile");
+    ASSERT_TRUE(icmp6.slot.has_value());
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(ping, L"-n 30 127.0.0.1", 0)) << GetLastError();
+    ProcessEvasionDetector detector;
+    ImportSlotScan before;
+    for (int attempt = 0; attempt < 50 && before.slotsCompared != icmp6.count; ++attempt) {
+        (void)detector.DetectIATHooks(child.Pid(), before);
+        Sleep(100);
+    }
+    ASSERT_EQ(icmp6.count, before.slotsCompared) << FirstOf(before);
+    ASSERT_TRUE(before.findings.empty()) << FirstOf(before);
+    ASSERT_TRUE(before.notEvaluated.empty()) << FirstOf(before);
+
+    const uint64_t image = ModuleBaseIn(child.Pid(), L"PING.EXE", LIST_MODULES_32BIT);
+    ASSERT_NE(0u, image);
+    const uint32_t intoNoModule = 0x00001000;
+    HANDLE process = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, child.Pid());
+    ASSERT_NE(nullptr, process);
+    const bool written = WriteReadOnly(process, image + *icmp6.slot, &intoNoModule, sizeof(intoNoModule));
+    CloseHandle(process);
+    ASSERT_TRUE(written) << GetLastError();
+
+    ImportSlotScan scan;
+    EXPECT_TRUE(detector.DetectIATHooks(child.Pid(), scan));
+    ASSERT_EQ(1u, scan.findings.size()) << FirstOf(scan);
+    EXPECT_EQ(L"IPHLPAPI.DLL!Icmp6CreateFile", scan.findings[0].import);
+    EXPECT_EQ(0x1000u, scan.findings[0].value);
+    EXPECT_TRUE(scan.findings[0].destinationModule.empty());
 }
 
 } // namespace ShadowStrike::AntiEvasion::Tests
