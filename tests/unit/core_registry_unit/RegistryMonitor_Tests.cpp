@@ -518,4 +518,273 @@ TEST_F(RegistryMonitorTest, EventCallbacksRegisterOnAStoppedMonitorSoWiringIsOrd
         << "a callback registered while stopped must also be removable";
 }
 
+// ============================================================================
+// DEFENDER VALUE CLASSIFICATION (task 374)
+// ============================================================================
+//
+// A write to a Windows Defender key raises DEFENDER_DISABLE (Critical) only
+// when it leaves a protecting value off, adds an exclusion, or deletes
+// Defender state. It used to alert on any write of a protecting value, so
+// restoring real-time protection raised the same alert as disabling it.
+//
+// The kernel feed carries the data being written and never the value it
+// replaces, so a write is judged by the state it leaves, with an unknown old
+// value taken to be protective: a write that keeps the protection on stays
+// quiet, and a write that leaves it off alerts even when it repeats an earlier
+// disable.
+
+namespace {
+
+constexpr std::wstring_view kDefenderKey =
+    L"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows Defender";
+constexpr std::wstring_view kDefenderPolicyKey =
+    L"\\REGISTRY\\MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows Defender";
+
+// One REG_DWORD write to a value under a subkey of either Defender root.
+struct DefenderDwordWrite {
+    std::wstring_view subkey;
+    std::wstring_view valueName;
+    uint32_t data;
+};
+
+[[nodiscard]] std::vector<uint8_t> DwordBytes(uint32_t value) {
+    return {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8),
+            static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
+}
+
+[[nodiscard]] RegistryEvent DefenderEvent(std::wstring_view root, std::wstring_view subkey,
+                                          std::wstring_view valueName, RegistryValueType type,
+                                          std::vector<uint8_t> data) {
+    RegistryEvent event;
+    event.processId = ::GetCurrentProcessId();  // the alert path opens the writer's token
+    event.operation = RegistryOp::SetValue;
+    event.keyPath = std::wstring(root) + std::wstring(subkey);
+    event.valueName = std::wstring(valueName);
+    event.valueType = type;
+    event.data = std::move(data);
+    return event;
+}
+
+[[nodiscard]] RegistryEvent DefenderEvent(std::wstring_view root, const DefenderDwordWrite& write) {
+    return DefenderEvent(root, write.subkey, write.valueName, RegistryValueType::DWORD,
+                         DwordBytes(write.data));
+}
+
+[[nodiscard]] ::testing::Message Describe(const RegistryEvent& event) {
+    ::testing::Message message;
+    message << event.keyPath << L" : " << event.valueName
+            << " op=" << static_cast<int>(event.operation)
+            << " type=" << static_cast<uint32_t>(event.valueType)
+            << " bytes=" << event.data.size();
+    if (event.data.size() == 4) {
+        message << " dword=" << (static_cast<uint32_t>(event.data[0]) |
+                                 static_cast<uint32_t>(event.data[1]) << 8 |
+                                 static_cast<uint32_t>(event.data[2]) << 16 |
+                                 static_cast<uint32_t>(event.data[3]) << 24);
+    }
+    return message;
+}
+
+}  // namespace
+
+class RegistryMonitorDefenderValueTest : public RegistryMonitorTest {
+protected:
+    struct RaisedAlert {
+        RegistryThreatType threat;
+        RiskLevel risk;
+    };
+
+    void SetUp() override {
+        RegistryMonitorTest::SetUp();
+        ASSERT_TRUE(monitor.Initialize(RegistryMonitorConfig::CreateDefault()));
+        ASSERT_NE(monitor.RegisterAlertCallback([this](const RegistryAlert& alert) {
+            raised.push_back({alert.threatType, alert.risk});
+        }), 0u);
+    }
+
+    // A Defender disable: one Critical DEFENDER_DISABLE alert and a Block vote.
+    void ExpectDisable(const RegistryEvent& event) {
+        SCOPED_TRACE(Describe(event));
+        raised.clear();
+        EXPECT_EQ(monitor.ProcessEvent(event), RegistryVerdict::Block);
+        ASSERT_EQ(raised.size(), 1u);
+        EXPECT_EQ(raised.front().threat, RegistryThreatType::DEFENDER_DISABLE);
+        EXPECT_EQ(raised.front().risk, RiskLevel::Critical);
+    }
+
+    // Not a threat: no alert and an Allow vote.
+    void ExpectQuiet(const RegistryEvent& event) {
+        SCOPED_TRACE(Describe(event));
+        raised.clear();
+        EXPECT_EQ(monitor.ProcessEvent(event), RegistryVerdict::Allow);
+        EXPECT_TRUE(raised.empty());
+    }
+
+    std::vector<RaisedAlert> raised;
+};
+
+TEST_F(RegistryMonitorDefenderValueTest, EveryProtectingValueTurnedOffStillRaisesDefenderDisable) {
+    // All 17 protecting values, each with the numbers that leave its
+    // protection off, under both roots: every write here alerted before.
+    static constexpr DefenderDwordWrite kTurnedOff[] = {
+        {L"", L"DisableAntiSpyware", 1},
+        {L"", L"DISABLEANTISPYWARE", 1},
+        {L"", L"DisableAntiVirus", 1},
+        {L"", L"DisableRoutinelyTakingAction", 1},
+        {L"", L"ServiceKeepAlive", 0},
+        {L"", L"PUAProtection", 0},
+        {L"", L"PUAProtection", 2},  // audit mode: detects, no longer blocks
+        {L"\\Features", L"TamperProtection", 4},
+        {L"\\Features", L"TamperProtection", 0},
+        {L"\\Real-Time Protection", L"DisableRealtimeMonitoring", 1},
+        {L"\\Real-Time Protection", L"DisableRealtimeMonitoring", 0xFFFFFFFFu},
+        {L"\\Real-Time Protection", L"DisableBehaviorMonitoring", 1},
+        {L"\\Real-Time Protection", L"DisableOnAccessProtection", 1},
+        {L"\\Real-Time Protection", L"DisableIOAVProtection", 1},
+        {L"\\Real-Time Protection", L"DisableScriptScanning", 1},
+        {L"\\Real-Time Protection", L"DisableScanOnRealtimeEnable", 1},
+        {L"\\Real-Time Protection", L"DisableIntrusionPreventionSystem", 1},
+        {L"\\Spynet", L"DisableBlockAtFirstSeen", 1},
+        {L"\\Spynet", L"SpynetReporting", 0},
+        {L"\\Spynet", L"SubmitSamplesConsent", 0},  // always prompt: no block at first sight
+        {L"\\Spynet", L"SubmitSamplesConsent", 2},  // never send
+        {L"\\Reporting", L"DisableEnhancedNotifications", 1},
+    };
+    for (const std::wstring_view root : {kDefenderPolicyKey, kDefenderKey}) {
+        for (const auto& write : kTurnedOff) {
+            ExpectDisable(DefenderEvent(root, write));
+        }
+    }
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, AWriteThatKeepsAProtectionOnNoLongerAlerts) {
+    // Restoring a protection, or rewriting one that is on, cannot turn it off.
+    // The first four are the writes SystemSettingsMonitor::RestoreDefenderDefaults
+    // makes under the policy root to put Defender back on.
+    static constexpr DefenderDwordWrite kKeptOn[] = {
+        {L"", L"DisableAntiSpyware", 0},
+        {L"\\Real-Time Protection", L"DisableRealtimeMonitoring", 0},
+        {L"\\Real-Time Protection", L"DisableBehaviorMonitoring", 0},
+        {L"\\Real-Time Protection", L"DisableIOAVProtection", 0},
+        {L"", L"DisableAntiVirus", 0},
+        {L"", L"DisableRoutinelyTakingAction", 0},
+        {L"", L"ServiceKeepAlive", 1},
+        {L"", L"PUAProtection", 1},
+        {L"\\Features", L"TamperProtection", 5},
+        {L"\\Real-Time Protection", L"DisableOnAccessProtection", 0},
+        {L"\\Real-Time Protection", L"DisableScriptScanning", 0},
+        {L"\\Real-Time Protection", L"DisableScanOnRealtimeEnable", 0},
+        {L"\\Real-Time Protection", L"DisableIntrusionPreventionSystem", 0},
+        {L"\\Spynet", L"DisableBlockAtFirstSeen", 0},
+        {L"\\Spynet", L"SpynetReporting", 1},
+        {L"\\Spynet", L"SpynetReporting", 2},
+        {L"\\Spynet", L"SubmitSamplesConsent", 1},
+        {L"\\Spynet", L"SubmitSamplesConsent", 3},
+        {L"\\Reporting", L"DisableEnhancedNotifications", 0},
+    };
+    for (const std::wstring_view root : {kDefenderPolicyKey, kDefenderKey}) {
+        for (const auto& write : kKeptOn) {
+            ExpectQuiet(DefenderEvent(root, write));
+        }
+    }
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, AWriteIsJudgedByTheStateItLeavesNotByWhatCameBefore) {
+    // The value a write replaces is never known on the kernel path, so it is
+    // taken to be protective: repeating a disable alerts every time, and
+    // restoring the protection, or rewriting it while it is on, never does.
+    const RegistryEvent off = DefenderEvent(
+        kDefenderPolicyKey, {L"\\Real-Time Protection", L"DisableRealtimeMonitoring", 1});
+    const RegistryEvent on = DefenderEvent(
+        kDefenderPolicyKey, {L"\\Real-Time Protection", L"DisableRealtimeMonitoring", 0});
+    ExpectDisable(off);
+    ExpectDisable(off);
+    ExpectQuiet(on);
+    ExpectQuiet(on);
+    ExpectDisable(off);
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, AWriteIsJudgedByItsDataWhateverOperationCodeItCarries) {
+    // The driver's RegOpSetValue is 5 (SHADOWSTRIKE_REG_OPERATION in
+    // RegistryCallback.h) and OnKernelRegistryNotification casts it unchanged,
+    // so every Defender write on the live path arrives as RegistryOp value 5
+    // (CloseKey in this enum), not as RegistryOp::SetValue. Only a deletion is
+    // judged by its operation.
+    for (const RegistryOp op : {RegistryOp::SetValue, static_cast<RegistryOp>(5)}) {
+        RegistryEvent off = DefenderEvent(kDefenderPolicyKey, {L"", L"DisableAntiSpyware", 1});
+        off.operation = op;
+        ExpectDisable(off);
+
+        RegistryEvent on = DefenderEvent(kDefenderPolicyKey, {L"", L"DisableAntiSpyware", 0});
+        on.operation = op;
+        ExpectQuiet(on);
+    }
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, DataThatIsNotAFourByteDwordCountsAsTurningTheProtectionOff) {
+    // Zero in any other shape, or data the driver could not capture (ScanBridge
+    // sends it empty when the copy faults), cannot be shown to keep real-time
+    // protection on.
+    struct Shape {
+        RegistryValueType type;
+        std::vector<uint8_t> data;
+    };
+    const Shape shapes[] = {
+        {RegistryValueType::SZ, WideStringToRegistryBytes(L"0")},
+        {RegistryValueType::BINARY, std::vector<uint8_t>(4, 0)},
+        {RegistryValueType::QWORD, std::vector<uint8_t>(8, 0)},
+        {RegistryValueType::DWORD, std::vector<uint8_t>(8, 0)},
+        {RegistryValueType::DWORD, std::vector<uint8_t>(2, 0)},
+        {RegistryValueType::DWORD, {}},
+    };
+    for (const auto& shape : shapes) {
+        ExpectDisable(DefenderEvent(kDefenderPolicyKey, L"\\Real-Time Protection",
+                                    L"DisableRealtimeMonitoring", shape.type, shape.data));
+    }
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, AnExclusionWriteStillAlertsWhateverItsData) {
+    // The value name in an exclusion list is the excluded item, so every
+    // write there opens a hole; whether the entry already existed is its old
+    // value, which the kernel feed does not carry.
+    for (const std::wstring_view root : {kDefenderPolicyKey, kDefenderKey}) {
+        for (const std::wstring_view subkey :
+             {L"\\Exclusions\\Paths", L"\\Exclusions\\Extensions", L"\\Exclusions\\Processes"}) {
+            ExpectDisable(DefenderEvent(root, subkey, L"C:\\ss-probe", RegistryValueType::DWORD,
+                                        DwordBytes(0)));
+            ExpectDisable(DefenderEvent(root, subkey, L"C:\\ss-probe", RegistryValueType::SZ,
+                                        WideStringToRegistryBytes(L"0")));
+        }
+    }
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, ADeletionUnderADefenderKeyStillAlerts) {
+    // What a deleted value falls back to depends on policy precedence and
+    // defaults the event does not carry, and removing definitions is itself an
+    // evasion, so a deletion stays a disable whatever it removes.
+    RegistryEvent policy =
+        DefenderEvent(kDefenderPolicyKey, L"", L"DisableAntiSpyware", RegistryValueType::NONE, {});
+    policy.operation = RegistryOp::DeleteValue;
+    ExpectDisable(policy);
+
+    RegistryEvent definition = DefenderEvent(kDefenderKey, L"\\Signature Updates",
+                                             L"AVSignatureVersion", RegistryValueType::NONE, {});
+    definition.operation = RegistryOp::DeleteValue;
+    ExpectDisable(definition);
+
+    RegistryEvent updates =
+        DefenderEvent(kDefenderKey, L"\\Signature Updates", L"", RegistryValueType::NONE, {});
+    updates.operation = RegistryOp::DeleteKey;
+    ExpectDisable(updates);
+}
+
+TEST_F(RegistryMonitorDefenderValueTest, DefendersOwnOperationalStateStaysQuiet) {
+    // The 1.0.125 field alert was MsMpEng writing Signature Updates. These are
+    // not protecting values, so their data is never a disable.
+    ExpectQuiet(DefenderEvent(kDefenderKey, L"\\Signature Updates", L"AVSignatureVersion",
+                              RegistryValueType::SZ, WideStringToRegistryBytes(L"1.421.1234.0")));
+    ExpectQuiet(
+        DefenderEvent(kDefenderKey, {L"\\Signature Updates", L"SignatureUpdatePending", 1}));
+}
+
 }  // namespace ShadowStrike::Core::Registry::Test

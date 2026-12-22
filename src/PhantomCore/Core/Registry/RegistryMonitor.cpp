@@ -396,39 +396,94 @@ namespace {
         }
     }
 
-// task 374: a write to a Windows Defender key is a DISABLE only when the VALUE turns a
-// protection off or carves a hole in it, or when a key/value is DELETED (definition
-// removal, policy reset). MsMpEng writes its own operational state - signature versions,
-// update timestamps - to these keys constantly, so classifying every Defender-key write
-// as DEFENDER_DISABLE reported Defender's own definition update as a Critical registry
-// threat (the 1.0.125 field run). Classify by the value, not the key or the writer: a
+// task 374: a write to a Windows Defender key is a DISABLE only when it leaves a protection
+// off or carves a hole in it, or when a key/value is DELETED (definition removal, policy
+// reset). MsMpEng writes its own operational state - signature versions, update
+// timestamps - to these keys constantly, so classifying every Defender-key write as
+// DEFENDER_DISABLE reported Defender's own definition update as a Critical registry threat
+// (the 1.0.125 field run). Classify by the value, not the key or the writer: a
 // signed-writer exemption is unsafe, because reg.exe and PowerShell are Microsoft-signed
 // and are exactly how Defender is switched off.
+//
+// A protecting value is judged by the data written, not by its name (owner decision
+// 2026-12-19): DisableRealtimeMonitoring=0 restores real-time protection and
+// TamperProtection=5 turns tamper protection on, yet each raised the same Critical alert
+// as the write that switches it off.
+//
+// The data is judged by the state it leaves, not as a change from the old value, because
+// the old value is not known here. SHADOWSTRIKE_REGISTRY_NOTIFICATION carries only the data
+// being written; the driver sends it from its pre-operation callback without waiting, so a
+// read from here races the write; and it forwards SetValue only, never a deletion, so a
+// baseline cached from these events would go stale in the one direction that hides a
+// second disable. An unknown old value is therefore taken to be protective: a write that
+// leaves the protection on cannot have turned it off and never alerts, and a write that
+// leaves it off alerts, even when it repeats an earlier disable.
 [[nodiscard]] bool DefenderWriteIsProtectionImpairing(const RegistryEvent& event) {
     if (event.operation == RegistryOp::DeleteKey ||
         event.operation == RegistryOp::DeleteValue) {
-        return true;  // removes protection state / definitions
+        // Removes protection state or definitions. Not judged by value: what a deleted
+        // value falls back to depends on policy precedence and defaults the event does
+        // not carry, so a deletion cannot be shown to keep a protection on.
+        return true;
     }
     const std::wstring lowerKey = StringUtils::ToLowerCopy(event.keyPath);
     if (lowerKey.find(L"\\exclusions") != std::wstring::npos) {
         return true;  // adding an exclusion is evasion regardless of the value name
     }
-    static constexpr std::wstring_view kImpairingValues[] = {
-        L"disableantispyware", L"disableantivirus", L"disableroutinelytakingaction",
-        L"servicekeepalive", L"puaprotection", L"tamperprotection",
-        L"disablerealtimemonitoring", L"disablebehaviormonitoring",
-        L"disableonaccessprotection", L"disableioavprotection",
-        L"disablescriptscanning", L"disablescanonrealtimeenable",
-        L"disableblockatfirstseen", L"disableintrusionpreventionsystem",
-        L"spynetreporting", L"submitsamplesconsent", L"disableenhancednotifications",
+
+    // The REG_DWORD data that keeps each protection on; every other number leaves it off.
+    // A Disable* switch turns its protection off at any non-zero value. ServiceKeepAlive 0
+    // lets the service be stopped; PUAProtection 0 is off and 2 only audits.
+    // TamperProtection 4 and 0 are off. SpynetReporting 0 leaves cloud protection (MAPS)
+    // off. SubmitSamplesConsent 0 (always prompt) and 2 (never send) stop block at first
+    // sight.
+    static constexpr uint32_t kNotDisabled[] = {0};
+    static constexpr uint32_t kEnabled[] = {1};
+    static constexpr uint32_t kTamperOn[] = {5};
+    static constexpr uint32_t kMapsMember[] = {1, 2};
+    static constexpr uint32_t kSamplesSent[] = {1, 3};
+    struct ProtectingValue {
+        std::wstring_view name;  // lower case
+        std::span<const uint32_t> on;
+    };
+    static constexpr ProtectingValue kProtectingValues[] = {
+        {L"disableantispyware", kNotDisabled},
+        {L"disableantivirus", kNotDisabled},
+        {L"disableroutinelytakingaction", kNotDisabled},
+        {L"servicekeepalive", kEnabled},
+        {L"puaprotection", kEnabled},
+        {L"tamperprotection", kTamperOn},
+        {L"disablerealtimemonitoring", kNotDisabled},
+        {L"disablebehaviormonitoring", kNotDisabled},
+        {L"disableonaccessprotection", kNotDisabled},
+        {L"disableioavprotection", kNotDisabled},
+        {L"disablescriptscanning", kNotDisabled},
+        {L"disablescanonrealtimeenable", kNotDisabled},
+        {L"disableblockatfirstseen", kNotDisabled},
+        {L"disableintrusionpreventionsystem", kNotDisabled},
+        {L"spynetreporting", kMapsMember},
+        {L"submitsamplesconsent", kSamplesSent},
+        {L"disableenhancednotifications", kNotDisabled},
     };
     const std::wstring lowerValue = StringUtils::ToLowerCopy(event.valueName);
-    for (const auto& v : kImpairingValues) {
-        if (lowerValue == v) {
-            return true;
-        }
+    const auto value = std::find_if(
+        std::begin(kProtectingValues), std::end(kProtectingValues),
+        [&lowerValue](const ProtectingValue& v) { return lowerValue == v.name; });
+    if (value == std::end(kProtectingValues)) {
+        return false;  // operational state, not a protection switch
     }
-    return false;
+
+    // Only a 4-byte REG_DWORD reads as the setting. Any other type or size, or data the
+    // driver could not capture (ScanBridge sends it empty), cannot be shown to keep the
+    // protection on, so it counts as turning it off.
+    if (event.valueType != RegistryValueType::DWORD || event.data.size() != sizeof(uint32_t)) {
+        return true;
+    }
+    const uint32_t written = static_cast<uint32_t>(event.data[0]) |
+                             static_cast<uint32_t>(event.data[1]) << 8 |
+                             static_cast<uint32_t>(event.data[2]) << 16 |
+                             static_cast<uint32_t>(event.data[3]) << 24;
+    return std::find(value->on.begin(), value->on.end(), written) == value->on.end();
 }
 
 // task 374 (remainder): a routine Defender-key write - not protection-impairing - is
@@ -2295,8 +2350,9 @@ private:
             if (event.keyPath.find(L"Windows Defender") != std::wstring::npos) {
                 // task 374: classify by the value written, not the key. A routine Defender
                 // write - MsMpEng updating its own signature/version state - is not a
-                // disable and must not alarm; only a protection-impairing value or a
-                // deletion is DEFENDER_DISABLE (see DefenderWriteIsProtectionImpairing).
+                // disable and must not alarm; only a write that leaves a protecting value
+                // off, an exclusion, or a deletion is DEFENDER_DISABLE (see
+                // DefenderWriteIsProtectionImpairing).
                 if (DefenderWriteIsProtectionImpairing(event)) {
                     return RegistryThreatType::DEFENDER_DISABLE;
                 }
