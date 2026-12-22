@@ -1152,17 +1152,6 @@ public:
         Utils::Logger::Instance().ShutDown();
     }
 
-    void Pause() {
-        SS_LOG_INFO(LOG_CATEGORY, L"Pausing protection...");
-        RealTime::RealTimeProtection::Instance().Pause();
-        // We generally don't stop IPC during pause to allow admin commands
-    }
-
-    void Continue() {
-        SS_LOG_INFO(LOG_CATEGORY, L"Resuming protection...");
-        RealTime::RealTimeProtection::Instance().Resume();
-    }
-
     [[nodiscard]] std::string GetStatusReport() const {
         std::stringstream ss;
         ss << "{";
@@ -1426,12 +1415,6 @@ DWORD WINAPI AntivirusService::ServiceCtrlHandler(DWORD control, DWORD eventType
         case SERVICE_CONTROL_STOP:
             service.OnStop();
             return NO_ERROR;
-        case SERVICE_CONTROL_PAUSE:
-            service.OnPause();
-            return NO_ERROR;
-        case SERVICE_CONTROL_CONTINUE:
-            service.OnContinue();
-            return NO_ERROR;
         case SERVICE_CONTROL_SHUTDOWN:
             service.OnShutdown();
             return NO_ERROR;
@@ -1444,6 +1427,9 @@ DWORD WINAPI AntivirusService::ServiceCtrlHandler(DWORD control, DWORD eventType
         case SERVICE_CONTROL_INTERROGATE:
             return NO_ERROR;
         default:
+            // SERVICE_CONTROL_PAUSE and SERVICE_CONTROL_CONTINUE end here too:
+            // the service never accepts them (ControlsAccepted), so the SCM
+            // refuses them before they reach this handler.
             return ERROR_CALL_NOT_IMPLEMENTED;
     }
 }
@@ -1667,18 +1653,6 @@ void AntivirusService::OnStop() {
     SetServiceStatus(SERVICE_STOPPED);
 }
 
-void AntivirusService::OnPause() {
-    SetServiceStatus(SERVICE_PAUSE_PENDING, NO_ERROR, 1000);
-    m_impl->Pause();
-    SetServiceStatus(SERVICE_PAUSED);
-}
-
-void AntivirusService::OnContinue() {
-    SetServiceStatus(SERVICE_CONTINUE_PENDING, NO_ERROR, 1000);
-    m_impl->Continue();
-    SetServiceStatus(SERVICE_RUNNING);
-}
-
 void AntivirusService::OnShutdown() {
     SetServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, ServiceConstants::SHUTDOWN_TIMEOUT_MS);
     if (m_stopEvent != nullptr) {
@@ -1779,6 +1753,30 @@ void AntivirusService::OnPowerEvent(DWORD eventType, POWERBROADCAST_SETTING* set
     }
 }
 
+namespace {
+
+// The four transitional states: while one is reported the checkpoint
+// advances and the service accepts no control.
+[[nodiscard]] bool IsPendingState(DWORD state) noexcept {
+    return state == SERVICE_START_PENDING ||
+           state == SERVICE_STOP_PENDING ||
+           state == SERVICE_PAUSE_PENDING ||
+           state == SERVICE_CONTINUE_PENDING;
+}
+
+} // anonymous namespace
+
+DWORD AntivirusService::ControlsAccepted(DWORD currentState) noexcept {
+    if (IsPendingState(currentState)) {
+        return 0;
+    }
+    // Without SERVICE_ACCEPT_PAUSE_CONTINUE by design; see the declaration.
+    return SERVICE_ACCEPT_STOP |
+           SERVICE_ACCEPT_SHUTDOWN |
+           SERVICE_ACCEPT_SESSIONCHANGE |
+           SERVICE_ACCEPT_POWEREVENT;
+}
+
 void AntivirusService::SetServiceStatus(DWORD currentState, DWORD win32ExitCode, DWORD waitHint) {
     static DWORD checkPoint = 1;
 
@@ -1786,21 +1784,8 @@ void AntivirusService::SetServiceStatus(DWORD currentState, DWORD win32ExitCode,
     m_serviceStatus.dwCurrentState = currentState;
     m_serviceStatus.dwWin32ExitCode = win32ExitCode;
     m_serviceStatus.dwWaitHint = waitHint;
-
-    if (currentState == SERVICE_START_PENDING ||
-        currentState == SERVICE_STOP_PENDING ||
-        currentState == SERVICE_PAUSE_PENDING ||
-        currentState == SERVICE_CONTINUE_PENDING) {
-        m_serviceStatus.dwControlsAccepted = 0;
-        m_serviceStatus.dwCheckPoint = checkPoint++;
-    } else {
-        m_serviceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP |
-                                           SERVICE_ACCEPT_SHUTDOWN |
-                                           SERVICE_ACCEPT_PAUSE_CONTINUE |
-                                           SERVICE_ACCEPT_SESSIONCHANGE |
-                                           SERVICE_ACCEPT_POWEREVENT;
-        m_serviceStatus.dwCheckPoint = 0;
-    }
+    m_serviceStatus.dwControlsAccepted = ControlsAccepted(currentState);
+    m_serviceStatus.dwCheckPoint = IsPendingState(currentState) ? checkPoint++ : 0;
 
     if (currentState == SERVICE_RUNNING || currentState == SERVICE_STOPPED) {
         m_serviceStatus.dwCheckPoint = 0;

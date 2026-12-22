@@ -8,6 +8,7 @@
  * - singleton identity
  * - safe status-report surface before service startup
  * - control-handler return values for non-destructive control codes
+ * - the SCM controls the service accepts: never pause or continue (task 441)
  */
 
 #include "pch.h"
@@ -93,6 +94,46 @@ TEST(AntivirusServiceTest, ControlHandlerReturnsExpectedCodesForSafeCommands) {
         SERVICE_CONTROL_POWEREVENT, 0xFFFFFFFFu, nullptr, nullptr), static_cast<DWORD>(NO_ERROR));
     EXPECT_EQ(SSS::AntivirusService::ServiceCtrlHandler(
         0xFFFFFFFFu, 0, nullptr, nullptr), static_cast<DWORD>(ERROR_CALL_NOT_IMPLEMENTED));
+}
+
+// Task 441: a paused service paused real-time protection with no time limit, so any
+// administrator's `sc pause` switched protection off while the service still showed as
+// running. Pause and continue are accepted in no state; the SCM then refuses them with
+// ERROR_INVALID_SERVICE_CONTROL (1052) before they reach the handler.
+TEST(AntivirusServiceTest, PauseAndContinueAreAcceptedInNoState) {
+    const DWORD states[] = {SERVICE_STOPPED,          SERVICE_START_PENDING,
+                            SERVICE_STOP_PENDING,     SERVICE_RUNNING,
+                            SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING,
+                            SERVICE_PAUSED};
+    for (const DWORD state : states) {
+        EXPECT_EQ(SSS::AntivirusService::ControlsAccepted(state) &
+                      static_cast<DWORD>(SERVICE_ACCEPT_PAUSE_CONTINUE),
+                  0u)
+            << "state " << state;
+    }
+}
+
+// The whole set while running, so adding or dropping a control is a deliberate change.
+TEST(AntivirusServiceTest, RunningServiceAcceptsStopShutdownSessionAndPowerControls) {
+    constexpr DWORD expected = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN |
+                               SERVICE_ACCEPT_SESSIONCHANGE | SERVICE_ACCEPT_POWEREVENT;
+    EXPECT_EQ(SSS::AntivirusService::ControlsAccepted(SERVICE_RUNNING), expected);
+}
+
+TEST(AntivirusServiceTest, PendingStatesAcceptNoControl) {
+    const DWORD pending[] = {SERVICE_START_PENDING, SERVICE_STOP_PENDING,
+                             SERVICE_PAUSE_PENDING, SERVICE_CONTINUE_PENDING};
+    for (const DWORD state : pending) {
+        EXPECT_EQ(SSS::AntivirusService::ControlsAccepted(state), 0u) << "state " << state;
+    }
+}
+
+// A pause or continue that still reaches the handler is refused as not implemented.
+TEST(AntivirusServiceTest, ControlHandlerRefusesPauseAndContinue) {
+    EXPECT_EQ(SSS::AntivirusService::ServiceCtrlHandler(
+        SERVICE_CONTROL_PAUSE, 0, nullptr, nullptr), static_cast<DWORD>(ERROR_CALL_NOT_IMPLEMENTED));
+    EXPECT_EQ(SSS::AntivirusService::ServiceCtrlHandler(
+        SERVICE_CONTROL_CONTINUE, 0, nullptr, nullptr), static_cast<DWORD>(ERROR_CALL_NOT_IMPLEMENTED));
 }
 
 }  // namespace

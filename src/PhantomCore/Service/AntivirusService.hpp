@@ -130,6 +130,22 @@ public:
      */
     static DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD eventType, LPVOID eventData, LPVOID context);
 
+    /**
+     * @brief SCM controls the service accepts while it reports a given state
+     *
+     * Pause and continue are never accepted. Pausing the service would pause
+     * real-time protection with no time limit, so any administrator's
+     * `sc pause` could switch protection off while the service still shows
+     * as running (task 441). The SCM refuses a control the service does not
+     * accept with ERROR_INVALID_SERVICE_CONTROL (1052) and never delivers it.
+     * The product's own pause feature is the authenticated PauseProtection
+     * IPC command, which takes 1 to 1440 minutes and resumes by itself.
+     *
+     * @param currentState SERVICE_* state about to be reported
+     * @return SERVICE_ACCEPT_* mask; zero while a transition is pending
+     */
+    [[nodiscard]] static DWORD ControlsAccepted(DWORD currentState) noexcept;
+
     // ========================================================================
     // LIFECYCLE MANAGEMENT
     // ========================================================================
@@ -179,8 +195,6 @@ private:
     // Internal handlers called by static wrappers
     void OnStart(DWORD argc, LPWSTR* argv);
     void OnStop();
-    void OnPause();
-    void OnContinue();
     void OnShutdown();
     void OnSessionChange(DWORD eventType, WTSSESSION_NOTIFICATION* notification);
     void OnPowerEvent(DWORD eventType, POWERBROADCAST_SETTING* setting);
