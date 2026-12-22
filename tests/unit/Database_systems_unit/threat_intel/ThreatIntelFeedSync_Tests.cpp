@@ -1072,3 +1072,214 @@ TEST(FeedRequestQuota, TheLimitThatFreesLastIsTheOneNamed) {
     EXPECT_GT(mgr->GetFeedStats("feodotracker")->nextScheduledSync.load(), SecondOf(NowMs() + kHourMs))
         << "the feed was scheduled for when the minute frees, and would be refused again";
 }
+
+// ============================================================================
+// Retry-After (task 431b): WaitForRateLimit waited at most five minutes for it and then sent
+// anyway, WinINet's parse cut it to an hour, and the injected transport ignored it.
+// ============================================================================
+
+namespace {
+/// Answers the first @p refusals requests with @p status and Retry-After: @p retryAfter, every
+/// later one with 200; every answer carries the Feodo list. Counts requests.
+class RetryAfterHttpClient final : public IHttpClient {
+public:
+    RetryAfterHttpClient(int status, std::string retryAfter, int refusals = 1)
+        : m_status(status), m_retryAfter(std::move(retryAfter)), m_refusals(refusals) {}
+
+    HttpResponse Execute(const HttpRequest&) override {
+        HttpResponse r;
+        if (requests.fetch_add(1) < m_refusals) {
+            r.statusCode = m_status;
+            r.statusMessage = m_status == 200 ? "OK" : "Too Many Requests";
+            r.headers["Retry-After"] = m_retryAfter;
+        } else {
+            r.statusCode = 200;
+            r.statusMessage = "OK";
+        }
+        const std::string body = kFeodoBody;
+        r.body.assign(body.begin(), body.end());
+        return r;
+    }
+    std::future<HttpResponse> ExecuteAsync(const HttpRequest& request) override {
+        std::promise<HttpResponse> p;
+        p.set_value(Execute(request));
+        return p.get_future();
+    }
+    void SetDefaultHeaders(const std::unordered_map<std::string, std::string>&) override {}
+    void SetProxy(const std::string&) override {}
+    std::string GetLastError() const override { return {}; }
+
+    std::atomic<int> requests{0};
+
+private:
+    int m_status;
+    std::string m_retryAfter;
+    int m_refusals;
+};
+
+/// The feed history document that holds only a Retry-After for @p feedId.
+std::string RetryAfterHistory(const char* feedId, uint64_t untilMs) {
+    nlohmann::json document;
+    document[feedId]["retryAfterMs"] = untilMs;
+    return document.dump();
+}
+}  // namespace
+
+TEST(FeedRetryAfter, ALongRetryAfterDefersTheFeedInsteadOfSendingEarly) {
+    // An hour and a half: past both the five-minute wait and the one-hour parse of old.
+    auto http = std::make_shared<RetryAfterHttpClient>(429, "5400");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo(6 * 3600)));
+    const uint64_t before = Now();
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t after = Now();
+    const auto* stats = mgr->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_GE(stats->nextScheduledSync.load(), before + 5400) << "the retry is due before the provider's Retry-After";
+    EXPECT_LE(stats->nextScheduledSync.load(), after + 5401);
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto early = mgr->SyncFeed("feodotracker");
+    const auto took = std::chrono::steady_clock::now() - started;
+    EXPECT_FALSE(early.success);
+    EXPECT_EQ(1, http->requests.load()) << "a request went out before the provider's Retry-After";
+    EXPECT_NE(std::string::npos, early.errorMessage.find("Retry-After")) << early.errorMessage;
+    EXPECT_EQ(FeedSyncStatus::RateLimited, stats->status.load());
+    EXPECT_EQ(1u, stats->consecutiveErrors.load()) << "the sync that sent nothing counted as a failure";
+    EXPECT_LT(took, std::chrono::seconds(5)) << "the sync waited for the Retry-After instead of refusing";
+    EXPECT_GE(stats->nextScheduledSync.load(), before + 5400) << "the refused sync was rescheduled early";
+}
+
+TEST(FeedRetryAfter, ARestartKeepsTheProvidersRetryAfter) {
+    auto http = std::make_shared<RetryAfterHttpClient>(429, "3600");
+    std::string history;
+    uint64_t heldUntil = 0;
+    {
+        auto first = StartedManager(http);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(first->AddFeed(Feodo()));
+        const uint64_t before = NowMs();
+        EXPECT_FALSE(first->SyncFeed("feodotracker").success);
+        const uint64_t after = NowMs();
+        history = first->CaptureState();
+        heldUntil = nlohmann::json::parse(history).at("feodotracker").value("retryAfterMs", uint64_t{0});
+        EXPECT_GE(heldUntil, before + kHourMs) << history;
+        EXPECT_LE(heldUntil, after + kHourMs) << history;
+    }
+    auto next = StartedManager(http);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->RestoreState(history));
+    ASSERT_TRUE(next->AddFeed(Feodo()));  // added after the restore, as the store does
+    EXPECT_FALSE(next->SyncFeed("feodotracker").success);
+    EXPECT_EQ(1, http->requests.load()) << "a restart sent a request before the provider's Retry-After";
+    EXPECT_EQ(SecondOf(heldUntil), next->GetFeedStats("feodotracker")->nextScheduledSync.load());
+}
+
+TEST(FeedRetryAfter, AFeedNotRegisteredThisRunKeepsItsRetryAfter) {
+    auto mgr = StartedManager(std::make_shared<ScriptedHttpClient>(200, kFeodoBody));
+    ASSERT_TRUE(mgr);
+    const uint64_t heldUntil = NowMs() + 600000;
+    ASSERT_TRUE(mgr->RestoreState(RetryAfterHistory("abuseipdb", heldUntil)));
+    const auto captured = nlohmann::json::parse(mgr->CaptureState());
+    ASSERT_TRUE(captured.contains("abuseipdb")) << captured.dump();
+    EXPECT_EQ(heldUntil, captured.at("abuseipdb").value("retryAfterMs", uint64_t{0})) << captured.dump();
+}
+
+TEST(FeedRetryAfter, ARetryAfterLongerThanADayIsHeldToADay) {
+    auto http = std::make_shared<RetryAfterHttpClient>(429, "99999999999999999999");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo(6 * 3600)));
+    const uint64_t before = Now();
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t after = Now();
+    const uint64_t next = mgr->GetFeedStats("feodotracker")->nextScheduledSync.load();
+    EXPECT_GE(next, before + 86400) << "the provider's Retry-After was cut short";
+    EXPECT_LE(next, after + 86401) << "one answer held the feed back for more than a day";
+}
+
+TEST(FeedRetryAfter, ARestoredRetryAfterIsHeldToADay) {
+    // Ten days ahead can only come from a clock that was set back since it was written.
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    const uint64_t before = NowMs();
+    ASSERT_TRUE(mgr->RestoreState(RetryAfterHistory("feodotracker", before + 10 * kDayMs)));
+    const uint64_t after = NowMs();
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success) << "the restored Retry-After was not held";
+    EXPECT_EQ(0, http->requests.load());
+    const uint64_t next = mgr->GetFeedStats("feodotracker")->nextScheduledSync.load();
+    EXPECT_GE(next, SecondOf(before + kDayMs));
+    EXPECT_LE(next, SecondOf(after + kDayMs)) << "a Retry-After ten days ahead held the feed past a day";
+}
+
+TEST(FeedRetryAfter, AShortRetryAfterKeepsTheBackoffAndThenLetsTheFeedAsk) {
+    auto http = std::make_shared<RetryAfterHttpClient>(503, "1");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo(6 * 3600)));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_GE(mgr->GetFeedStats("feodotracker")->nextScheduledSync.load(), Now() + 295)
+        << "a one-second Retry-After shortened the 300 s failure backoff";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    EXPECT_TRUE(mgr->SyncFeed("feodotracker").success) << "the feed was held past its Retry-After";
+    EXPECT_EQ(2, http->requests.load());
+}
+
+TEST(FeedRetryAfter, ANewConfigurationKeepsTheProvidersRetryAfter) {
+    auto http = std::make_shared<RetryAfterHttpClient>(429, "3600");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    ASSERT_TRUE(mgr->UpdateFeed("feodotracker", Feodo()));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_EQ(1, http->requests.load()) << "UpdateFeed let a request out before the provider's Retry-After";
+}
+
+TEST(FeedRetryAfter, ARetryAfterOnASuccessHoldsNothing) {
+    // The header has a meaning on a refusal or an outage; a served list is not either.
+    auto http = std::make_shared<RetryAfterHttpClient>(200, "3600");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_TRUE(mgr->SyncFeed("feodotracker").success) << "a successful answer held the feed";
+    EXPECT_EQ(2, http->requests.load());
+}
+
+TEST(FeedRetryAfter, TheHeaderIsFoundInAnyCaseAndReadOnlyAsSeconds) {
+    const auto wait = [](const char* name, const char* value) {
+        HttpResponse response;
+        response.statusCode = 429;
+        response.headers[name] = value;
+        return response.GetRetryAfter();
+    };
+    EXPECT_EQ(std::optional<uint32_t>(120), wait("Retry-After", "120"));
+    EXPECT_EQ(std::optional<uint32_t>(30), wait("retry-after", " 30\t")) << "HTTP/2 names its fields in lower case";
+    EXPECT_EQ(std::optional<uint32_t>(0), wait("RETRY-AFTER", "0"));
+    EXPECT_EQ(std::optional<uint32_t>(5400), wait("Retry-after", "5400")) << "a wait past an hour was cut short";
+    EXPECT_EQ(std::optional<uint32_t>(HttpResponse::kMaxRetryAfterSeconds), wait("Retry-After", "86401"));
+    EXPECT_EQ(std::optional<uint32_t>(HttpResponse::kMaxRetryAfterSeconds),
+              wait("Retry-After", "99999999999999999999")) << "a wait too long for an integer was dropped";
+    EXPECT_EQ(std::nullopt, wait("Retry-After", "-5"));
+    EXPECT_EQ(std::nullopt, wait("Retry-After", "1.5"));
+    EXPECT_EQ(std::nullopt, wait("Retry-After", "12 34"));
+    EXPECT_EQ(std::nullopt, wait("Retry-After", " "));
+    EXPECT_EQ(std::nullopt, wait("X-Retry-After", "60")) << "another field was read as Retry-After";
+    EXPECT_EQ(std::nullopt, HttpResponse{}.GetRetryAfter());
+}
+
+TEST(FeedRetryAfter, AHistoryRestoredLaterDoesNotShortenTheHold) {
+    // A restore that names no Retry-After for the feed holds it for no less than it is held.
+    auto http = std::make_shared<RetryAfterHttpClient>(429, "3600");
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    ASSERT_TRUE(mgr->RestoreState(R"({"feodotracker":{"lastSync":5}})"));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_EQ(1, http->requests.load()) << "the restore released the provider's Retry-After";
+}

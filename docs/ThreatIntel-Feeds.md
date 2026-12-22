@@ -82,6 +82,15 @@ with the feed's sync history, so a restart does not reset a window.
 A feed has no burst or token-bucket setting: the windows already hold every minute, hour and
 day to its limit, and a bucket would let its burst through on top of its rate.
 
+A provider that refuses a request with `Retry-After` gets no request from that feed before the
+time it names. The feed's next sync is scheduled for that time, or later when the failed-sync
+backoff asks for longer. A sync started before then, manual or scheduled, sends nothing and
+ends `RateLimited` without counting as a failed sync. The time is kept with the feed's sync
+history, so a restart does not ask early. A wait longer than 24 hours is held to 24 hours: a
+daily quota frees within a day, and a provider that still wants the wait says so again. Only
+the delay-seconds form of `Retry-After` is read. A value written as a date holds nothing, and
+the feed is retried on the failed-sync backoff.
+
 ## What this means for shipped detection content
 
 Because of these terms, the malware-hash section of the shipped signature database holds only

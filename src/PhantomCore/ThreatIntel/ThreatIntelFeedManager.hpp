@@ -233,10 +233,10 @@ struct RateLimitConfig {
     uint32_t minIntervalMs = 100;           ///< Minimum interval between requests (ms)
     
     // Runtime state (not persisted). The minute, hour and day counts are the feed's
-    // FeedRequestWindow, which a new configuration does not reset. A provider's Retry-After
-    // is applied to every feed: no configuration may ignore it.
+    // FeedRequestWindow and a provider's Retry-After is its FeedContext::retryAfterUntilMs,
+    // which a new configuration does not reset. The Retry-After holds every feed: no
+    // configuration may ignore it.
     mutable std::atomic<uint64_t> lastRequestTime{0};
-    mutable std::atomic<uint64_t> retryAfterTime{0};
     
     // Default constructor
     RateLimitConfig() = default;
@@ -247,8 +247,7 @@ struct RateLimitConfig {
         , requestsPerHour(other.requestsPerHour)
         , requestsPerDay(other.requestsPerDay)
         , minIntervalMs(other.minIntervalMs)
-        , lastRequestTime(0)
-        , retryAfterTime(0) {}
+        , lastRequestTime(0) {}
     
     // Copy assignment - copies config but resets runtime state
     RateLimitConfig& operator=(const RateLimitConfig& other) noexcept {
@@ -258,7 +257,6 @@ struct RateLimitConfig {
             requestsPerDay = other.requestsPerDay;
             minIntervalMs = other.minIntervalMs;
             lastRequestTime.store(0, std::memory_order_relaxed);
-            retryAfterTime.store(0, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -269,8 +267,7 @@ struct RateLimitConfig {
         , requestsPerHour(other.requestsPerHour)
         , requestsPerDay(other.requestsPerDay)
         , minIntervalMs(other.minIntervalMs)
-        , lastRequestTime(other.lastRequestTime.load(std::memory_order_relaxed))
-        , retryAfterTime(other.retryAfterTime.load(std::memory_order_relaxed)) {}
+        , lastRequestTime(other.lastRequestTime.load(std::memory_order_relaxed)) {}
     
     // Move assignment
     RateLimitConfig& operator=(RateLimitConfig&& other) noexcept {
@@ -280,7 +277,6 @@ struct RateLimitConfig {
             requestsPerDay = other.requestsPerDay;
             minIntervalMs = other.minIntervalMs;
             lastRequestTime.store(other.lastRequestTime.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            retryAfterTime.store(other.retryAfterTime.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         return *this;
     }
@@ -1223,7 +1219,15 @@ struct HttpResponse {
         return statusCode >= 500 && statusCode < 600;
     }
     
-    /// @brief Get Retry-After header value in seconds
+    /// The longest wait a Retry-After is held to (task 431b). A daily quota frees within a
+    /// day; a longer value, from a broken server or proxy, would stop the feed for good, and
+    /// a provider that still wants the wait repeats it.
+    static constexpr uint32_t kMaxRetryAfterSeconds = 24 * 60 * 60;
+    
+    /// @brief The wait in seconds a Retry-After header in delay-seconds form asks for: the
+    ///        header found whatever the letter case of its name, blanks around the value
+    ///        ignored, a longer wait held to kMaxRetryAfterSeconds. nullopt when there is no
+    ///        such header or its value is not a whole number of seconds.
     [[nodiscard]] std::optional<uint32_t> GetRetryAfter() const;
 };
 
@@ -1647,9 +1651,10 @@ public:
     [[nodiscard]] bool LoadConfigs(const std::filesystem::path& path);
     
     /**
-     * @brief Every feed's sync history - last success, success count, indicator count, and
-     *        the requests of the last day its minute, hour and day quotas count (tasks 413b,
-     *        431a) - as a JSON object keyed by feed id, for the store to keep with its database.
+     * @brief Every feed's sync history - last success, success count, indicator count, the
+     *        requests of the last day its minute, hour and day quotas count (tasks 413b, 431a),
+     *        and a provider's Retry-After still running (task 431b) - as a JSON object keyed
+     *        by feed id, for the store to keep with its database.
      */
     [[nodiscard]] std::string CaptureState() const;
     
@@ -1661,7 +1666,9 @@ public:
      * its regular schedule instead of downloading again at every start (task 413), and
      * the requests it sent still count against its quotas (task 413b). A last success
      * later than now is not restored; a request time later than now counts as sent now.
-     * History written before request times were kept restores with none on record.
+     * History written before request times were kept restores with none on record. A
+     * provider's Retry-After still holds the feed (task 431b), at most
+     * HttpResponse::kMaxRetryAfterSeconds from now.
      *
      * @return false when @p json is not such an object; nothing is restored then.
      */
@@ -1689,6 +1696,9 @@ private:
         /// Requests of the last day, held against config.rateLimit's minute, hour and day quotas.
         /// Kept here, not in rateLimit, so the configuration UpdateFeed installs keeps the count.
         FeedRequestWindow requests;
+        /// No request before this time (ms since the epoch): the provider's Retry-After
+        /// (task 431b). Kept here for the same reason as requests.
+        std::atomic<uint64_t> retryAfterUntilMs{0};
         std::atomic<bool> cancelRequested{false};
         std::atomic<bool> syncInProgress{false};
         std::chrono::steady_clock::time_point lastSyncStart;
@@ -1700,6 +1710,7 @@ private:
         uint64_t totalSuccessfulSyncs = 0;
         uint64_t totalIOCsFetched = 0;
         std::vector<uint64_t> requestTimesMs;  ///< FeedRequestWindow::Settled, oldest first
+        uint64_t retryAfterUntilMs = 0;        ///< Later than the restore, at most a day after it
     };
     
     struct SyncTask {
@@ -1771,20 +1782,24 @@ private:
         SyncProgressCallback progressCallback = nullptr
     );
     
-    /// @brief Wait out minIntervalMs and a server's Retry-After before the feed's request, each
-    ///        bounded; false when the sync is cancelled meanwhile. The minute, hour and day
-    ///        quotas are RequestQuotaFullUntil's.
+    /// @brief Wait out minIntervalMs before the feed's request, bounded; false when the sync
+    ///        is cancelled meanwhile. The quotas and the provider's Retry-After are
+    ///        RequestQuotaFullUntil's, which refuses the request instead of waiting.
     [[nodiscard]] bool WaitForRateLimit(FeedContext& context);
     
-    /// @brief 0 when the feed's minute, hour and day quotas have room for a request at
-    ///        @p nowMs; otherwise the time (ms) the last of the full windows frees, @p reason
-    ///        naming its limit.
+    /// @brief 0 when the feed may send a request at @p nowMs: its minute, hour and day quotas
+    ///        have room and its provider's Retry-After has passed; otherwise the time (ms) it
+    ///        may, @p reason naming what frees last.
     [[nodiscard]] static uint64_t RequestQuotaFullUntil(FeedContext& context, uint64_t nowMs,
                                                         std::string& reason);
     
     /// @brief Count the request the feed hands to a transport now against its minute, hour
     ///        and day quotas. Returns the time it was counted at.
     static uint64_t CountRequestSent(FeedContext& context);
+    
+    /// @brief Hold every request of the feed until @p untilMs, the time (ms) its provider's
+    ///        Retry-After named. A hold that runs longer is kept.
+    static void HoldRequestsUntil(FeedContext& context, uint64_t untilMs);
     
     /// @brief Handle authentication
     [[nodiscard]] bool PrepareAuthentication(FeedContext& context, HttpRequest& request);
@@ -1809,11 +1824,13 @@ private:
     void ScheduleInitialSync(FeedContext& context);
     
     /// @brief Schedule the retry of a failed sync (Config::failedSyncRetrySeconds, doubled per
-    ///        consecutive failure, capped at the feed's interval).
+    ///        consecutive failure, capped at the feed's interval), and not before the
+    ///        provider's Retry-After.
     void ScheduleRetryAfterFailure(FeedContext& context);
     
-    /// @brief Schedule the next attempt of a sync one of its quotas refused for when the
-    ///        window frees (@p freesAtMs), rounded up to the scheduler's whole seconds.
+    /// @brief Schedule the next attempt of a sync that one of its quotas or its provider's
+    ///        Retry-After refused for when a request may go out (@p freesAtMs), rounded up to
+    ///        the scheduler's whole seconds.
     static void ScheduleWhenQuotaFrees(FeedContext& context, uint64_t freesAtMs);
     
     /// @brief Give a feed the sync history RestoreState read for it: its requests of the last

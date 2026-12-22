@@ -1232,33 +1232,31 @@ HttpRequest HttpRequest::Post(const std::string& url, const std::string& body) {
 // ============================================================================
 
 std::optional<uint32_t> HttpResponse::GetRetryAfter() const {
-    // Check both cases - HTTP headers are case-insensitive
-    auto it = headers.find("Retry-After");
-    if (it == headers.end()) {
-        it = headers.find("retry-after");
-    }
-    if (it == headers.end()) {
-        it = headers.find("RETRY-AFTER");
-    }
-    if (it == headers.end()) return std::nullopt;
-    
-    // Validate header value length
-    if (it->second.empty() || it->second.size() > 20) {
+    // Field names are case-insensitive, and HTTP/2 sends them in lower case.
+    constexpr std::string_view kName = "retry-after";
+    const auto field = std::find_if(headers.begin(), headers.end(), [&kName](const auto& header) {
+        return std::equal(header.first.begin(), header.first.end(), kName.begin(), kName.end(),
+                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+    });
+    if (field == headers.end()) {
         return std::nullopt;
     }
-    
-    // Parse integer value with bounds checking
-    uint32_t value = 0;
-    auto [ptr, ec] = std::from_chars(it->second.data(), 
-                                      it->second.data() + it->second.size(), 
-                                      value);
-    if (ec == std::errc() && ptr == it->second.data() + it->second.size()) {
-        // Clamp to reasonable maximum (1 hour)
-        constexpr uint32_t MAX_RETRY_AFTER = 3600;
-        return std::min(value, MAX_RETRY_AFTER);
+    std::string_view value = field->second;
+    const size_t first = value.find_first_not_of(" \t");
+    if (first == std::string_view::npos) {
+        return std::nullopt;
     }
-    
-    return std::nullopt;
+    value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
+    // delay-seconds = 1*DIGIT (RFC 9110, section 10.2.3). The count saturates at the most a
+    // wait is held to, so a value too long for any integer is held to it like any other.
+    uint32_t seconds = 0;
+    for (const char c : value) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        seconds = std::min(seconds * 10 + static_cast<uint32_t>(c - '0'), kMaxRetryAfterSeconds);
+    }
+    return seconds;
 }
 
 // ============================================================================
@@ -2751,6 +2749,10 @@ std::string ThreatIntelFeedManager::CaptureState() const {
             if (auto sent = context->requests.Snapshot(nowMs); !sent.empty()) {
                 root[feedId]["requestTimesMs"] = std::move(sent);
             }
+            // A provider's Retry-After still running, so a restart does not ask early (task 431b).
+            if (const uint64_t held = context->retryAfterUntilMs.load(std::memory_order_acquire); held > nowMs) {
+                root[feedId]["retryAfterMs"] = held;
+            }
         }
         // A restored entry whose feed was never added this run is kept, so a feed that is
         // registered only some of the time does not lose its history.
@@ -2763,6 +2765,9 @@ std::string ThreatIntelFeedManager::CaptureState() const {
                 };
                 if (auto sent = FeedRequestWindow::Settled(restored.requestTimesMs, nowMs); !sent.empty()) {
                     root[feedId]["requestTimesMs"] = std::move(sent);
+                }
+                if (restored.retryAfterUntilMs > nowMs) {
+                    root[feedId]["retryAfterMs"] = restored.retryAfterUntilMs;
                 }
             }
         }
@@ -2811,6 +2816,12 @@ bool ThreatIntelFeedManager::RestoreState(std::string_view json) {
                 }
                 restored.requestTimesMs = FeedRequestWindow::Settled(std::move(restored.requestTimesMs), nowMs);
             }
+            // A Retry-After that has passed holds nothing. One further ahead than any wait is
+            // held to comes from a clock set back since, and is held to that (task 431b).
+            if (const uint64_t held = number("retryAfterMs"); held > nowMs) {
+                restored.retryAfterUntilMs =
+                    std::min(held, nowMs + uint64_t{HttpResponse::kMaxRetryAfterSeconds} * 1000);
+            }
             parsed.emplace(feedId, std::move(restored));
         }
 
@@ -2834,6 +2845,8 @@ void ThreatIntelFeedManager::ApplyRestoredState(FeedContext& context, const Rest
     // done since (task 413b).
     context.requests.Restore(restored.requestTimesMs, ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(),
                              RequestTimesToKeep(context.config.rateLimit));
+    // A Retry-After its provider gave an earlier run holds this run's requests too (task 431b).
+    HoldRequestsUntil(context, restored.retryAfterUntilMs);
     // Only an older run's history is restored: a feed that synced in this run already
     // knows better.
     if (context.stats.lastSuccessfulSync.load(std::memory_order_acquire) != 0) {
@@ -3217,8 +3230,9 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
     
     EmitEvent(FeedEventType::SyncStarted, context.config.feedId);
     
-    // Set when one of the feed's quotas has no room for its request: the time (ms) the
-    // window frees. Such a sync sends nothing and is not a failure (tasks 413b, 431a).
+    // Set when one of the feed's quotas has no room for its request, or its provider's
+    // Retry-After has not passed: the time (ms) a request may go out. Such a sync sends
+    // nothing and is not a failure (tasks 413b, 431).
     uint64_t quotaFullUntilMs = 0;
     
     try {
@@ -3255,6 +3269,12 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
         HttpResponse response = FetchFeedData(context, url);
         
         if (!response.IsSuccess()) {
+            // A provider that says when to ask again gets no request from this feed before
+            // then, however the next sync is started (task 431b).
+            if (const auto wait = response.GetRetryAfter(); wait && *wait > 0) {
+                HoldRequestsUntil(context, ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs() +
+                                               uint64_t{*wait} * 1000);
+            }
             result.httpErrors++;
             result.errorCode = std::to_string(response.statusCode);
             result.errorMessage = response.error.empty() ? response.statusMessage : response.error;
@@ -3391,7 +3411,7 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
             const unsigned long long freesIn = quotaFullUntilMs > nowMs
                 ? static_cast<unsigned long long>((quotaFullUntilMs - nowMs + 999) / 1000) : 0ULL;
             SS_LOG_WARN(L"ThreatIntelFeedManager",
-                        L"Feed '%S' not synced, no request sent: %S; the window frees in %llu s",
+                        L"Feed '%S' not synced, no request sent: %S; a request may go out in %llu s",
                         context.config.feedId.c_str(), result.errorMessage.c_str(), freesIn);
         } else {
             // An endpoint that carries its credential in the URL may echo it in an error,
@@ -3964,95 +3984,13 @@ HttpResponse ThreatIntelFeedManager::FetchFeedData(
         response.headers["Content-Type"] = std::string(headerBuffer, std::min(headerSize, static_cast<DWORD>(sizeof(headerBuffer) - 1)));
     }
     
-    /**
-     * @brief Retry-After Header Processing (RFC 7231 Section 7.1.3)
-     * 
-     * The Retry-After response header indicates how long the client should wait
-     * before making a follow-up request. This is critical for rate limiting compliance.
-     * 
-     * Format can be either:
-     * - HTTP-date: "Wed, 21 Oct 2015 07:28:00 GMT"
-     * - delay-seconds: "120" (wait 120 seconds)
-     * 
-     * We store this in rateLimit.retryAfterTime as absolute timestamp for WaitForRateLimit.
-     */
-    char retryAfterBuffer[128] = {0};
-    DWORD retryAfterSize = sizeof(retryAfterBuffer) - 1;
-    DWORD headerIndex = 0;  // Start from first header
-    
-    // Query Retry-After header using custom header query
-    const char* retryAfterHeaderName = "Retry-After";
-    if (HttpQueryInfoA(hRequest.get(), HTTP_QUERY_CUSTOM,
-                       retryAfterBuffer, &retryAfterSize, &headerIndex)) {
-        // This approach doesn't work directly for custom headers
-        // Use raw headers instead
-    }
-    
-    // Alternative: Get all headers and parse Retry-After
-    char rawHeaders[4096] = {0};
-    DWORD rawHeadersSize = sizeof(rawHeaders) - 1;
-    if (HttpQueryInfoA(hRequest.get(), HTTP_QUERY_RAW_HEADERS_CRLF,
-                       rawHeaders, &rawHeadersSize, nullptr)) {
-        rawHeaders[sizeof(rawHeaders) - 1] = '\0';
-        
-        // Search for Retry-After header (case-insensitive)
-        std::string headersStr(rawHeaders, rawHeadersSize);
-        std::string searchKey = "Retry-After:";
-        
-        // Convert to lowercase for case-insensitive search
-        std::string headersLower = headersStr;
-        std::transform(headersLower.begin(), headersLower.end(), headersLower.begin(), 
-                      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::string searchKeyLower = "retry-after:";
-        
-        size_t pos = headersLower.find(searchKeyLower);
-        if (pos != std::string::npos) {
-            // Find the value (after colon, before CRLF)
-            size_t valueStart = pos + searchKeyLower.size();
-            
-            // Skip leading whitespace
-            while (valueStart < headersStr.size() && 
-                   (headersStr[valueStart] == ' ' || headersStr[valueStart] == '\t')) {
-                valueStart++;
-            }
-            
-            // Find end of value (CRLF or end of string)
-            size_t valueEnd = headersStr.find("\r\n", valueStart);
-            if (valueEnd == std::string::npos) {
-                valueEnd = headersStr.size();
-            }
-            
-            std::string retryAfterValue = headersStr.substr(valueStart, valueEnd - valueStart);
-            response.headers["Retry-After"] = retryAfterValue;
-            
-            // Parse the value and update rate limit state
-            if (!retryAfterValue.empty() && context.rateLimit) {
-                // Try to parse as seconds (most common)
-                uint32_t retrySeconds = 0;
-                auto [ptr, ec] = std::from_chars(
-                    retryAfterValue.data(),
-                    retryAfterValue.data() + retryAfterValue.size(),
-                    retrySeconds
-                );
-                
-                if (ec == std::errc()) {
-                    // Successfully parsed as integer seconds
-                    // Clamp to reasonable maximum (1 hour)
-                    retrySeconds = std::min(retrySeconds, 3600u);
-                    
-                    // Calculate absolute timestamp and store in rate limit config
-                    const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
-                    const uint64_t retryAfterMs = nowMs + (static_cast<uint64_t>(retrySeconds) * 1000);
-                    context.rateLimit->retryAfterTime.store(retryAfterMs, std::memory_order_release);
-                    
-                    // Update feed status to rate limited
-                    if (response.statusCode == 429) {
-                        context.stats.status.store(FeedSyncStatus::RateLimited, std::memory_order_release);
-                    }
-                }
-                // Note: HTTP-date format parsing could be added here if needed
-            }
-        }
+    // The provider's Retry-After goes back with the response, as the injected client's does;
+    // ExecuteSync applies it for either transport (task 431b).
+    char retryAfter[128] = {0};
+    DWORD retryAfterSize = sizeof(retryAfter) - 1;
+    if (HttpQueryInfoA(hRequest.get(), HTTP_QUERY_RETRY_AFTER, retryAfter, &retryAfterSize, nullptr)) {
+        response.headers["Retry-After"] =
+            std::string(retryAfter, std::min(retryAfterSize, static_cast<DWORD>(sizeof(retryAfter) - 1)));
     }
     
     // Handles automatically closed by RAII guards
@@ -4619,28 +4557,6 @@ bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context) {
         }
     }
     
-    // Check retry-after with overflow protection
-    const uint64_t retryAfter = rl.retryAfterTime.load(std::memory_order_acquire);
-    if (retryAfter > 0 && now < retryAfter) {
-        context.stats.status.store(FeedSyncStatus::RateLimited, std::memory_order_release);
-        
-        const uint64_t waitMs = retryAfter - now;
-        constexpr uint64_t MAX_RETRY_WAIT_MS = 300000;  // 5 minutes max
-        const uint64_t actualWait = std::min(waitMs, MAX_RETRY_WAIT_MS);
-        
-        // Wait in intervals for cancellation
-        constexpr uint64_t CHECK_INTERVAL_MS = 500;
-        uint64_t remaining = actualWait;
-        while (remaining > 0) {
-            if (context.cancelRequested.load(std::memory_order_acquire)) {
-                return false;
-            }
-            const uint64_t sleepTime = std::min(remaining, CHECK_INTERVAL_MS);
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleepTime));
-            remaining -= sleepTime;
-        }
-    }
-    
     rl.lastRequestTime.store(ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(), std::memory_order_release);
     
     return !context.cancelRequested.load(std::memory_order_acquire);
@@ -4653,12 +4569,17 @@ uint64_t ThreatIntelFeedManager::RequestQuotaFullUntil(FeedContext& context, uin
     const uint64_t hour = context.requests.FullUntil(nowMs, FeedRequestWindow::kHourMs, limits.requestsPerHour);
     const uint64_t minute =
         context.requests.FullUntil(nowMs, FeedRequestWindow::kMinuteMs, limits.requestsPerMinute);
+    // The provider's Retry-After holds the feed as a quota of its own (task 431b).
+    const uint64_t heldUntil = context.retryAfterUntilMs.load(std::memory_order_acquire);
+    const uint64_t retryAfter = heldUntil > nowMs ? heldUntil : 0;
     // A request may go out once every window has room, so the one that frees last is named.
-    const uint64_t fullUntil = std::max({day, hour, minute});
+    const uint64_t fullUntil = std::max({day, hour, minute, retryAfter});
     if (fullUntil == 0) {
         return 0;
     }
-    if (fullUntil == day) {
+    if (fullUntil == retryAfter) {
+        reason = "the provider's Retry-After has not passed";
+    } else if (fullUntil == day) {
         reason = "requestsPerDay " + std::to_string(limits.requestsPerDay) + " reached in the last 24 h";
     } else if (fullUntil == hour) {
         reason = "requestsPerHour " + std::to_string(limits.requestsPerHour) + " reached in the last hour";
@@ -4672,6 +4593,13 @@ uint64_t ThreatIntelFeedManager::CountRequestSent(FeedContext& context) {
     const uint64_t nowMs = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs();
     context.requests.Record(nowMs, RequestTimesToKeep(context.config.rateLimit));
     return nowMs;
+}
+
+void ThreatIntelFeedManager::HoldRequestsUntil(FeedContext& context, uint64_t untilMs) {
+    uint64_t held = context.retryAfterUntilMs.load(std::memory_order_acquire);
+    while (held < untilMs &&
+           !context.retryAfterUntilMs.compare_exchange_weak(held, untilMs, std::memory_order_acq_rel)) {
+    }
 }
 
 bool ThreatIntelFeedManager::PrepareAuthentication(FeedContext& context, HttpRequest& request) {
@@ -5352,7 +5280,10 @@ void ThreatIntelFeedManager::ScheduleRetryAfterFailure(FeedContext& context) {
     delay = std::min(delay, interval);
     
     const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
-    context.stats.nextScheduledSync.store(now + delay, std::memory_order_release);
+    // A provider's Retry-After that asks for longer than the backoff wins, rounded up to the
+    // scheduler's whole seconds as a refused sync's next attempt is (task 431b).
+    const uint64_t retryAfter = (context.retryAfterUntilMs.load(std::memory_order_acquire) + 999) / 1000;
+    context.stats.nextScheduledSync.store(std::max(now + delay, retryAfter), std::memory_order_release);
 }
 
 void ThreatIntelFeedManager::ScheduleWhenQuotaFrees(FeedContext& context, uint64_t freesAtMs) {

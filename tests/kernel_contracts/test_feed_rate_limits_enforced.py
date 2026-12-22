@@ -6,6 +6,9 @@ Every factory set requestsPerMinute, and nothing read any of the four, so the li
 declared held nothing back. The minute limit is now enforced with the hour and day limits of
 task 413b, which the FeedRequestQuota gtests drive; the other three are gone. These checks
 fail when a setting is declared that no code reads, which is how that defect looked.
+
+A provider's Retry-After holds the feed through the scheduler whichever transport carried it
+(task 431b); RetryAfterHoldsTheFeedForEitherTransport pins the WinINet side of that.
 """
 import re
 import unittest
@@ -99,6 +102,56 @@ class EveryRateLimitSettingIsRead(unittest.TestCase):
                             ("kDayMs", "requestsPerDay")):
             self.assertRegex(quota, r"FullUntil\(\s*nowMs,\s*FeedRequestWindow::" + span + r",\s*limits\." + limit + r"\)",
                              limit + " is not held to its own span")
+
+
+class RetryAfterHoldsTheFeedForEitherTransport(unittest.TestCase):
+    """Task 431b. WaitForRateLimit waited at most five minutes for a Retry-After and then sent,
+    the WinINet transport cut the value to an hour, and the injected transport ignored it. The
+    FeedRetryAfter gtests drive the hold through the injected client; the WinINet transport the
+    product sends with needs a network, so its part is pinned here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manager = read(MANAGER)
+
+        def body(signature):
+            return braced_body(cls.manager, cls.manager.find(signature))
+
+        cls.fetch = body("HttpResponse ThreatIntelFeedManager::FetchFeedData(")
+        cls.sync = body("SyncResult ThreatIntelFeedManager::ExecuteSync(")
+        cls.wait = body("bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context)")
+
+    def test_functions_found(self):
+        for name, text in (("FetchFeedData", self.fetch), ("ExecuteSync", self.sync),
+                           ("WaitForRateLimit", self.wait)):
+            self.assertTrue(text, name + " not found")
+
+    def test_wininet_hands_the_header_back_with_the_response(self):
+        self.assertRegex(self.fetch, r"HttpQueryInfoA\(\s*hRequest\.get\(\),\s*HTTP_QUERY_RETRY_AFTER,",
+                         "WinINet does not ask for the Retry-After field by its own query")
+        self.assertIn('response.headers["Retry-After"] =', self.fetch)
+        self.assertNotIn("HTTP_QUERY_RAW_HEADERS_CRLF", self.fetch,
+                         "a scan of the raw headers matches retry-after: inside another field")
+        for applied in ("GetRetryAfter(", "HoldRequestsUntil(", "retryAfterUntilMs", "rateLimit"):
+            self.assertNotIn(applied, self.fetch, "a transport applies the Retry-After itself, so "
+                                                  "the other transport's answer is treated differently")
+
+    def test_execute_sync_holds_the_feed_on_a_refusal_from_either_transport(self):
+        fetch = self.sync.find("FetchFeedData(context, url)")
+        refused = self.sync.find("if (!response.IsSuccess()) {", fetch)
+        read_at = self.sync.find("response.GetRetryAfter()", refused)
+        hold = self.sync.find("HoldRequestsUntil(context,", read_at)
+        thrown = self.sync.find("throw std::runtime_error(result.errorMessage);", refused)
+        self.assertGreater(fetch, 0)
+        self.assertGreater(refused, fetch, "the response is not checked where it comes back")
+        self.assertGreater(read_at, refused, "ExecuteSync does not read the Retry-After of a refusal")
+        self.assertGreater(hold, read_at)
+        self.assertLess(hold, thrown, "the refusal ends the sync before its Retry-After is held")
+        self.assertEqual(1, self.manager.count(".GetRetryAfter()"), "the Retry-After is read in a second place")
+
+    def test_nothing_waits_out_a_retry_after(self):
+        self.assertNotRegex(self.wait, r"(?i)retry", "WaitForRateLimit holds a worker for a Retry-After")
+        self.assertEqual(1, self.wait.count("sleep_for("), "WaitForRateLimit waits for more than minIntervalMs")
 
 
 if __name__ == "__main__":
