@@ -64,7 +64,6 @@
  *    - Evidence preservation
  *    - Metadata collection
  *    - Chain of custody tracking
- *    - Sample submission
  *
  * =============================================================================
  * ARCHITECTURE
@@ -418,6 +417,9 @@ enum class QuarantineStatus : uint8_t {
 
 /**
  * @brief Quarantine entry state.
+ *
+ * ExportDatabase writes the value to file and the REST API sends it, so a value is
+ * never renumbered or reused.
  */
 enum class QuarantineState : uint8_t {
     /// @brief Active (in quarantine)
@@ -434,9 +436,6 @@ enum class QuarantineState : uint8_t {
     
     /// @brief Failed to quarantine
     Failed = 4,
-    
-    /// @brief Submitted for analysis
-    Submitted = 5,
     
     /// @brief Awaiting reboot
     PendingReboot = 6
@@ -842,12 +841,6 @@ struct QuarantineEntry {
     /// @brief Forensics archive path
     std::wstring forensicsPath;
     
-    /// @brief Sample submitted
-    bool sampleSubmitted = false;
-    
-    /// @brief Submission ID
-    std::string submissionId;
-    
     // -------------------------------------------------------------------------
     // Notes
     // -------------------------------------------------------------------------
@@ -977,9 +970,6 @@ struct QuarantineRequest {
     
     /// @brief Preserve evidence
     bool preserveEvidence = false;
-    
-    /// @brief Submit sample
-    bool submitSample = false;
     
     /// @brief Force quarantine (skip some checks)
     bool force = false;
@@ -1150,12 +1140,6 @@ struct QuarantineManagerConfig {
     /// @brief Forensics archive path
     std::wstring forensicsPath;
     
-    /// @brief Enable sample submission
-    bool enableSampleSubmission = false;
-    
-    /// @brief Sample submission URL
-    std::string submissionUrl;
-    
     // -------------------------------------------------------------------------
     // Factory Methods
     // -------------------------------------------------------------------------
@@ -1185,7 +1169,6 @@ struct QuarantineManagerConfig {
     [[nodiscard]] static QuarantineManagerConfig CreateForensics() noexcept {
         QuarantineManagerConfig config;
         config.enableForensics = true;
-        config.enableSampleSubmission = true;
         config.secureWipeOriginal = false;  // Preserve evidence
         return config;
     }
@@ -1222,9 +1205,6 @@ struct QuarantineManagerStats {
     /// @brief Restore failures
     std::atomic<uint64_t> restoreFailures{ 0 };
     
-    /// @brief Files submitted
-    std::atomic<uint64_t> samplesSubmitted{ 0 };
-    
     /// @brief Expired entries auto-deleted
     std::atomic<uint64_t> expiredDeleted{ 0 };
 
@@ -1241,7 +1221,6 @@ struct QuarantineManagerStats {
         remediationActions.store(o.remediationActions.load(std::memory_order_relaxed), std::memory_order_relaxed);
         quarantineFailures.store(o.quarantineFailures.load(std::memory_order_relaxed), std::memory_order_relaxed);
         restoreFailures.store(o.restoreFailures.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        samplesSubmitted.store(o.samplesSubmitted.load(std::memory_order_relaxed), std::memory_order_relaxed);
         expiredDeleted.store(o.expiredDeleted.load(std::memory_order_relaxed), std::memory_order_relaxed);
     }
 
@@ -1256,7 +1235,6 @@ struct QuarantineManagerStats {
             remediationActions.store(o.remediationActions.load(std::memory_order_relaxed), std::memory_order_relaxed);
             quarantineFailures.store(o.quarantineFailures.load(std::memory_order_relaxed), std::memory_order_relaxed);
             restoreFailures.store(o.restoreFailures.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            samplesSubmitted.store(o.samplesSubmitted.load(std::memory_order_relaxed), std::memory_order_relaxed);
             expiredDeleted.store(o.expiredDeleted.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         return *this;
@@ -1275,7 +1253,6 @@ struct QuarantineManagerStats {
         remediationActions.store(0, std::memory_order_relaxed);
         quarantineFailures.store(0, std::memory_order_relaxed);
         restoreFailures.store(0, std::memory_order_relaxed);
-        samplesSubmitted.store(0, std::memory_order_relaxed);
         expiredDeleted.store(0, std::memory_order_relaxed);
     }
 };
@@ -1624,13 +1601,6 @@ public:
     // =========================================================================
     // Forensics
     // =========================================================================
-
-    /**
-     * @brief Submit sample for analysis.
-     * @param entryId Entry ID.
-     * @return Submission ID or empty on failure.
-     */
-    std::string SubmitSample(uint64_t entryId);
 
     /**
      * @brief Preserve evidence.

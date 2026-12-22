@@ -282,7 +282,6 @@ namespace {
         case QuarantineState::Deleted: return "Deleted";
         case QuarantineState::Pending: return "Pending";
         case QuarantineState::Failed: return "Failed";
-        case QuarantineState::Submitted: return "Submitted";
         case QuarantineState::PendingReboot: return "PendingReboot";
         default: return "Unknown";
     }
@@ -3716,61 +3715,6 @@ bool QuarantineManager::AddRemediationAction(
 // ============================================================================
 // FORENSICS
 // ============================================================================
-
-std::string QuarantineManager::SubmitSample(uint64_t entryId) {
-    if (!IsInitialized()) {
-        SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: Not initialized");
-        return "";
-    }
-
-    try {
-        if (!m_impl->m_config.enableSampleSubmission) {
-            SS_LOG_INFO(L"QuarantineManager", L"QuarantineManager: Sample submission is disabled");
-            return "";
-        }
-
-        if (m_impl->m_config.submissionUrl.empty()) {
-            SS_LOG_WARN(L"QuarantineManager", L"QuarantineManager: No submission URL configured");
-            return "";
-        }
-
-        auto entryOpt = GetEntry(entryId);
-        if (!entryOpt) {
-            SS_LOG_ERROR(L"QuarantineManager",
-                L"QuarantineManager: Entry not found for submission: %llu",
-                static_cast<unsigned long long>(entryId));
-            return "";
-        }
-
-        auto entry = *entryOpt;
-
-        // Generate a submission ID from the entry hash and timestamp
-        auto timestamp = system_clock::now().time_since_epoch().count();
-        auto submissionId = std::format("SS-{}-{:016X}",
-            entry.hashes.sha256.substr(0, 16), timestamp);
-
-        entry.sampleSubmitted = true;
-        entry.submissionId = submissionId;
-        if (!m_impl->m_database->UpdateEntry(ToDBEntry(entry))) {
-            SS_LOG_WARN(L"QuarantineManager",
-                L"QuarantineManager: SubmitSample: failed to persist updated entry %llu",
-                static_cast<unsigned long long>(entryId));
-        }
-        m_impl->UpdateCache(entry);
-
-        m_impl->m_stats.samplesSubmitted.fetch_add(1, std::memory_order_relaxed);
-
-        SS_LOG_INFO(L"QuarantineManager",
-            L"QuarantineManager: Sample queued for submission: %S (entry %llu)",
-            submissionId.c_str(),
-            static_cast<unsigned long long>(entryId));
-        return submissionId;
-
-    } catch (const std::exception& e) {
-        SS_LOG_ERROR(L"QuarantineManager", L"QuarantineManager: SubmitSample exception: %S", e.what());
-        return "";
-    }
-}
 
 std::wstring QuarantineManager::PreserveEvidence(uint64_t entryId) {
     if (!IsInitialized()) {
