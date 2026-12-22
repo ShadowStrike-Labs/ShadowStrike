@@ -36,7 +36,7 @@
  *    - Desktop
  *    - Pictures/Videos/Music
  *    - Root drives (C:\, D:\, etc.)
- *    - Network shares
+ *    - Never a network volume: see IsOnNetworkVolume (task 244)
  *    - Cloud sync folders (OneDrive, Dropbox)
  *
  * 2. FILE TYPES
@@ -1083,6 +1083,36 @@ private:
  * @brief Generate realistic filename
  */
 [[nodiscard]] std::wstring GenerateHoneypotFilename(HoneypotFileType type);
+
+/**
+ * @brief Answers GetDriveTypeW for a drive root such as L"Z:\\" (nullptr: the current
+ *        directory's drive).
+ */
+using DriveTypeQuery = unsigned (*)(const wchar_t* rootPath);
+
+/**
+ * @brief GetDriveTypeW as a DriveTypeQuery; the one every placement path passes.
+ */
+[[nodiscard]] unsigned QueryDriveTypeOfRoot(const wchar_t* rootPath) noexcept;
+
+/**
+ * @brief Whether @p path is on storage another machine serves, so no decoy goes there.
+ *
+ * Decided by the volume, not by the location type that produced the path (task 244), so a
+ * known folder redirected to a share and an explicitly configured share are refused alike:
+ *   - a UNC path (\\server\share, //server/share, \\?\UNC\server\share) is network by
+ *     its form, whether or not the server answers, and is never touched to find out;
+ *   - a drive-letter path, bare or behind \\?\ or \\.\, is network when its root reports
+ *     DRIVE_REMOTE, which is how a mapped network drive appears;
+ *   - a volume GUID path is local; any other device-namespace path (GLOBALROOT, MUP) cannot
+ *     be shown to be local and counts as network;
+ *   - a relative or drive-relative path takes the current directory's drive.
+ *
+ * @param driveTypeOfRoot QueryDriveTypeOfRoot in production; a parameter so the mapped-drive
+ *        answer can be tested without a network drive.
+ */
+[[nodiscard]] bool IsOnNetworkVolume(std::wstring_view path,
+                                     DriveTypeQuery driveTypeOfRoot) noexcept;
 
 }  // namespace Ransomware
 }  // namespace ShadowStrike

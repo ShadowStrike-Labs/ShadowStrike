@@ -149,8 +149,10 @@ namespace {
             // Custom is not a resolver failure at all: DeployToLocation uses
             // location.path verbatim when it is set and only consults this
             // function when it is empty, so a Custom location arriving here is a
-            // configuration error. NetworkShare and CloudSync are unimplemented,
-            // which is missing early-warning coverage rather than a mistake.
+            // configuration error. NetworkShare is declined by decision: no decoy
+            // is placed on a network volume (task 244), which DeployHoneypot
+            // enforces for any path. CloudSync is unimplemented, which is missing
+            // early-warning coverage rather than a mistake.
             // The caller distinguishes them; see LocationNeedsExplicitPath.
             //
             // Listed one by one rather than left to a bare default so that adding
@@ -496,11 +498,16 @@ bool HoneypotManagerImpl::DeployToLocation(const DeploymentLocation& location) {
                 L" that location has no ransomware early warning.",
                 std::string(GetLocationTypeName(location.type)).c_str());
         } else {
+            // An explicit path is no remedy for a share: it is refused like any
+            // other network volume.
+            const wchar_t* const remedy = location.type == LocationType::NetworkShare
+                ? L" Decoys are placed only on this machine's own volumes."
+                : L" Configure an explicit path to cover it meanwhile.";
             SS_LOG_WARN(kLogCategory,
                 L"Decoy location of type %hs cannot be resolved: no placement is"
                 L" implemented for it, so that location has no ransomware early"
-                L" warning. Configure an explicit path to cover it meanwhile.",
-                std::string(GetLocationTypeName(location.type)).c_str());
+                L" warning.%ls",
+                std::string(GetLocationTypeName(location.type)).c_str(), remedy);
         }
         return false;
     }
@@ -510,6 +517,15 @@ bool HoneypotManagerImpl::DeployToLocation(const DeploymentLocation& location) {
 
     size_t successCount = 0;
     for (const auto& basePath : basePaths) {
+        // Decided before the folder is touched: a share can be slow or offline, and
+        // DeployHoneypot would refuse every decoy in it. Reported once per folder.
+        if (IsOnNetworkVolume(basePath, &QueryDriveTypeOfRoot)) {
+            SS_LOG_WARN(kLogCategory,
+                L"Decoy folder %ls is on a network volume, so it gets no decoy:"
+                L" decoys are placed only on this machine's own volumes.",
+                basePath.c_str());
+            continue;
+        }
         std::error_code fsec;
         if (!fs::exists(basePath, fsec)) {
             // A user profile may legitimately lack a given folder.
@@ -540,6 +556,19 @@ std::optional<std::string> HoneypotManagerImpl::DeployHoneypot(
     const HoneypotTemplate& tmpl) {
 
     try {
+        // No decoy on storage another machine serves (task 244, decided for Home on
+        // 2026-12-19). A share belongs to a file server or to other users, who never
+        // agreed to tripwire files, and every endpoint using it would plant its own.
+        // Checked here so every caller is bound, before anything touches the path.
+        // Placement on an operator-nominated share is EDR/XDR work with its own opt-in.
+        if (IsOnNetworkVolume(directory, &QueryDriveTypeOfRoot)) {
+            SS_LOG_WARN(kLogCategory,
+                L"No decoy placed in %ls: it is on a network volume, and decoys are"
+                L" placed only on this machine's own volumes.",
+                std::wstring(directory).c_str());
+            return std::nullopt;
+        }
+
         std::wstring filename = GenerateHoneypotFilename(tmpl.fileType);
 
         if (!tmpl.filenamePatterns.empty()) {
@@ -1694,6 +1723,56 @@ std::string_view GetLocationTypeName(LocationType type) noexcept {
         case LocationType::Custom: return "Custom";
         }
     return "Unknown";
+}
+
+unsigned QueryDriveTypeOfRoot(const wchar_t* rootPath) noexcept {
+#ifdef _WIN32
+    return ::GetDriveTypeW(rootPath);
+#else
+    (void)rootPath;
+    return 0;
+#endif
+}
+
+bool IsOnNetworkVolume(std::wstring_view path, DriveTypeQuery driveTypeOfRoot) noexcept {
+    const auto isSeparator = [](wchar_t c) noexcept { return c == L'\\' || c == L'/'; };
+    const auto isDriveLetter = [](wchar_t c) noexcept {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    };
+    const auto upper = [](wchar_t c) noexcept {
+        return (c >= L'a' && c <= L'z') ? static_cast<wchar_t>(c - L'a' + L'A') : c;
+    };
+    const auto startsWithNoCase = [upper](std::wstring_view text, std::wstring_view prefix) noexcept {
+        if (text.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (upper(text[i]) != upper(prefix[i])) return false;
+        }
+        return true;
+    };
+    const auto isRemoteDrive = [driveTypeOfRoot](wchar_t letter) noexcept {
+        const wchar_t root[] = {letter, L':', L'\\', L'\0'};
+        return driveTypeOfRoot(root) == DRIVE_REMOTE;
+    };
+
+    if (path.size() >= 2 && isSeparator(path[0]) && isSeparator(path[1])) {
+        const bool deviceNamespace = path.size() >= 4 && (path[2] == L'?' || path[2] == L'.') &&
+                                     isSeparator(path[3]);
+        if (!deviceNamespace) {
+            return true;                                     // \\server\share, //server/share
+        }
+        path.remove_prefix(4);
+        if (path.size() > 3 && startsWithNoCase(path, L"UNC") && isSeparator(path[3])) {
+            return true;                                     // \\?\UNC\server\share
+        }
+        if (path.size() >= 2 && isDriveLetter(path[0]) && path[1] == L':') {
+            return isRemoteDrive(path[0]);                   // \\?\Z:\...
+        }
+        return !startsWithNoCase(path, L"Volume{");
+    }
+    if (path.size() >= 2 && isDriveLetter(path[0]) && path[1] == L':') {
+        return isRemoteDrive(path[0]);
+    }
+    return driveTypeOfRoot(nullptr) == DRIVE_REMOTE;
 }
 
 std::string_view GetAccessTypeName(HoneypotAccessType type) noexcept {

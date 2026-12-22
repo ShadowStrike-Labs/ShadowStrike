@@ -33,7 +33,11 @@
 #include "RansomwareProtection_TestUtils.hpp"
 #include "../../../src/PhantomCore/RansomwareProtection/HoneypotManager.hpp"
 
+#include <algorithm>
 #include <future>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -299,6 +303,100 @@ TEST_F(HoneypotManagerTest, AccessCallbacksFalsePositiveFlowAndKernelVerdictsAre
         honeypot->path, 5303, 2, HoneypotAccessType::Read));
     EXPECT_FALSE(manager.ProcessKernelNotification(
         MakePath(L"other\\not-a-trap.txt").wstring(), 5303, 1, HoneypotAccessType::Write));
+}
+
+// ============================================================================
+// No decoy on a network volume (task 244)
+// ============================================================================
+
+/// Answers the drive-type query from a table; a root not in it reports DRIVE_FIXED.
+/// L"<current>" stands for the current directory's drive (a null root). Every root asked
+/// for is recorded.
+struct DriveTypeFake {
+    static inline std::vector<std::pair<std::wstring, unsigned>> answers;
+    static inline std::vector<std::wstring> asked;
+
+    static void Reset(std::vector<std::pair<std::wstring, unsigned>> table) {
+        answers = std::move(table);
+        asked.clear();
+    }
+    static unsigned Query(const wchar_t* root) {
+        const std::wstring key = root != nullptr ? std::wstring(root) : std::wstring(L"<current>");
+        asked.push_back(key);
+        const auto it = std::find_if(answers.begin(), answers.end(),
+                                     [&](const auto& answer) { return answer.first == key; });
+        return it != answers.end() ? it->second : DRIVE_FIXED;
+    }
+};
+
+TEST(HoneypotNetworkVolumeTest, AUncPathIsNetworkByItsFormWithoutAskingAnyVolume) {
+    // A known folder redirected to a NAS arrives as one of these. Its form decides, so the
+    // server is never contacted to find out, and an offline share is refused as fast as a
+    // live one.
+    DriveTypeFake::Reset({});
+    for (const wchar_t* path : {L"\\\\nas\\share", L"\\\\nas\\share\\Users\\ana\\Documents",
+                                L"//nas/share/Documents", L"\\/nas\\share",
+                                L"\\\\?\\UNC\\nas\\share\\Documents", L"\\\\.\\UNC\\nas\\share",
+                                L"\\\\?\\unc\\nas\\share"}) {
+        EXPECT_TRUE(IsOnNetworkVolume(path, &DriveTypeFake::Query)) << path;
+    }
+    EXPECT_TRUE(DriveTypeFake::asked.empty())
+        << "a UNC path was classified by asking for a drive type";
+}
+
+TEST(HoneypotNetworkVolumeTest, AMappedDriveIsNetworkByTheTypeItsRootReports) {
+    DriveTypeFake::Reset({{L"Z:\\", DRIVE_REMOTE}});
+    EXPECT_TRUE(IsOnNetworkVolume(L"Z:\\Documents", &DriveTypeFake::Query));
+    EXPECT_EQ(std::vector<std::wstring>{L"Z:\\"}, DriveTypeFake::asked)
+        << "the drive's root, and only that, is what decides";
+    EXPECT_TRUE(IsOnNetworkVolume(L"Z:", &DriveTypeFake::Query)) << "the bare drive";
+    EXPECT_TRUE(IsOnNetworkVolume(L"\\\\?\\Z:\\Documents", &DriveTypeFake::Query))
+        << "behind the long-path prefix";
+    EXPECT_TRUE(IsOnNetworkVolume(L"\\\\.\\Z:\\Documents", &DriveTypeFake::Query));
+    // Local drives keep their decoys exactly as before.
+    EXPECT_FALSE(IsOnNetworkVolume(L"C:\\Users\\ana\\Documents", &DriveTypeFake::Query));
+    EXPECT_FALSE(IsOnNetworkVolume(L"\\\\?\\C:\\Users\\ana\\Documents", &DriveTypeFake::Query));
+    EXPECT_FALSE(IsOnNetworkVolume(L"D:\\", &DriveTypeFake::Query));
+
+    // Only DRIVE_REMOTE is another machine's storage. A removable drive and a RAM disk are
+    // this machine's own, and a letter this service cannot see is left to the existence check.
+    DriveTypeFake::Reset({{L"E:\\", DRIVE_REMOVABLE}, {L"R:\\", DRIVE_RAMDISK},
+                          {L"Q:\\", DRIVE_NO_ROOT_DIR}});
+    EXPECT_FALSE(IsOnNetworkVolume(L"E:\\Documents", &DriveTypeFake::Query));
+    EXPECT_FALSE(IsOnNetworkVolume(L"R:\\Documents", &DriveTypeFake::Query));
+    EXPECT_FALSE(IsOnNetworkVolume(L"Q:\\Documents", &DriveTypeFake::Query));
+}
+
+TEST(HoneypotNetworkVolumeTest, AVolumeGuidPathIsLocalAndOtherDevicePathsAreNot) {
+    DriveTypeFake::Reset({});
+    EXPECT_FALSE(IsOnNetworkVolume(
+        L"\\\\?\\Volume{3b1f6a2e-5c4d-11ef-9a7c-806e6f6e6963}\\Decoys", &DriveTypeFake::Query))
+        << "a volume GUID names a volume of this machine";
+    EXPECT_TRUE(IsOnNetworkVolume(L"\\\\?\\GLOBALROOT\\Device\\Mup\\nas\\share", &DriveTypeFake::Query))
+        << "the MUP device is the UNC redirector";
+    EXPECT_TRUE(IsOnNetworkVolume(L"\\\\?\\", &DriveTypeFake::Query))
+        << "a device path that names nothing is not shown to be local";
+}
+
+TEST(HoneypotNetworkVolumeTest, ARelativePathTakesTheCurrentDirectorysDrive) {
+    DriveTypeFake::Reset({});
+    EXPECT_FALSE(IsOnNetworkVolume(L"Decoys", &DriveTypeFake::Query));
+    EXPECT_EQ(std::vector<std::wstring>{L"<current>"}, DriveTypeFake::asked);
+    DriveTypeFake::Reset({{L"<current>", DRIVE_REMOTE}});
+    EXPECT_TRUE(IsOnNetworkVolume(L"\\Decoys", &DriveTypeFake::Query))
+        << "a drive-relative root on a mapped current drive";
+}
+
+TEST(HoneypotNetworkVolumeTest, ThisMachinesOwnFoldersAreLocalWithTheRealQuery) {
+    // The production query against folders of this machine: what the other cases in this file
+    // seed must not be refused.
+    std::error_code ec;
+    const auto temp = std::filesystem::temp_directory_path(ec);
+    ASSERT_FALSE(ec);
+    EXPECT_FALSE(IsOnNetworkVolume(temp.wstring(), &QueryDriveTypeOfRoot)) << temp.wstring();
+    wchar_t system[MAX_PATH]{};
+    ASSERT_NE(0u, GetSystemDirectoryW(system, MAX_PATH));
+    EXPECT_FALSE(IsOnNetworkVolume(system, &QueryDriveTypeOfRoot)) << system;
 }
 
 }  // namespace
