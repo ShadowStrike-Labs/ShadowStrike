@@ -4458,26 +4458,29 @@ namespace ShadowStrike::AntiEvasion {
                 }
 
                 // T1059: Suspicious command-line patterns from kernel
-                if (!kctx.commandLine.empty()) {
-                    // The rule exists for an injection-capable process started with an
-                    // OBFUSCATED command line - its own description below. It also matched
-                    // "-nop", which is -NoProfile: that hides nothing, it only skips the
-                    // user's profile script, and scheduled tasks, IDE hosts and installers
-                    // pass it. Armed by any injection evidence, including a JIT's private
-                    // executable memory (ScanProcessMemory counts every such region), a plain
-                    // `powershell -NoProfile` was a Critical conviction. An encoded command,
-                    // an inline base64 decode and a hidden window still convict, and the
-                    // injection evidence itself is scored by CheckInjectionTechniques and
-                    // the inline-hook detections whatever the command line says.
-                    if (result.injectionInfo.hasInjection && IsObfuscatedCommandLine(kctx.commandLine)) {
-
+                if (!kctx.commandLine.empty() && result.injectionInfo.hasInjection) {
+                    // An injection-capable process started with an OBFUSCATED command line,
+                    // the rule's own description below: an encoded command or an inline
+                    // base64 decode, read the way the PowerShell hosts read their parameters
+                    // (ReadPowerShellCommandLine, task 435). -NoProfile (task 418) and a
+                    // hidden window hide nothing about what runs; the injection evidence
+                    // includes a JIT's private executable memory, so either one convicted
+                    // every PowerShell analysed after its runtime started. A hidden window
+                    // is named in the details when it comes with an obfuscated command. The
+                    // injection evidence itself is scored by CheckInjectionTechniques and the
+                    // inline-hook detections whatever the command line says.
+                    const PowerShellCommandLine shell = ReadPowerShellCommandLine(kctx.imagePath, kctx.commandLine);
+                    if (shell.IsObfuscated()) {
                         ProcessDetectedTechnique detection(ProcessEvasionTechnique::MASK_CommandLineInconsistency);
                         detection.severity = ProcessEvasionSeverity::Critical;
                         detection.confidence = 0.92;
                         detection.description = L"Injection-capable process with obfuscated command line";
                         detection.technicalDetails = std::format(
-                            L"cmd={} - process has {} injected DLLs, {} suspicious memory regions",
+                            L"cmd={} - {}{}{} - process has {} injected DLLs, {} suspicious memory regions",
                             kctx.commandLine.substr(0, 150),
+                            shell.encodedCommand ? L"encoded command" : L"inline base64 decode",
+                            (shell.encodedCommand && shell.base64Decode) ? L", inline base64 decode" : L"",
+                            shell.hiddenWindow ? L", hidden window" : L"",
                             result.injectionInfo.injectedDLLs.size(),
                             result.injectionInfo.suspiciousMemoryRegions);
                         AddDetection(result, std::move(detection));
@@ -4493,22 +4496,406 @@ namespace ShadowStrike::AntiEvasion {
         }
     }
 
-    bool ProcessEvasionDetector::IsObfuscatedCommandLine(std::wstring_view commandLine) noexcept {
-        const auto contains = [commandLine](std::wstring_view needle) {
-            if (needle.size() > commandLine.size()) return false;
-            for (size_t at = 0; at + needle.size() <= commandLine.size(); ++at) {
-                bool match = true;
-                for (size_t i = 0; i < needle.size(); ++i) {
-                    if (static_cast<wchar_t>(towlower(commandLine[at + i])) != needle[i]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match) return true;
+    // ========================================================================
+    // COMMAND-LINE EVIDENCE (task 435)
+    // ========================================================================
+    //
+    // READ THE WAY THE HOSTS READ THEIR OWN PARAMETERS. The rule matched substrings: "-enc"
+    // also matched -Encoding, a cmdlet's parameter inside the command text, and missed -e,
+    // -ec and /e, which both hosts read as -EncodedCommand; "-w hidden" convicted a hidden
+    // window on its own. powershell.exe and pwsh.exe read their arguments in order. A
+    // parameter starts with '-', '/' or a Unicode dash and may be cut to any prefix that no
+    // parameter tested before it claims (-e is -EncodedCommand, -ex -ExecutionPolicy).
+    // Everything from -Command or -File on, or from the first argument that is no
+    // parameter, belongs to the command or the script, not to the host. Each table lists one
+    // host's parameters in the order its parser tests them; the rules were measured against
+    // both hosts (build\ped1220\ps_params_probe.out.txt, ps_params_probe2.out.txt).
+
+    namespace {
+        enum class HostParameterKind : uint8_t {
+            Switch,            ///< Takes no value
+            Value,             ///< Takes the next argument
+            WindowStyle,       ///< Takes the next argument: a window style
+            EncodedCommand,    ///< Takes the next argument: the command in base64; parsing goes on
+            Command,           ///< The rest of the line is the command
+            CommandWithArgs,   ///< The next argument is the command, the rest are its arguments
+            File,              ///< The rest of the line is the script and its arguments
+            Stop,              ///< -Help, and pwsh's -Version: the host runs nothing
+        };
+
+        struct HostParameter {
+            std::wstring_view name;       ///< Full name, lower case
+            std::wstring_view shortest;   ///< Shortest abbreviation the host accepts
+            HostParameterKind kind;
+        };
+
+        /// powershell.exe (Windows PowerShell 5.1). Its native host also reads -Version and
+        /// -PSConsoleFile, from the first argument only (ReadPowerShellCommandLine).
+        constexpr HostParameter WINDOWS_POWERSHELL_PARAMETERS[] = {
+            { L"help", L"h", HostParameterKind::Stop },
+            { L"?", L"?", HostParameterKind::Stop },
+            { L"noexit", L"noe", HostParameterKind::Switch },
+            { L"importsystemmodules", L"imp", HostParameterKind::Switch },
+            { L"noprofile", L"nop", HostParameterKind::Switch },
+            { L"nologo", L"nol", HostParameterKind::Switch },
+            { L"noninteractive", L"noni", HostParameterKind::Switch },
+            { L"servermode", L"s", HostParameterKind::Switch },
+            { L"namedpipeservermode", L"nam", HostParameterKind::Switch },
+            { L"configurationname", L"config", HostParameterKind::Value },
+            { L"command", L"c", HostParameterKind::Command },
+            { L"windowstyle", L"w", HostParameterKind::WindowStyle },
+            { L"file", L"f", HostParameterKind::File },
+            { L"outputformat", L"o", HostParameterKind::Value },
+            { L"of", L"o", HostParameterKind::Value },
+            { L"inputformat", L"i", HostParameterKind::Value },
+            { L"if", L"i", HostParameterKind::Value },
+            { L"executionpolicy", L"ex", HostParameterKind::Value },
+            { L"ep", L"ep", HostParameterKind::Value },
+            { L"encodedcommand", L"e", HostParameterKind::EncodedCommand },
+            { L"ec", L"e", HostParameterKind::EncodedCommand },
+            { L"encodedarguments", L"encodeda", HostParameterKind::Value },
+            { L"ea", L"ea", HostParameterKind::Value },
+            { L"sta", L"s", HostParameterKind::Switch },
+            { L"mta", L"mta", HostParameterKind::Switch },
+            { L"workingdirectory", L"wo", HostParameterKind::Value },
+            { L"wd", L"wd", HostParameterKind::Value },
+        };
+
+        /// pwsh.exe (PowerShell 7)
+        constexpr HostParameter POWERSHELL_7_PARAMETERS[] = {
+            { L"version", L"v", HostParameterKind::Stop },
+            { L"help", L"h", HostParameterKind::Stop },
+            { L"?", L"?", HostParameterKind::Stop },
+            { L"login", L"l", HostParameterKind::Switch },
+            { L"noexit", L"noe", HostParameterKind::Switch },
+            { L"noprofile", L"nop", HostParameterKind::Switch },
+            { L"nologo", L"nol", HostParameterKind::Switch },
+            { L"noninteractive", L"noni", HostParameterKind::Switch },
+            { L"socketservermode", L"so", HostParameterKind::Switch },
+            { L"v2socketservermode", L"v2so", HostParameterKind::Switch },
+            { L"servermode", L"s", HostParameterKind::Switch },
+            { L"namedpipeservermode", L"nam", HostParameterKind::Switch },
+            { L"sshservermode", L"sshs", HostParameterKind::Switch },
+            { L"noprofileloadtime", L"noprofileloadtime", HostParameterKind::Switch },
+            { L"interactive", L"i", HostParameterKind::Switch },
+            { L"configurationfile", L"configurationfile", HostParameterKind::Value },
+            { L"configurationname", L"config", HostParameterKind::Value },
+            { L"custompipename", L"cus", HostParameterKind::Value },
+            { L"commandwithargs", L"commandwithargs", HostParameterKind::CommandWithArgs },
+            { L"cwa", L"cwa", HostParameterKind::CommandWithArgs },
+            { L"command", L"c", HostParameterKind::Command },
+            { L"windowstyle", L"w", HostParameterKind::WindowStyle },
+            { L"file", L"f", HostParameterKind::File },
+            { L"outputformat", L"o", HostParameterKind::Value },
+            { L"of", L"o", HostParameterKind::Value },
+            { L"inputformat", L"inp", HostParameterKind::Value },
+            { L"if", L"if", HostParameterKind::Value },
+            { L"executionpolicy", L"ex", HostParameterKind::Value },
+            { L"ep", L"ep", HostParameterKind::Value },
+            { L"encodedcommand", L"e", HostParameterKind::EncodedCommand },
+            { L"ec", L"e", HostParameterKind::EncodedCommand },
+            { L"encodedarguments", L"encodeda", HostParameterKind::Value },
+            { L"ea", L"ea", HostParameterKind::Value },
+            { L"settingsfile", L"settings", HostParameterKind::Value },
+            { L"sta", L"sta", HostParameterKind::Switch },
+            { L"mta", L"mta", HostParameterKind::Switch },
+            { L"workingdirectory", L"wo", HostParameterKind::Value },
+            { L"wd", L"wd", HostParameterKind::Value },
+            { L"removeworkingdirectorytrailingcharacter", L"removeworkingdirectorytrailingcharacter",
+              HostParameterKind::Switch },
+            { L"token", L"to", HostParameterKind::Value },
+            { L"utctimestamp", L"utc", HostParameterKind::Value },
+        };
+
+        wchar_t FoldAscii(wchar_t ch) noexcept {
+            return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+        }
+
+        bool IsParameterDash(wchar_t ch) noexcept {
+            return ch == L'-' || ch == L'\u2013' || ch == L'\u2014' || ch == L'\u2015';
+        }
+
+        std::wstring_view TrimBlanks(std::wstring_view text) noexcept {
+            while (!text.empty() && (text.front() == L' ' || text.front() == L'\t')) text.remove_prefix(1);
+            while (!text.empty() && (text.back() == L' ' || text.back() == L'\t')) text.remove_suffix(1);
+            return text;
+        }
+
+        /// The name in an argument that is a parameter, without its '-', '/' or Unicode dash.
+        /// pwsh also drops a second dash of the same kind ("--e"); Windows PowerShell does not.
+        std::optional<std::wstring_view> ParameterKey(std::wstring_view argument, bool secondDash) noexcept {
+            if (argument.empty() || (!IsParameterDash(argument.front()) && argument.front() != L'/')) {
+                return std::nullopt;
+            }
+            const wchar_t first = argument.front();
+            std::wstring_view key = argument.substr(1);
+            if (secondDash && IsParameterDash(first) && !key.empty() && key.front() == first) {
+                key.remove_prefix(1);
+            }
+            return key;
+        }
+
+        /// The hosts' own rule: the key is a prefix of the name, letters compared without
+        /// case, at least as long as the shortest abbreviation
+        bool MatchesParameter(std::wstring_view key, std::wstring_view name, std::wstring_view shortest) noexcept {
+            if (key.size() < shortest.size() || key.size() > name.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < key.size(); ++i) {
+                if (FoldAscii(key[i]) != name[i]) return false;
+            }
+            return true;
+        }
+
+        const HostParameter* FindHostParameter(std::span<const HostParameter> table, std::wstring_view key) noexcept {
+            for (const auto& parameter : table) {
+                if (MatchesParameter(key, parameter.name, parameter.shortest)) return &parameter;
+            }
+            return nullptr;
+        }
+
+        bool IsEncodedCommandKey(std::wstring_view key) noexcept {
+            return MatchesParameter(key, L"encodedcommand", L"e") || MatchesParameter(key, L"ec", L"e");
+        }
+
+        bool ContainsFolded(std::wstring_view text, std::wstring_view lowerNeedle) noexcept {
+            for (size_t at = 0; at + lowerNeedle.size() <= text.size(); ++at) {
+                size_t i = 0;
+                while (i < lowerNeedle.size() && FoldAscii(text[at + i]) == lowerNeedle[i]) ++i;
+                if (i == lowerNeedle.size()) return true;
             }
             return false;
-        };
-        return contains(L"-enc") || contains(L"frombase64") || contains(L"-w hidden");
+        }
+
+        /// Arguments as the C runtime splits a command line: the program name up to its
+        /// closing quote or the first blank; then blank-separated arguments in which quotes
+        /// group, 2n backslashes before a quote are n backslashes and the quote groups,
+        /// 2n+1 are n and a literal quote, and "" inside quotes is a literal quote
+        std::vector<std::wstring> SplitArguments(std::wstring_view line) {
+            const auto blank = [](wchar_t ch) { return ch == L' ' || ch == L'\t'; };
+            std::vector<std::wstring> arguments;
+            size_t pos = 0;
+            std::wstring program;
+            if (pos < line.size() && line[pos] == L'"') {
+                ++pos;
+                while (pos < line.size() && line[pos] != L'"') program += line[pos++];
+                if (pos < line.size()) ++pos;
+            }
+            else {
+                while (pos < line.size() && !blank(line[pos])) program += line[pos++];
+            }
+            arguments.push_back(std::move(program));
+            for (;;) {
+                while (pos < line.size() && blank(line[pos])) ++pos;
+                if (pos >= line.size()) break;
+                std::wstring argument;
+                bool quoted = false;
+                while (pos < line.size() && (quoted || !blank(line[pos]))) {
+                    size_t backslashes = 0;
+                    while (pos < line.size() && line[pos] == L'\\') {
+                        ++backslashes;
+                        ++pos;
+                    }
+                    if (pos < line.size() && line[pos] == L'"') {
+                        argument.append(backslashes / 2, L'\\');
+                        if (backslashes % 2 == 1) {
+                            argument += L'"';
+                            ++pos;
+                        }
+                        else if (quoted && pos + 1 < line.size() && line[pos + 1] == L'"') {
+                            argument += L'"';
+                            pos += 2;
+                        }
+                        else {
+                            quoted = !quoted;
+                            ++pos;
+                        }
+                    }
+                    else {
+                        argument.append(backslashes, L'\\');
+                        if (pos < line.size() && (quoted || !blank(line[pos]))) argument += line[pos++];
+                    }
+                }
+                arguments.push_back(std::move(argument));
+            }
+            return arguments;
+        }
+
+        std::wstring JoinArguments(const std::vector<std::wstring>& arguments, size_t from) {
+            std::wstring joined;
+            for (size_t i = from; i < arguments.size(); ++i) {
+                if (i > from) joined += L' ';
+                joined += arguments[i];
+            }
+            return joined;
+        }
+
+        /// Base64 as the hosts decode -EncodedCommand (Convert.FromBase64String): white space
+        /// ignored, the 64 symbols, '=' only as final padding, 4n symbols in all
+        std::optional<std::vector<uint8_t>> DecodeBase64(std::wstring_view text) {
+            std::vector<uint8_t> bytes;
+            uint32_t accumulator = 0;
+            int bits = 0;
+            size_t symbols = 0;
+            size_t padding = 0;
+            for (const wchar_t ch : text) {
+                if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') continue;
+                int value = -1;
+                if (ch >= L'A' && ch <= L'Z') value = ch - L'A';
+                else if (ch >= L'a' && ch <= L'z') value = ch - L'a' + 26;
+                else if (ch >= L'0' && ch <= L'9') value = ch - L'0' + 52;
+                else if (ch == L'+') value = 62;
+                else if (ch == L'/') value = 63;
+                else if (ch == L'=') {
+                    ++padding;
+                    ++symbols;
+                    continue;
+                }
+                else return std::nullopt;
+                if (padding != 0) return std::nullopt;   // data after the padding
+                ++symbols;
+                accumulator = (accumulator << 6) | static_cast<uint32_t>(value);
+                bits += 6;
+                if (bits >= 8) {
+                    bits -= 8;
+                    bytes.push_back(static_cast<uint8_t>((accumulator >> bits) & 0xFFu));
+                    accumulator &= (1u << bits) - 1u;
+                }
+            }
+            if (symbols == 0 || symbols % 4 != 0 || padding > 2) {
+                return std::nullopt;
+            }
+            return bytes;
+        }
+
+        /// The hosts run the decoded value as UTF-16LE script text. Another program's
+        /// "-e <value>" argument does not decode to that: more than half of its code units
+        /// would have to be printable ASCII.
+        bool IsUtf16Text(const std::vector<uint8_t>& bytes) noexcept {
+            if (bytes.size() < 2 || bytes.size() % 2 != 0) {
+                return false;
+            }
+            size_t text = 0;
+            for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
+                const unsigned unit = bytes[i] | (static_cast<unsigned>(bytes[i + 1]) << 8);
+                if ((unit >= 0x20 && unit <= 0x7E) || (unit >= 0x09 && unit <= 0x0D)) ++text;
+            }
+            return text * 2 > bytes.size() / 2;
+        }
+
+        /// -WindowStyle's value as the hosts convert it: Hidden, any prefix of it, or 1
+        bool IsHiddenWindowStyle(std::wstring_view value) noexcept {
+            value = TrimBlanks(value);
+            if (!value.empty() && value.find_first_not_of(L"0123456789") == std::wstring_view::npos) {
+                const size_t first = value.find_first_not_of(L'0');
+                return first != std::wstring_view::npos && value.substr(first) == L"1";
+            }
+            return MatchesParameter(value, L"hidden", L"h");
+        }
+
+        /// An argument PowerShell reads as -EncodedCommand, followed by base64 of UTF-16LE
+        /// text, anywhere in the text: how a wrapper (cmd /c, schtasks /tr, Start-Process in
+        /// a command) or a renamed copy of a host passes an encoded command on. Quotes,
+        /// brackets and command separators split arguments here as blanks do.
+        bool PassesOnEncodedCommand(std::wstring_view text) {
+            const auto separator = [](wchar_t ch) {
+                return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'"' || ch == L'\'' ||
+                       ch == L'(' || ch == L')' || ch == L',' || ch == L';' || ch == L'`' || ch == L'[' ||
+                       ch == L']' || ch == L'{' || ch == L'}' || ch == L'|' || ch == L'&' || ch == L'<' ||
+                       ch == L'>';
+            };
+            std::vector<std::wstring_view> tokens;
+            for (size_t pos = 0; pos < text.size();) {
+                while (pos < text.size() && separator(text[pos])) ++pos;
+                const size_t start = pos;
+                while (pos < text.size() && !separator(text[pos])) ++pos;
+                if (pos > start) tokens.push_back(text.substr(start, pos - start));
+            }
+            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+                const auto key = ParameterKey(tokens[i], true);
+                if (!key || !IsEncodedCommandKey(*key)) continue;
+                const auto bytes = DecodeBase64(tokens[i + 1]);
+                if (bytes && IsUtf16Text(*bytes)) return true;
+            }
+            return false;
+        }
+    }
+
+    PowerShellCommandLine ProcessEvasionDetector::ReadPowerShellCommandLine(
+        std::wstring_view imagePath,
+        std::wstring_view commandLine
+    ) noexcept {
+        PowerShellCommandLine read;
+        try {
+            read.base64Decode = ContainsFolded(commandLine, L"frombase64");
+            const std::vector<std::wstring> arguments = SplitArguments(commandLine);
+            const std::wstring host = LowerAscii(FileNameOf(imagePath.empty() ? std::wstring_view(arguments.front()) : imagePath));
+            const bool windowsPowerShell = (host == L"powershell.exe" || host == L"powershell");
+            const bool powerShell7 = (host == L"pwsh.exe" || host == L"pwsh");
+            if (!windowsPowerShell && !powerShell7) {
+                read.encodedCommand = PassesOnEncodedCommand(commandLine);
+                return read;
+            }
+
+            const std::span<const HostParameter> table = windowsPowerShell
+                ? std::span<const HostParameter>(WINDOWS_POWERSHELL_PARAMETERS)
+                : std::span<const HostParameter>(POWERSHELL_7_PARAMETERS);
+            std::wstring commandText;
+            bool done = false;
+            for (size_t i = 1; i < arguments.size() && !done; ++i) {
+                const std::wstring_view argument = TrimBlanks(arguments[i]);
+                if (argument.empty()) {
+                    continue;   // both hosts skip an empty argument
+                }
+                const auto key = ParameterKey(argument, powerShell7);
+                if (windowsPowerShell && i == 1 && key &&
+                    (MatchesParameter(*key, L"version", L"v") || MatchesParameter(*key, L"psconsolefile", L"psc"))) {
+                    ++i;   // read with its value by the native host, from the first argument only
+                    continue;
+                }
+                const HostParameter* parameter = key ? FindHostParameter(table, *key) : nullptr;
+                if (!parameter) {
+                    // Not one of the host's parameters: Windows PowerShell runs the rest of the
+                    // line as the command; pwsh takes it as the script file and runs no command
+                    if (windowsPowerShell) commandText = JoinArguments(arguments, i);
+                    break;
+                }
+                switch (parameter->kind) {
+                case HostParameterKind::Switch:
+                    break;
+                case HostParameterKind::Value:
+                    ++i;
+                    break;
+                case HostParameterKind::WindowStyle:
+                    if (i + 1 < arguments.size() && IsHiddenWindowStyle(arguments[i + 1])) read.hiddenWindow = true;
+                    ++i;
+                    break;
+                case HostParameterKind::EncodedCommand:
+                    if (i + 1 < arguments.size() && DecodeBase64(arguments[i + 1])) read.encodedCommand = true;
+                    ++i;
+                    break;
+                case HostParameterKind::Command:
+                    commandText = JoinArguments(arguments, i + 1);
+                    done = true;
+                    break;
+                case HostParameterKind::CommandWithArgs:
+                    if (i + 1 < arguments.size()) commandText = arguments[i + 1];
+                    done = true;
+                    break;
+                case HostParameterKind::File:
+                case HostParameterKind::Stop:
+                    done = true;
+                    break;
+                }
+            }
+            if (!read.encodedCommand && !commandText.empty()) {
+                read.encodedCommand = PassesOnEncodedCommand(commandText);
+            }
+        }
+        catch (...) {
+            // What was read before an allocation failure is kept
+        }
+        return read;
     }
 
     void ProcessEvasionDetector::CheckInjectionTechniques(

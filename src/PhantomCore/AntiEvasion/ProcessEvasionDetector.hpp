@@ -760,6 +760,22 @@ namespace ShadowStrike::AntiEvasion {
     };
 
     // ========================================================================
+    // COMMAND-LINE EVIDENCE (task 435)
+    // ========================================================================
+
+    /**
+     * @brief What a command line asks PowerShell to run (ReadPowerShellCommandLine).
+     */
+    struct PowerShellCommandLine {
+        bool encodedCommand = false;   ///< An -EncodedCommand a host decodes and runs, or one passed on
+        bool base64Decode = false;     ///< FromBase64String: the command decodes base64 inline
+        bool hiddenWindow = false;     ///< -WindowStyle Hidden: hides that a command runs, not what it runs
+
+        /// @brief The command line hides what it runs. A hidden window alone does not.
+        [[nodiscard]] bool IsObfuscated() const noexcept { return encodedCommand || base64Decode; }
+    };
+
+    // ========================================================================
     // CALLBACKS
     // ========================================================================
 
@@ -962,11 +978,21 @@ namespace ShadowStrike::AntiEvasion {
         ) noexcept;
 
         /**
-         * @brief True when a command line hides what it runs or that it runs: an encoded
-         *        command (-enc), an inline base64 decode (frombase64) or a hidden window
-         *        (-w hidden). -NoProfile alone is none of these.
+         * @brief What a command line asks PowerShell to run (task 435).
+         *
+         * For powershell.exe and pwsh.exe (imagePath, or the program name when it is empty)
+         * the host's own parameters are read the way the host reads them: -EncodedCommand in
+         * any spelling it accepts, with a base64 value; -WindowStyle; and the command text,
+         * which is searched for an encoded command it passes on. A script named by -File,
+         * and its arguments, are not the host's. Any other command line - cmd /c, schtasks
+         * /tr, a renamed host - passes an encoded command on when an argument PowerShell
+         * reads as -EncodedCommand is followed by base64 of UTF-16LE text. FromBase64String
+         * anywhere is an inline decode.
          */
-        [[nodiscard]] static bool IsObfuscatedCommandLine(std::wstring_view commandLine) noexcept;
+        [[nodiscard]] static PowerShellCommandLine ReadPowerShellCommandLine(
+            std::wstring_view imagePath,
+            std::wstring_view commandLine
+        ) noexcept;
 
         /**
          * @brief Anti-debug checks in the code of TLS callbacks, decoded from the file.

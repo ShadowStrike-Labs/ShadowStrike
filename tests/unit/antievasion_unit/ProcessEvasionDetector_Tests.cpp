@@ -554,20 +554,154 @@ TEST(ProcessEvasionDetector_Identity, HeaderIdentityIsReadAndCorruptionRefused) 
     EXPECT_FALSE(ProcessEvasionDetector::ReadImageIdentity(std::span<const uint8_t>(base, 0x40)).has_value());
 }
 
+// ----------------------------------------------------------------------------
+// Command lines, read the way powershell.exe and pwsh.exe read their parameters (task 435)
+// ----------------------------------------------------------------------------
+//
+// Each host-side vector below was run against both hosts on this build with "exit 7"
+// encoded: the positives exited 7, the negatives did not run the encoded command
+// (build\ped1220\ps_params_probe.out.txt, ps_params_probe2.out.txt).
+
+namespace {
+
+constexpr const wchar_t* kWindowsPowerShell = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+constexpr const wchar_t* kPowerShell7 = L"C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+const std::wstring kExit7 = L"ZQB4AGkAdAAgADcA";   // "exit 7", UTF-16LE, base64
+
+PowerShellCommandLine Read(const wchar_t* image, const std::wstring& arguments) {
+    return ProcessEvasionDetector::ReadPowerShellCommandLine(image, L"\"" + std::wstring(image) + L"\" " + arguments);
+}
+
+std::string Describe(const wchar_t* image, const std::wstring& arguments) {
+    return Utils::StringUtils::ToNarrow(std::wstring(image) + L" " + arguments);
+}
+
+}  // namespace
+
+TEST(ProcessEvasionDetector_CommandLine, EveryEncodedCommandSpellingTheHostsAcceptIsRead) {
+    const std::vector<std::wstring> both = {
+        L"-NoProfile -e " + kExit7, L"-NoProfile -ec " + kExit7, L"-NoProfile -en " + kExit7,
+        L"-NoProfile -enc " + kExit7, L"-NoProfile -EncodedC " + kExit7, L"-NoProfile -EncodedCommand " + kExit7,
+        L"-NoProfile -encoded " + kExit7, L"-NoProfile -E " + kExit7, L"-NoProfile /e " + kExit7,
+        L"-NoProfile /enc " + kExit7, L"-NoProfile \u2013e " + kExit7, L"-NoProfile \u2014e " + kExit7,
+        L"-NoProfile \u2015e " + kExit7,
+        L"-NoProfile -ex Bypass -e " + kExit7, L"-NoProfile -ep Bypass -e " + kExit7,
+        L"-NoProfile -w hidden -e " + kExit7, L"-NoProfile -wd C:\\ -e " + kExit7,
+        L"-NoProfile -wo C:\\ -e " + kExit7, L"-NoProfile -inp text -e " + kExit7,
+        L"-NoProfile -if text -e " + kExit7, L"-NoProfile -o text -e " + kExit7,
+        L"-NoProfile -of text -e " + kExit7, L"-NoProfile -sta -e " + kExit7, L"-NoProfile -mta -e " + kExit7,
+        L"-NoProfile -nol -e " + kExit7, L"-e " + kExit7 + L" -NoProfile -NonInteractive",
+        L"-noni -nop -w hidden -enc " + kExit7,
+        L"-NoProfile -e \"" + kExit7.substr(0, 8) + L" " + kExit7.substr(8) + L"\"",
+    };
+    for (const auto& arguments : both) {
+        EXPECT_TRUE(Read(kWindowsPowerShell, arguments).encodedCommand) << Describe(kWindowsPowerShell, arguments);
+        EXPECT_TRUE(Read(kPowerShell7, arguments).encodedCommand) << Describe(kPowerShell7, arguments);
+    }
+    // Windows PowerShell: -i is -InputFormat, -st is -Sta, and its native host reads -Version
+    // from the first argument
+    for (const std::wstring arguments : { L"-NoProfile -i text -e " + kExit7, L"-NoProfile -st -e " + kExit7,
+                                          L"-NoProfile -imp -e " + kExit7, L"-Version 5.1 -NoProfile -e " + kExit7 }) {
+        EXPECT_TRUE(Read(kWindowsPowerShell, arguments).encodedCommand) << Describe(kWindowsPowerShell, arguments);
+    }
+    // pwsh drops a second dash, and takes -Login, -CustomPipeName and -NoProfileLoadTime
+    for (const std::wstring arguments : { L"-NoProfile --e " + kExit7, L"-NoProfile -l -e " + kExit7,
+                                          L"-NoProfile -cus ped1220pipe -e " + kExit7,
+                                          L"-NoProfile -noprofileloadtime -e " + kExit7 }) {
+        EXPECT_TRUE(Read(kPowerShell7, arguments).encodedCommand) << Describe(kPowerShell7, arguments);
+    }
+    // Without an image path the program name decides
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"", L"pwsh -ec " + kExit7).encodedCommand);
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(
+        L"", L"POWERSHELL -nop -w hidden -enc " + kExit7).IsObfuscated());
+}
+
+TEST(ProcessEvasionDetector_CommandLine, WhatIsNotTheHostsEncodedCommandIsNotOne) {
+    // Measured: the host did not run the encoded value
+    const std::vector<std::wstring> both = {
+        L"-NoProfile -e:" + kExit7,                                  // not a parameter
+        L"-NoProfile -ea " + kExit7,                                 // -EncodedArguments
+        L"-NoProfile -f nonexistent-ped1220.ps1 -e " + kExit7,       // the script's own arguments
+        L"-NoProfile -e not*base64",                                 // the host refuses the value
+        L"-NoProfile -e " + kExit7.substr(0, kExit7.size() - 1),
+        L"-NoProfile -? -e " + kExit7,                               // help only
+    };
+    for (const auto& arguments : both) {
+        EXPECT_FALSE(Read(kWindowsPowerShell, arguments).encodedCommand) << Describe(kWindowsPowerShell, arguments);
+        EXPECT_FALSE(Read(kPowerShell7, arguments).encodedCommand) << Describe(kPowerShell7, arguments);
+    }
+    // pwsh: -Version prints the version, an unknown parameter or a plain argument is the
+    // script file, and -CommandWithArgs passes what follows its command to the command
+    for (const std::wstring arguments : { L"-NoProfile -ver 5.1 -e " + kExit7, L"-NoProfile -zzz -e " + kExit7,
+                                          L"-NoProfile exit3.ps1 -e " + kExit7, L"-NoProfile /-e " + kExit7,
+                                          L"-NoProfile -cwa \"exit 3\" -e " + kExit7 }) {
+        EXPECT_FALSE(Read(kPowerShell7, arguments).encodedCommand) << Describe(kPowerShell7, arguments);
+    }
+    // -Encoding is a cmdlet's parameter in the command text, and no spelling of -EncodedCommand
+    const std::wstring encoding = L"-NoProfile -Command \"Get-Content C:\\x.txt -Encoding UTF8 | Out-File C:\\y.txt -Encoding ascii\"";
+    EXPECT_FALSE(Read(kWindowsPowerShell, encoding).IsObfuscated());
+    EXPECT_FALSE(Read(kPowerShell7, encoding).IsObfuscated());
+    EXPECT_FALSE(ProcessEvasionDetector::ReadPowerShellCommandLine(
+        L"C:\\tools\\conv.exe", L"conv.exe -Encoding utf8 in.txt").IsObfuscated());
+}
+
+TEST(ProcessEvasionDetector_CommandLine, AHiddenWindowAloneIsNotObfuscation) {
+    const auto task = Read(kWindowsPowerShell, L"-NoProfile -WindowStyle Hidden -File C:\\ProgramData\\task.ps1");
+    EXPECT_TRUE(task.hiddenWindow);
+    EXPECT_FALSE(task.IsObfuscated());
+    for (const std::wstring value : { L"h", L"hid", L"Hidden", L"1" }) {
+        EXPECT_TRUE(Read(kWindowsPowerShell, L"-w " + value + L" -File x.ps1").hiddenWindow) << Utils::StringUtils::ToNarrow(value);
+        EXPECT_TRUE(Read(kPowerShell7, L"-wi " + value + L" -File x.ps1").hiddenWindow) << Utils::StringUtils::ToNarrow(value);
+    }
+    EXPECT_FALSE(Read(kWindowsPowerShell, L"-w Normal -File x.ps1").hiddenWindow);
+    // -ExecutionPolicy takes its value, so -w is still read as the host's
+    EXPECT_TRUE(Read(kWindowsPowerShell, L"-ex Bypass -w hidden -File x.ps1").hiddenWindow);
+    EXPECT_TRUE(Read(kWindowsPowerShell, L"-Version 5.1 -w hidden -File x.ps1").hiddenWindow);
+    // Inside the command text, or another program's -w, is not the host's window
+    EXPECT_FALSE(Read(kWindowsPowerShell, L"-c \"Start-Process notepad -WindowStyle Hidden\"").hiddenWindow);
+    EXPECT_FALSE(ProcessEvasionDetector::ReadPowerShellCommandLine(
+        L"C:\\Windows\\System32\\PING.EXE", L"ping.exe -n 1 -w 1 127.0.0.1").hiddenWindow);
+    // With an encoded command it is named, and the encoded command convicts
+    const auto both = Read(kWindowsPowerShell, L"-nop -w hidden -enc " + kExit7);
+    EXPECT_TRUE(both.hiddenWindow);
+    EXPECT_TRUE(both.IsObfuscated());
+}
+
+TEST(ProcessEvasionDetector_CommandLine, WrappersAndRenamedHostsPassAnEncodedCommandOn) {
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"C:\\Windows\\System32\\cmd.exe",
+        L"cmd.exe /c \"powershell -nop -w hidden -enc " + kExit7 + L"\"").encodedCommand);
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"C:\\Windows\\System32\\schtasks.exe",
+        L"schtasks.exe /create /tn x /tr \"powershell.exe -e " + kExit7 + L"\"").encodedCommand);
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"C:\\Users\\Public\\svc.exe",
+        L"svc.exe -NoP -ec " + kExit7).encodedCommand);
+    // A host's command text that passes one on
+    EXPECT_TRUE(Read(kWindowsPowerShell, L"-c \"Start-Process powershell -ArgumentList '-enc','" + kExit7 + L"'\"").encodedCommand);
+
+    // Other programs' -e and /e: the next argument is no base64 of UTF-16LE text
+    for (const auto& [image, line] : std::vector<std::pair<std::wstring, std::wstring>>{
+             { L"C:\\Windows\\System32\\findstr.exe", L"findstr.exe /e abcd notes.txt" },
+             { L"C:\\Windows\\System32\\xcopy.exe", L"xcopy.exe /e /i C:\\a C:\\b" },
+             { L"C:\\Windows\\System32\\Robocopy.exe", L"robocopy.exe C:\\a C:\\b /e" },
+             { L"C:\\tools\\tool.exe", L"tool.exe -e QUJDRA==" },
+             { L"C:\\Program Files\\Java\\bin\\java.exe", L"java.exe -ea -jar app.jar" } }) {
+        EXPECT_FALSE(ProcessEvasionDetector::ReadPowerShellCommandLine(image, line).IsObfuscated())
+            << Utils::StringUtils::ToNarrow(line);
+    }
+}
+
+TEST(ProcessEvasionDetector_CommandLine, InlineBase64DecodingIsObfuscation) {
+    EXPECT_TRUE(Read(kWindowsPowerShell,
+        L"-c \"[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" + kExit7 + L"'))\"").base64Decode);
+    EXPECT_TRUE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"C:\\Windows\\System32\\cmd.exe",
+        L"cmd /c powershell -c [System.Convert]::FromBase64String('" + kExit7 + L"')").IsObfuscated());
+}
+
 TEST(ProcessEvasionDetector_CommandLine, NoProfileAloneIsNotObfuscation) {
     // The Critical rule exists for an injection-capable process with an OBFUSCATED
     // command line. -NoProfile only skips the profile script.
-    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(
-        L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\task.ps1"));
-    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"pwsh -nop -c Get-Date"));
-    EXPECT_FALSE(ProcessEvasionDetector::IsObfuscatedCommandLine(L""));
-
-    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(
-        L"powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQA"));
-    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"POWERSHELL -EncodedCommand SQBFAFgA"));
-    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(
-        L"powershell -c \"IEX([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('SQBFAFgA')))\""));
-    EXPECT_TRUE(ProcessEvasionDetector::IsObfuscatedCommandLine(L"powershell -NoProfile -W Hidden -File x.ps1"));
+    EXPECT_FALSE(Read(kWindowsPowerShell, L"-NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\task.ps1").IsObfuscated());
+    EXPECT_FALSE(Read(kPowerShell7, L"-nop -c Get-Date").IsObfuscated());
+    EXPECT_FALSE(ProcessEvasionDetector::ReadPowerShellCommandLine(L"", L"").IsObfuscated());
 }
 
 // ----------------------------------------------------------------------------
