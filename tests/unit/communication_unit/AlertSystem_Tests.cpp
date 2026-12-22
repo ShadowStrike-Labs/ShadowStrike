@@ -4,8 +4,13 @@
 
 #include "../../../src/PhantomCore/Communication/AlertSystem.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 
 namespace Alerting = ShadowStrike::Communication;
 
@@ -29,6 +34,7 @@ SystemClock::time_point FixedTime() {
  * - Channel/config validation
  * - Escalation and suppression DTO serialization
  * - Expiry logic and statistics snapshots
+ * - Shutdown while the worker is busy, and a start after Shutdown (task 442)
  *
  * ============================================================================
  */
@@ -184,4 +190,113 @@ TEST(AlertSystemTest, AlertStatisticsResetProducesDeterministicSnapshotAndJson) 
     EXPECT_EQ(snapshot.totalAlerts, 0u);
     EXPECT_EQ(snapshot.alertsSent, 0u);
     EXPECT_EQ(snapshot.byChannel[2], 0u);
+}
+
+namespace {
+
+// Shutdown is measured on the process-wide instance, which sibling suites may already
+// have initialized and expect to stay usable. The fixture stops whatever it finds, runs
+// each test on a configuration whose only channel is local, and afterwards starts the
+// instance again with the configuration it found.
+class AlertSystemShutdownTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        auto& alerts = Alerting::AlertSystem::Instance();
+        if (alerts.IsInitialized()) {
+            m_previous = alerts.GetConfiguration();
+            alerts.Shutdown();
+        }
+    }
+
+    void TearDown() override {
+        auto& alerts = Alerting::AlertSystem::Instance();
+        alerts.Shutdown();
+        alerts.RegisterDeliveryCallback({});
+        if (m_previous) {
+            EXPECT_TRUE(alerts.Initialize(*m_previous));
+        }
+    }
+
+    // Desktop delivery writes a log line and always succeeds; nothing leaves the host.
+    static Alerting::AlertConfiguration LocalConfiguration() {
+        Alerting::AlertConfiguration config{};
+        config.defaultChannels = Alerting::DeliveryChannel::Desktop;
+        config.enableDeduplication = false;
+        config.retryFailed = false;
+        return config;
+    }
+
+    std::optional<Alerting::AlertConfiguration> m_previous;
+};
+
+// Shared with the delivery callback by value, so a late call cannot reach a test's locals.
+struct DeliveryProbe {
+    std::promise<void> entered;
+    std::atomic<bool> enteredOnce{false};
+    std::atomic<bool> finished{false};
+};
+
+} // namespace
+
+// Task 442: the 1.0.125 service stop stalled in AlertSystem::Shutdown. The escalation
+// thread slept 30 s at a time with sleep_for, which nothing can interrupt, and Shutdown
+// joined it. With the worker busy in a delivery, Shutdown must wait for that delivery
+// and for nothing else.
+TEST_F(AlertSystemShutdownTest, ShutdownWhileTheWorkerIsBusyReturnsWhenTheDeliveryEnds) {
+    auto& alerts = Alerting::AlertSystem::Instance();
+    ASSERT_TRUE(alerts.Initialize(LocalConfiguration()));
+
+    auto probe = std::make_shared<DeliveryProbe>();
+    std::future<void> entered = probe->entered.get_future();
+    alerts.RegisterDeliveryCallback([probe](const Alerting::DeliveryResult&) {
+        if (!probe->enteredOnce.exchange(true)) {
+            probe->entered.set_value();
+        }
+        std::this_thread::sleep_for(300ms);  // the worker is busy
+        probe->finished.store(true);
+    });
+
+    ASSERT_FALSE(alerts.RaiseAlert(Alerting::AlertSeverity::High,
+                                   Alerting::AlertType::ThreatDetection,
+                                   "shutdown test", "delivery in progress").empty());
+    ASSERT_EQ(entered.wait_for(5s), std::future_status::ready)
+        << "the worker never started the delivery";
+
+    const auto start = std::chrono::steady_clock::now();
+    alerts.Shutdown();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+
+    // Shutdown joined the worker, so the delivery in progress has completed...
+    EXPECT_TRUE(probe->finished.load());
+    // ...and nothing else held it. The escalation interval is 30 s; 2 s allows for a
+    // slow host and still fails on any wait that Shutdown cannot end.
+    EXPECT_LT(elapsed.count(), 2000);
+    EXPECT_FALSE(alerts.IsInitialized());
+    EXPECT_EQ(alerts.GetStatus(), Alerting::ModuleStatus::Stopped);
+}
+
+// A module that was shut down starts again: Initialize succeeds and the new worker delivers.
+TEST_F(AlertSystemShutdownTest, InitializeAfterShutdownStartsTheModuleAgain) {
+    auto& alerts = Alerting::AlertSystem::Instance();
+    ASSERT_TRUE(alerts.Initialize(LocalConfiguration()));
+    alerts.Shutdown();
+    ASSERT_EQ(alerts.GetStatus(), Alerting::ModuleStatus::Stopped);
+
+    ASSERT_TRUE(alerts.Initialize(LocalConfiguration()));
+    EXPECT_TRUE(alerts.IsInitialized());
+
+    auto probe = std::make_shared<DeliveryProbe>();
+    std::future<void> delivered = probe->entered.get_future();
+    alerts.RegisterDeliveryCallback([probe](const Alerting::DeliveryResult&) {
+        if (!probe->enteredOnce.exchange(true)) {
+            probe->entered.set_value();
+        }
+    });
+
+    ASSERT_FALSE(alerts.RaiseAlert(Alerting::AlertSeverity::Medium,
+                                   Alerting::AlertType::Operational,
+                                   "restart test", "delivered by the new worker").empty());
+    EXPECT_EQ(delivered.wait_for(5s), std::future_status::ready)
+        << "the restarted module delivered nothing";
 }

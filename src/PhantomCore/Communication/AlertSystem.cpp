@@ -227,6 +227,11 @@ private:
     std::thread m_workerThread;
     std::thread m_escalationThread;
 
+    // The escalation thread waits here between checks, so Shutdown can wake
+    // it instead of joining a thread that sleeps through the interval.
+    std::mutex m_escalationMutex;
+    std::condition_variable m_escalationCV;
+
     // Alert history (bounded)
     std::deque<Alert> m_history;
     mutable std::shared_mutex m_historyMutex;
@@ -260,9 +265,14 @@ private:
 // ============================================================================
 
 bool AlertSystemImpl::Initialize(const AlertConfiguration& config) {
+    // A module that was shut down may start again: Shutdown joined both threads
+    // and emptied the queue, so nothing of the previous run is still live.
     ModuleStatus expected = ModuleStatus::Uninitialized;
     if (!m_status.compare_exchange_strong(expected, ModuleStatus::Initializing,
-                                          std::memory_order_acq_rel)) {
+                                          std::memory_order_acq_rel) &&
+        (expected != ModuleStatus::Stopped ||
+         !m_status.compare_exchange_strong(expected, ModuleStatus::Initializing,
+                                           std::memory_order_acq_rel))) {
         Utils::Logger::Warn("[AlertSystem] Already initialized (status={})",
                             static_cast<int>(expected));
         return false;
@@ -302,7 +312,17 @@ void AlertSystemImpl::Shutdown() {
     m_status.store(ModuleStatus::Stopping, std::memory_order_release);
     m_running.store(false, std::memory_order_release);
 
-    m_queueCV.notify_all();
+    // Each notification is sent under its waiter's mutex: a thread that read
+    // m_running just before the store and has not started waiting yet cannot
+    // miss it.
+    {
+        std::lock_guard lock(m_queueMutex);
+        m_queueCV.notify_all();
+    }
+    {
+        std::lock_guard lock(m_escalationMutex);
+        m_escalationCV.notify_all();
+    }
 
     if (m_workerThread.joinable())
         m_workerThread.join();
@@ -1910,7 +1930,16 @@ void AlertSystemImpl::EscalationLoop() {
     Utils::Logger::Debug("[AlertSystem] Escalation thread started");
 
     while (m_running.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::seconds(30));
+        // Waits on m_escalationCV so that Shutdown can wake this thread.
+        // Shutdown joins it, and the former 30 s sleep_for held that join,
+        // and with it the service stop, for up to 30 s (27.4 s in the
+        // 1.0.125 field log, task 442).
+        {
+            std::unique_lock lock(m_escalationMutex);
+            m_escalationCV.wait_for(lock, std::chrono::seconds(30), [this] {
+                return !m_running.load(std::memory_order_acquire);
+            });
+        }
 
         if (!m_running.load(std::memory_order_acquire))
             break;
