@@ -68,6 +68,7 @@
 #include "../../Utils/StringUtils.hpp"
 #include "../../Utils/CryptoUtils.hpp"
 #include "../../Utils/DomainUtils.hpp"
+#include "../../Utils/IpClassification.hpp"
 #include "../../ThreatIntel/ThreatIntelLookup.hpp"
 #include "../../PatternStore/PatternStore.hpp"
 #include "../../Whitelist/WhiteListStore.hpp"
@@ -267,25 +268,14 @@ namespace {
     return dotCount == 3 && digitRun > 0 && digitRun <= 3 && octet <= 255u;
 }
 
-// Checks if an IPv4 address is in a private/reserved range.
+// Checks if an IPv4 address is in a private/reserved range. The ranges are
+// Utils::Ip's one definition (IpClassification.hpp): RFC 1918, 127/8,
+// 169.254/16 and 100.64.0.0/10 carrier-grade NAT, which is no more
+// internet-routable than the others (register 340 item 9). IsIPv4Address
+// stays the gate, so only the strict dotted quad this parser accepts is
+// classified.
 [[nodiscard]] static bool IsPrivateIPv4(std::string_view host) noexcept {
-    if (!IsIPv4Address(host)) return false;
-    // Parse first two octets for quick check
-    unsigned int a = 0, b = 0;
-    int pos = 0;
-    for (char c : host) {
-        if (c == '.') {
-            pos++;
-            if (pos >= 2) break;
-        } else if (pos == 0) {
-            a = a * 10 + static_cast<unsigned>(c - '0');
-        } else if (pos == 1) {
-            b = b * 10 + static_cast<unsigned>(c - '0');
-        }
-    }
-    // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16
-    return (a == 10) || (a == 127) || (a == 192 && b == 168) ||
-           (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254);
+    return IsIPv4Address(host) && ::ShadowStrike::Utils::Ip::IsPrivateOrLocalAddress(host);
 }
 
 [[nodiscard]] static bool IsLocalhostAddress(std::string_view host) noexcept {

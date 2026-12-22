@@ -23,11 +23,12 @@
  *
  * 100.64/10 carrier-grade NAT: covered as private per register 340 item 9 - it is not
  * internet-routable, so a CGNAT address seen as the machine's "public" address is not a
- * disclosure of public identity. This only sets the informational isPrivate flag; it does
- * NOT suppress a VPN leak, because CheckForLeaks decides a leak by comparing the observed
- * public address against the VPN adapter's address (a mismatch is a leak regardless of
- * whether the observed address is private), so a CGNAT address seen while the VPN is up
- * still mismatches and still fires.
+ * disclosure of public identity. In GetPublicIP this only sets the informational isPrivate
+ * flag; it does NOT suppress a VPN leak, because CheckForLeaks decides a leak by comparing
+ * the observed public address against the VPN adapter's address (a mismatch is a leak
+ * regardless of whether the observed address is private), so a CGNAT address seen while
+ * the VPN is up still mismatches and still fires. URLAnalyzer classifies a URL's IPv4 host
+ * here as well, so a CGNAT host scores there as a private one.
  *
  * An IPv6 zone suffix ("fe80::1%12", as Windows reports adapter addresses) is accepted and
  * ignored. Brackets, ports and host names are not addresses and answer false.

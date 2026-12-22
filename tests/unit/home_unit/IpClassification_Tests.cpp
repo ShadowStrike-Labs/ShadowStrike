@@ -121,11 +121,16 @@ TEST(PrivateIpV4Test, CarrierGradeNatIsTreatedAsPrivate) {
     // informational isPrivate flag; it does NOT suppress a VPN leak, because CheckForLeaks
     // decides a leak by comparing the observed address against the VPN adapter's address - a
     // mismatch fires regardless of whether the observed address is private.
-    EXPECT_TRUE(IsPrivateIP("100.64.0.1")) << "100.64.0.1 is the bottom of the CGNAT range";
-    EXPECT_TRUE(IsPrivateIP("100.127.255.254")) << "100.127.255.254 is the top of the CGNAT range";
+    EXPECT_TRUE(IsPrivateIP("100.64.0.0")) << "100.64.0.0 is the first address of the CGNAT range";
+    EXPECT_TRUE(IsPrivateIP("100.64.0.1"));
+    EXPECT_TRUE(IsPrivateIP("100.127.255.254"));
+    EXPECT_TRUE(IsPrivateIP("100.127.255.255")) << "100.127.255.255 is the last address of the CGNAT range";
     // The /10 boundary holds in both directions.
     EXPECT_FALSE(IsPrivateIP("100.63.255.255")) << "100.63/x is below 100.64/10";
     EXPECT_FALSE(IsPrivateIP("100.128.0.0")) << "100.128/x is above 100.64/10";
+    // An IPv4-mapped address is as private as the address it carries.
+    EXPECT_TRUE(IsPrivateIP("::ffff:100.64.0.1"));
+    EXPECT_FALSE(IsPrivateIP("::ffff:100.128.0.0"));
 }
 
 TEST(PrivateIpV4Test, AnAddressIsParsedBeforeItIsClassified) {

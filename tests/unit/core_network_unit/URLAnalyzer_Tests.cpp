@@ -121,6 +121,27 @@ TEST_F(URLAnalyzerTest, ParseUrlExtractsComponentsAndSecurityFlagsConsistently) 
     EXPECT_FALSE(parsed.isPrivateIP);
 }
 
+TEST_F(URLAnalyzerTest, ParseUrlCountsTheWholeCarrierGradeNatRangeAsPrivate) {
+    // 100.64.0.0/10 (RFC 6598) is the shared address space of carrier-grade NAT and is no
+    // more internet-routable than RFC 1918, so a URL naming such a host is scored like one
+    // naming a private host (register 340 item 9). The /10 fixes ten bits: 100.64.0.0
+    // through 100.127.255.255, and nothing on either side.
+    EXPECT_FALSE(URLAnalyzer::ParseURL("http://100.63.255.255/").isPrivateIP) << "below 100.64/10";
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://100.64.0.0/").isPrivateIP) << "the first address";
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://100.100.100.100/x").isPrivateIP) << "inside the range";
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://100.127.255.255/").isPrivateIP) << "the last address";
+    EXPECT_FALSE(URLAnalyzer::ParseURL("http://100.128.0.0/").isPrivateIP) << "above 100.64/10";
+
+    // The ranges the analyzer already treated as private keep that answer.
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://10.0.0.1/").isPrivateIP);
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://127.0.0.1/").isPrivateIP);
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://169.254.1.1/").isPrivateIP);
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://172.31.255.255/").isPrivateIP);
+    EXPECT_FALSE(URLAnalyzer::ParseURL("http://172.32.0.1/").isPrivateIP);
+    EXPECT_TRUE(URLAnalyzer::ParseURL("http://192.168.1.1/").isPrivateIP);
+    EXPECT_FALSE(URLAnalyzer::ParseURL("http://8.8.8.8/").isPrivateIP);
+}
+
 TEST_F(URLAnalyzerTest, ParseUrlRejectsUnsafeInputAndHandlesSpecialSchemes) {
     const ParsedURL javaScriptUrl = URLAnalyzer::ParseURL("  javascript:alert(1)");
     EXPECT_TRUE(javaScriptUrl.isValid);
