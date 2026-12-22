@@ -423,6 +423,47 @@ Register-ScheduledTask -TaskName 'SsVmLogDeadDrop' -Action `$action -Trigger `$t
     return (Invoke-PhantomGuestScript -Script $s -TimeoutSec $TimeoutSec -AllowFailure)
 }
 
+function Set-PhantomGuestLogonScript {
+    <#
+        Arms a host-supplied check script to run inside the guest at the next interactive
+        logon, the way Set-PhantomGuestLogDeadDrop arms its collector: written over the
+        still-working pre-reboot channel and started by Task Scheduler, because guest-exec
+        does not survive the product's activation (task 390). The script must write its
+        own results to the HGFS share; nothing reads them back over VIX.
+
+        Task Scheduler starts it with powershell -File (never -EncodedCommand) as the
+        interactive user at the highest run level, DelaySec after the logon so the service
+        is up, and ends it after TimeLimitMin: every run has a deadline in the guest too.
+        Test VM only - undone by the next revert.
+    #>
+    param([Parameter(Mandatory)][string]$ScriptPath,
+          [string]$Arguments = '',
+          [ValidateRange(0, 1800)][int]$DelaySec = 240,
+          [ValidateRange(1, 120)][int]$TimeLimitMin = 30,
+          [int]$TimeoutSec = 120)
+    if (-not $script:Ctx) { throw 'Initialize-PhantomVm has not been called.' }
+    if (-not (Test-Path -LiteralPath $ScriptPath)) { throw "Logon script not found: $ScriptPath" }
+    $user = $script:Ctx.Guest.UserName
+    if ($user -match '\\') { $user = ($user -split '\\')[-1] }
+    $userEsc = $user -replace "'", "''"
+    $argsEsc = $Arguments -replace "'", "''"
+    # The script travels base64-encoded, byte for byte, inside the arming script.
+    $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($ScriptPath))
+    $s = @"
+`$p = 'C:\ProgramData\ss-vm\logon-checks.ps1'
+New-Item -ItemType Directory -Force (Split-Path `$p) | Out-Null
+[IO.File]::WriteAllBytes(`$p, [Convert]::FromBase64String('$b64'))
+`$action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ' + `$p + ' $argsEsc')
+`$trigger   = New-ScheduledTaskTrigger -AtLogOn
+`$trigger.Delay = 'PT$($DelaySec)S'
+`$principal = New-ScheduledTaskPrincipal -UserId '$userEsc' -LogonType Interactive -RunLevel Highest
+`$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes $TimeLimitMin)
+Register-ScheduledTask -TaskName 'SsVmLogonChecks' -Action `$action -Trigger `$trigger -Principal `$principal -Settings `$settings -Force | Out-Null
+'logon-script-armed ' + '$userEsc'
+"@
+    return (Invoke-PhantomGuestScript -Script $s -TimeoutSec $TimeoutSec -AllowFailure)
+}
+
 function Get-PhantomGuestBootTime {
     $r = Invoke-PhantomGuestScript -Script '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString("o")'
     return [DateTime]::Parse($r.Output.Trim()).ToUniversalTime()

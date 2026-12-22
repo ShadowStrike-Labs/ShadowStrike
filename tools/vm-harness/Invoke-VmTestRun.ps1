@@ -35,6 +35,11 @@ param(
     # Interactive runs: seconds the guest collector keeps refreshing the logs after the
     # service log first appears. This is the length of service life a run's log covers.
     [ValidateRange(15, 3600)][int]$ObserveSec = 120,
+    # Interactive runs: a check script to run inside the guest at the first logon after
+    # the restart (Set-PhantomGuestLogonScript), with LogonScriptArgs. It writes its own
+    # results to the HGFS share: guest-exec is gone by then (task 390).
+    [string]$LogonScript = '',
+    [string]$LogonScriptArgs = '',
     [switch]$PowerOff,
     # Skip install and restart; only collect logs from the running VM, for
     # example after testing the UI by hand.
@@ -44,6 +49,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'PhantomVm.psm1') -Force
+# Refused before any VM step: the task starts at a logon, which only -InteractiveLogin arms.
+if ($LogonScript -and -not $InteractiveLogin) { throw '-LogonScript needs -InteractiveLogin: the script starts at the logon it arms.' }
+if ($LogonScript -and -not (Test-Path -LiteralPath $LogonScript)) { throw "Logon script not found: $LogonScript" }
 
 $RepoRoot   = $PSScriptRoot | Split-Path | Split-Path
 $PkgDir     = Join-Path $RepoRoot 'vm_shrd\PhantomHome'
@@ -150,6 +158,10 @@ if ($inst.ExitCode -in 0, 3010) {
     # still runs when the channel survives, and this is skipped if arming fails.
     $deadDrop = Set-PhantomGuestLogDeadDrop -DeadDropUnc "$GuestShare\$OutRel\deaddrop" -ObserveSec $ObserveSec
     Step "Log dead-drop armed: $($deadDrop.Output.Trim())"
+    if ($LogonScript) {
+        $logonChecks = Set-PhantomGuestLogonScript -ScriptPath $LogonScript -Arguments $LogonScriptArgs
+        Step "Logon script armed: $($logonChecks.Output.Trim())"
+    }
 
     # The collector's status file is written over HGFS once the interactive session is
     # up, so in interactive mode it is the earliest liveness signal (task 401).
