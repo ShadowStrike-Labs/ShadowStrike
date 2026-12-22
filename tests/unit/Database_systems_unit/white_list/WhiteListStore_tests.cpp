@@ -622,6 +622,68 @@ TEST_F(WhitelistStoreTest, SetBloomFilterEnabled_False_ABloomFilteredResultIsNot
     EXPECT_FALSE(result.bloomFilterChecked) << "the bloom filter's negative is served after it was disabled";
 }
 
+TEST_F(WhitelistStoreTest, Load_AfterCloseOnTheSameStore_CachesLookupsAgain) {
+    // ScanEngine::ReloadDatabases closes the store and loads it again. Close
+    // releases the cache's slots; Load must give them back.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("cached_after_reload");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    ASSERT_TRUE(store->Save().IsSuccess());
+    store->Close();
+
+    ASSERT_TRUE(store->Load(dbPath, true).IsSuccess());
+
+    ASSERT_TRUE(store->IsHashWhitelisted(hash).found);
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).cacheHit) << "the store loaded again after Close caches nothing";
+    EXPECT_EQ(store->GetStatistics().cacheMemoryBytes, QUERY_CACHE_SIZE * sizeof(CacheEntry));
+}
+
+TEST_F(WhitelistStoreTest, Create_AfterCloseOnTheSameStore_CachesLookupsAgain) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    store->Close();
+
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+
+    const HashValue hash = CreateHash("cached_after_recreate");
+    ASSERT_FALSE(store->IsHashWhitelisted(hash).found);
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).cacheHit) << "the store created again after Close caches nothing";
+}
+
+TEST_F(WhitelistStoreTest, SetCacheSize_IsKeptAcrossCloseAndLoad) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    store->SetCacheSize(1024);
+    store->Close();
+    ASSERT_TRUE(store->Load(dbPath, true).IsSuccess());
+    EXPECT_EQ(store->GetStatistics().cacheMemoryBytes, 1024 * sizeof(CacheEntry));
+
+    // A cache switched off stays off.
+    store->SetCacheSize(0);
+    store->Close();
+    ASSERT_TRUE(store->Load(dbPath, true).IsSuccess());
+    const HashValue hash = CreateHash("never_cached");
+    ASSERT_FALSE(store->IsHashWhitelisted(hash).found);
+    EXPECT_FALSE(store->IsHashWhitelisted(hash).cacheHit) << "Load gave a cache of 0 slots its slots back";
+    EXPECT_EQ(store->GetStatistics().cacheMemoryBytes, 0u);
+}
+
+TEST_F(WhitelistStoreTest, SetCacheSize_IsKeptByAMovedStore) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    store->SetCacheSize(1024);
+
+    WhitelistStore constructed(std::move(*store));
+    constructed.Close();
+    ASSERT_TRUE(constructed.Load(dbPath, true).IsSuccess());
+    EXPECT_EQ(constructed.GetStatistics().cacheMemoryBytes, 1024 * sizeof(CacheEntry))
+        << "the move constructor dropped the cache size";
+
+    WhitelistStore assigned;
+    assigned = std::move(constructed);
+    assigned.Close();
+    ASSERT_TRUE(assigned.Load(dbPath, true).IsSuccess());
+    EXPECT_EQ(assigned.GetStatistics().cacheMemoryBytes, 1024 * sizeof(CacheEntry))
+        << "the move assignment dropped the cache size";
+}
+
 // ============================================================================
 // PATH OPERATIONS TESTS
 // ============================================================================

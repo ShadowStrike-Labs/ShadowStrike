@@ -2091,6 +2091,10 @@ private:
     /// @brief Initialize indices after loading
     [[nodiscard]] StoreError InitializeIndices() noexcept;
     
+    /// @brief Give the query cache the m_queryCacheSize slots that Close released
+    /// @note Caller MUST hold m_globalLock
+    void RestoreQueryCacheUnsafe() noexcept;
+    
     /// @brief Lookup in query cache (SeqLock read); a result cached under other
     ///        @p answerOptions, or in another generation than @p generation, the
     ///        one the lookup loaded, is a miss
@@ -2141,6 +2145,10 @@ private:
     // Query cache (LRU with SeqLock)
     static constexpr size_t DEFAULT_CACHE_SIZE = QUERY_CACHE_SIZE;
     mutable std::vector<CacheEntry> m_queryCache;
+    // The slots the cache has while the store is open: DEFAULT_CACHE_SIZE or
+    // the size SetCacheSize last set (0 = no cache). Close releases the slots,
+    // and Load and Create give them back (RestoreQueryCacheUnsafe).
+    size_t m_queryCacheSize{DEFAULT_CACHE_SIZE};
     mutable std::atomic<uint64_t> m_cacheAccessCounter{0};
     std::atomic<bool> m_cachingEnabled{true};
     std::atomic<bool> m_bloomFilterEnabled{true};

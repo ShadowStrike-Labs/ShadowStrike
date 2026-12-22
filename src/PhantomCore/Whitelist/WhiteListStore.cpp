@@ -269,6 +269,7 @@ WhitelistStore::WhitelistStore(WhitelistStore&& other) noexcept
     , m_pathIndex(std::move(other.m_pathIndex))
     , m_stringPool(std::move(other.m_stringPool))
     , m_queryCache(std::move(other.m_queryCache))
+    , m_queryCacheSize(other.m_queryCacheSize)
     , m_cacheAccessCounter(other.m_cacheAccessCounter.exchange(0, std::memory_order_acq_rel))
     , m_cachingEnabled(other.m_cachingEnabled.load(std::memory_order_acquire))
     , m_bloomFilterEnabled(other.m_bloomFilterEnabled.load(std::memory_order_acquire))
@@ -315,6 +316,7 @@ WhitelistStore& WhitelistStore::operator=(WhitelistStore&& other) noexcept {
         
         // Move cache
         m_queryCache = std::move(other.m_queryCache);
+        m_queryCacheSize = other.m_queryCacheSize;
         m_cacheAccessCounter.store(other.m_cacheAccessCounter.exchange(0, std::memory_order_acq_rel),
                                    std::memory_order_release);
         // The moved entries carry the other store's generations.
@@ -421,6 +423,8 @@ StoreError WhitelistStore::Load(const std::wstring& databasePath, bool readOnly)
         return error;
     }
     
+    // A Close before this Load released the cache's slots.
+    RestoreQueryCacheUnsafe();
     // The indices were replaced: a lookup that read the previous ones must not
     // cache what it found.
     ClearCacheUnsafe();
@@ -504,6 +508,8 @@ StoreError WhitelistStore::Create(const std::wstring& databasePath, uint64_t ini
         return error;
     }
     
+    // A Close before this Create released the cache's slots.
+    RestoreQueryCacheUnsafe();
     // The indices were replaced: a lookup that read the previous ones must not
     // cache what it found.
     ClearCacheUnsafe();
@@ -5931,6 +5937,19 @@ uint64_t WhitelistStore::GetEntryCount() const noexcept {
 // CACHE MANAGEMENT (Internal)
 // ============================================================================
 
+void WhitelistStore::RestoreQueryCacheUnsafe() noexcept {
+    // Close releases the slots; without them every lookup reads the index.
+    if (m_queryCache.size() == m_queryCacheSize) {
+        return;
+    }
+    try {
+        m_queryCache.resize(m_queryCacheSize);
+    } catch (const std::exception& e) {
+        SS_LOG_ERROR(L"Whitelist", L"Failed to allocate query cache: %S", e.what());
+        // Continue with empty cache - functionality degraded but safe
+    }
+}
+
 std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, uint8_t answerOptions,
                                                          uint64_t generation) const noexcept {
     /*
@@ -6347,6 +6366,9 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
     }
     
     std::unique_lock lock(m_globalLock);
+    
+    // Kept for Load and Create, which restore it after a Close
+    m_queryCacheSize = entries;
     
     try {
         // Resize cache vector
