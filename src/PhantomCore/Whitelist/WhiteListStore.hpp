@@ -1344,6 +1344,61 @@ private:
 // ============================================================================
 
 /**
+ * @brief The part of a hash lookup's result that the query cache keeps
+ *
+ * GetFromCache copies it while AddToCache may be overwriting it. The SeqLock
+ * discards a torn copy, but only after the copy was made, so every member
+ * must be safe to copy in any state: a std::string is not, as copying one
+ * follows a pointer the writer may just have freed. The description therefore
+ * stays in the string pool, which never moves or drops a string, and a cache
+ * hit reads it again from where the entry points.
+ */
+struct CachedLookup {
+    uint64_t entryId{0};
+    uint64_t expirationTime{0};
+    uint32_t policyId{0};
+    WhitelistFlags flags{WhitelistFlags::None};
+    /// @brief The entry's description in the string pool (0 = none)
+    uint32_t descriptionOffset{0};
+    uint16_t descriptionLength{0};
+    WhitelistEntryType type{WhitelistEntryType::Reserved};
+    WhitelistReason reason{WhitelistReason::Custom};
+    bool found{false};
+    bool bloomFilterChecked{false};
+
+    /// @brief What the cache keeps of @p result; a found result also passes the
+    ///        entry's description offset and length
+    [[nodiscard]] static CachedLookup Of(const LookupResult& result,
+                                         uint32_t descriptionOffset = 0,
+                                         uint16_t descriptionLength = 0) noexcept {
+        CachedLookup cached;
+        cached.entryId = result.entryId;
+        cached.expirationTime = result.expirationTime;
+        cached.policyId = result.policyId;
+        cached.flags = result.flags;
+        cached.descriptionOffset = descriptionOffset;
+        cached.descriptionLength = descriptionLength;
+        cached.type = result.type;
+        cached.reason = result.reason;
+        cached.found = result.found;
+        cached.bloomFilterChecked = result.bloomFilterChecked;
+        return cached;
+    }
+
+    /// @brief Copy the kept fields into @p result; its description is read separately
+    void ApplyTo(LookupResult& result) const noexcept {
+        result.entryId = entryId;
+        result.expirationTime = expirationTime;
+        result.policyId = policyId;
+        result.flags = flags;
+        result.type = type;
+        result.reason = reason;
+        result.found = found;
+        result.bloomFilterChecked = bloomFilterChecked;
+    }
+};
+
+/**
  * @brief Query result cache entry with SeqLock for lock-free concurrent reads
  * 
  * SeqLock Protocol:
@@ -1359,8 +1414,8 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     /// @brief Cached hash value
     HashValue hash{};
     
-    /// @brief Cached lookup result
-    LookupResult result{};
+    /// @brief Cached lookup result, without its description (see CachedLookup)
+    CachedLookup result{};
     
     /// @brief Access timestamp for LRU eviction
     uint64_t accessTime{0};
@@ -1494,7 +1549,7 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
     void Reset() noexcept {
         BeginWrite();
         hash = HashValue{};
-        result = LookupResult{};
+        result = CachedLookup{};
         accessTime = 0;
         generation = 0;
         EndWrite();
@@ -1504,6 +1559,13 @@ struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) CacheEntry {
 // Verify cache entry fits in reasonable cache lines
 static_assert(sizeof(CacheEntry) <= 4 * ShadowStrike::Whitelist::CACHE_LINE_SIZE,
     "CacheEntry should fit in 4 cache lines or less");
+
+// GetFromCache reads these members while AddToCache may be writing them, and
+// the SeqLock only discards a torn copy after it was made.
+static_assert(std::is_trivially_copyable_v<decltype(CacheEntry::hash)> &&
+              std::is_trivially_copyable_v<decltype(CacheEntry::result)> &&
+              std::is_trivially_copyable_v<decltype(CacheEntry::generation)>,
+    "every CacheEntry member read under the SeqLock must be safe to copy in any state");
 
 // ============================================================================
 // STRING POOL (Deduplicated string storage)
@@ -2021,11 +2083,15 @@ private:
     
     /// @brief Lookup in query cache (SeqLock read); a result cached in another
     ///        generation than @p generation, the one the lookup loaded, is a miss
-    [[nodiscard]] std::optional<LookupResult> GetFromCache(const HashValue& hash, uint64_t generation) const noexcept;
+    [[nodiscard]] std::optional<CachedLookup> GetFromCache(const HashValue& hash, uint64_t generation) const noexcept;
     
     /// @brief Add result to cache, unless the generation has moved on from
     ///        @p generation, the one the lookup loaded before reading the indices
-    void AddToCache(const HashValue& hash, const LookupResult& result, uint64_t generation) const noexcept;
+    void AddToCache(const HashValue& hash, const CachedLookup& result, uint64_t generation) const noexcept;
+
+    /// @brief The description at @p offset and @p length (bytes) in the string
+    ///        pool, as UTF-8; empty when there is none or it cannot be read
+    [[nodiscard]] std::string ReadDescription(uint32_t offset, uint16_t length) const noexcept;
     
     /// @brief Allocate new entry
     [[nodiscard]] WhitelistEntry* AllocateEntry() noexcept;

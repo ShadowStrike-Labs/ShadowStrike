@@ -1035,6 +1035,35 @@ const WhitelistDatabaseHeader* WhitelistStore::GetHeader() const noexcept {
 // QUERY OPERATIONS (Ultra-Fast Lookups)
 // ============================================================================
 
+std::string WhitelistStore::ReadDescription(uint32_t offset, uint16_t length) const noexcept {
+    if (offset == 0 || length == 0 || !m_stringPool) {
+        return {};
+    }
+    const std::wstring_view desc = m_stringPool->GetWideString(offset, length);
+    if (desc.empty()) {
+        return {};
+    }
+    try {
+        std::string utf8Desc(desc.size() * 3, '\0');
+        const int converted = WideCharToMultiByte(
+            CP_UTF8,
+            0,
+            desc.data(),
+            static_cast<int>(desc.size()),
+            utf8Desc.data(),
+            static_cast<int>(utf8Desc.size()),
+            nullptr,
+            nullptr);
+        if (converted > 0) {
+            utf8Desc.resize(static_cast<size_t>(converted));
+            return utf8Desc;
+        }
+    } catch (const std::exception&) {
+        // Description allocation failed: the result goes without it
+    }
+    return {};
+}
+
 LookupResult WhitelistStore::IsHashWhitelisted(
     const HashValue& hash,
     const QueryOptions& options
@@ -1126,7 +1155,11 @@ LookupResult WhitelistStore::IsHashWhitelisted(
             
             if (cacheStillValid) {
                 m_cacheHits.fetch_add(1, std::memory_order_relaxed);
-                result = *cached;
+                cached->ApplyTo(result);
+                // The cache keeps no description (see CachedLookup): read it
+                // from the string pool, where the entry points.
+                result.description = ReadDescription(cached->descriptionOffset,
+                                                     cached->descriptionLength);
                 result.cacheHit = true;
                 result.lookupTimeNs = calculateElapsedNs();
                 return result;
@@ -1150,7 +1183,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
             
             // Cache negative result
             if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-                AddToCache(hash, result, cacheGeneration);
+                AddToCache(hash, CachedLookup::Of(result), cacheGeneration);
             }
             
             return result;
@@ -1173,7 +1206,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
         
         // Cache negative result
         if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-            AddToCache(hash, result, cacheGeneration);
+            AddToCache(hash, CachedLookup::Of(result), cacheGeneration);
         }
         
         return result;
@@ -1235,36 +1268,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     result.flags = entry->flags;
     result.policyId = entry->policyId;
     result.expirationTime = entry->expirationTime;
-    
-    // Fetch description if available (with bounds validation)
-    if (entry->descriptionOffset > 0 && entry->descriptionLength > 0 && m_stringPool) {
-        // Validate description length is reasonable
-        constexpr uint16_t MAX_DESC_LENGTH = 65535;
-        if (entry->descriptionLength <= MAX_DESC_LENGTH) {
-            auto desc = m_stringPool->GetWideString(entry->descriptionOffset, entry->descriptionLength);
-            if (!desc.empty()) {
-                try {
-                    std::string utf8Desc;
-                    utf8Desc.resize(desc.size() * 3);
-                    const int converted = WideCharToMultiByte(
-                        CP_UTF8,
-                        0,
-                        desc.data(),
-                        static_cast<int>(desc.size()),
-                        utf8Desc.data(),
-                        static_cast<int>(utf8Desc.size()),
-                        nullptr,
-                        nullptr);
-                    if (converted > 0) {
-                        utf8Desc.resize(static_cast<size_t>(converted));
-                        result.description = std::move(utf8Desc);
-                    }
-                } catch (const std::exception&) {
-                    // Description allocation failed, continue without it
-                }
-            }
-        }
-    }
+    result.description = ReadDescription(entry->descriptionOffset, entry->descriptionLength);
     
     m_totalHits.fetch_add(1, std::memory_order_relaxed);
     
@@ -1280,7 +1284,8 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     
     // Cache positive result
     if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
-        AddToCache(hash, result, cacheGeneration);
+        AddToCache(hash, CachedLookup::Of(result, entry->descriptionOffset, entry->descriptionLength),
+                   cacheGeneration);
     }
     
     // Invoke match callback if registered
@@ -5900,7 +5905,7 @@ uint64_t WhitelistStore::GetEntryCount() const noexcept {
 // CACHE MANAGEMENT (Internal)
 // ============================================================================
 
-std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash, uint64_t generation) const noexcept {
+std::optional<CachedLookup> WhitelistStore::GetFromCache(const HashValue& hash, uint64_t generation) const noexcept {
     /*
      * ========================================================================
      * CACHE LOOKUP WITH SEQLOCK
@@ -5949,8 +5954,10 @@ std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash, 
         return std::nullopt;
     }
     
-    // Copy result (while holding consistent view)
-    const auto result = entry.result;
+    // Copy result (while holding consistent view). CachedLookup is trivially
+    // copyable, so a copy torn by a concurrent AddToCache is only wrong data,
+    // which the sequence check below discards.
+    const CachedLookup result = entry.result;
     
     // Memory barrier before reading sequence again
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -5968,7 +5975,7 @@ std::optional<LookupResult> WhitelistStore::GetFromCache(const HashValue& hash, 
     return std::nullopt;
 }
 
-void WhitelistStore::AddToCache(const HashValue& hash, const LookupResult& result,
+void WhitelistStore::AddToCache(const HashValue& hash, const CachedLookup& result,
                                 uint64_t generation) const noexcept {
     /*
      * ========================================================================
@@ -6319,7 +6326,7 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
         for (auto& entry : m_queryCache) {
             entry.seqlock.store(0, std::memory_order_relaxed);
             entry.hash = HashValue{};
-            entry.result = LookupResult{};
+            entry.result = CachedLookup{};
             entry.accessTime = 0;
             entry.generation = 0;
         }

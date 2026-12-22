@@ -387,6 +387,35 @@ TEST_F(WhitelistStoreTest, IsHashWhitelisted_RepeatedLookup_IsServedFromCache) {
     EXPECT_TRUE(miss.cacheHit) << "an unknown hash looked up again is not served from the cache";
 }
 
+TEST_F(WhitelistStoreTest, IsHashWhitelisted_CachedHit_ReturnsWhatTheLookupThatCachedItReturned) {
+    // The cache keeps no description, which a SeqLock read cannot copy safely:
+    // a hit reads it from the string pool again. This one is longer than the
+    // small-string buffer and is not ASCII, so it is converted on both paths.
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("described_hash");
+    const uint64_t expiresAt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        (std::chrono::system_clock::now() + std::chrono::hours(1)).time_since_epoch()).count());
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved,
+                               L"Restored from quarantine (gepr\u00fcft, \u4f8b)", expiresAt, 42).IsSuccess());
+
+    const auto computed = store->IsHashWhitelisted(hash);
+    ASSERT_TRUE(computed.found);
+    ASSERT_FALSE(computed.cacheHit);
+    const auto served = store->IsHashWhitelisted(hash);
+    ASSERT_TRUE(served.cacheHit);
+
+    EXPECT_EQ(computed.description, "Restored from quarantine (gepr\xc3\xbc" "ft, \xe4\xbe\x8b)");
+    EXPECT_EQ(served.description, computed.description) << "a cache hit lost the entry's description";
+    EXPECT_TRUE(served.found);
+    EXPECT_EQ(served.entryId, computed.entryId);
+    EXPECT_EQ(served.type, computed.type);
+    EXPECT_EQ(served.reason, computed.reason);
+    EXPECT_EQ(served.flags, computed.flags);
+    EXPECT_EQ(served.policyId, 42u);
+    EXPECT_EQ(served.expirationTime, expiresAt);
+    EXPECT_EQ(served.bloomFilterChecked, computed.bloomFilterChecked);
+}
+
 TEST_F(WhitelistStoreTest, AddHash_DuringALookupThatMissed_HashIsFoundAfterwards) {
     // The lookup reads the index before the add and writes the cache after it.
     ASSERT_TRUE(store->Create(dbPath).IsSuccess());
