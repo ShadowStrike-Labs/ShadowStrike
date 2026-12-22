@@ -589,11 +589,12 @@ namespace ShadowStrike::AntiEvasion {
          * @brief True when config.timeoutMs stopped the analysis before every enabled
          *        stage ran.
          *
-         * analysisComplete and this flag answer DIFFERENT questions and both are needed. A
-         * result may be complete in the sense that nothing failed while still having been
-         * cut short by the deadline. When this is true the findings present are real and
-         * were kept, but their ABSENCE proves nothing - the file or process was not
-         * cleared, it was only partly examined.
+         * When this is true the findings present are real and were kept, but their ABSENCE
+         * proves nothing - the file or process was not cleared, it was only partly
+         * examined. So analysisComplete is derived from this flag, never asserted, and a
+         * truncated result is never cached (task 420): the cache is keyed by pid with a
+         * TTL, and a cached partial answer is returned as final to every later analysis of
+         * that pid until it expires. DebuggerEvasionDetector follows the same rule.
          */
         bool analysisTruncated = false;
 

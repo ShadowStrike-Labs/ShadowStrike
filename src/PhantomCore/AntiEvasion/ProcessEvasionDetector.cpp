@@ -3654,7 +3654,9 @@ namespace ShadowStrike::AntiEvasion {
 
             result.analysisDurationMs = duration.count();
             result.analysisEndTime = std::chrono::system_clock::now();
-            result.analysisComplete = true;
+            // DERIVED, NOT ASSERTED (task 420): a pass the deadline cut short examined only
+            // part of the process
+            result.analysisComplete = !result.analysisTruncated;
 
             m_impl->m_stats.totalAnalyses++;
             m_impl->m_stats.totalAnalysisTimeUs += std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
@@ -3663,8 +3665,11 @@ namespace ShadowStrike::AntiEvasion {
                 m_impl->m_stats.evasiveProcesses++;
             }
 
-            // Update cache
-            if (HasFlag(config.flags, ProcessAnalysisFlags::EnableCaching)) {
+            // A TRUNCATED RESULT IS NEVER CACHED (task 420). The cache answers by pid for the
+            // whole TTL, so a cached partial pass would be returned as the final verdict to
+            // every later analysis of this process, and nothing would examine the stages the
+            // deadline skipped.
+            if (HasFlag(config.flags, ProcessAnalysisFlags::EnableCaching) && !result.analysisTruncated) {
                 UpdateCache(processId, result);
             }
 
@@ -3740,7 +3745,7 @@ namespace ShadowStrike::AntiEvasion {
 
             result.analysisDurationMs = duration.count();
             result.analysisEndTime = std::chrono::system_clock::now();
-            result.analysisComplete = true;
+            result.analysisComplete = !result.analysisTruncated;   // derived, as by pid (task 420)
 
             m_impl->m_stats.totalAnalyses++;
             m_impl->m_stats.totalAnalysisTimeUs += std::chrono::duration_cast<std::chrono::microseconds>(duration).count();

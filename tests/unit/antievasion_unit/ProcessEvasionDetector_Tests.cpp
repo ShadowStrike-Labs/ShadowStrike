@@ -1105,4 +1105,45 @@ TEST(ProcessEvasionDetector_LiveEvidence, AnEnablementBetweenTwoAnalysesIsReport
     EXPECT_TRUE(second.debugPrivilegeEnabledAtRuntime);
 }
 
+// ============================================================================
+// A TRUNCATED ANALYSIS (task 420)
+// ============================================================================
+//
+// A pass the deadline cut short examined only part of the process. It must say so and must
+// not be cached, or it is returned as the final verdict for that pid until the TTL expires.
+// The target is a child: an analysis of this process itself would suspend the calling
+// thread (CheckHardwareBreakpoints suspends every thread of its target).
+
+TEST(ProcessEvasionDetector_Truncation, ATruncatedAnalysisIsNeitherCompleteNorCached) {
+    ChildProcess child;
+    ASSERT_TRUE(child.Start(SystemFile(false, L"PING.EXE"), L"-n 30 127.0.0.1", 0)) << GetLastError();
+    ProcessEvasionDetector detector;
+    ASSERT_TRUE(detector.Initialize());
+    ProcessEvasionAnalysisConfig config;
+    config.flags = ProcessAnalysisFlags::Default | ProcessAnalysisFlags::DeepAnalysis;
+    config.enableDeepScan = true;
+    config.timeoutMs = 1;   // spent by the injection stage, which always runs whole
+
+    const ProcessEvasionResult cut = detector.AnalyzeProcess(child.Pid(), config);
+    ASSERT_TRUE(cut.analysisTruncated) << "the injection stage alone takes more than 1 ms";
+    EXPECT_FALSE(cut.analysisComplete);
+    EXPECT_FALSE(detector.GetCachedResult(child.Pid()).has_value());
+    EXPECT_FALSE(detector.AnalyzeProcess(child.Pid(), config).fromCache)
+        << "a truncated pass was returned as the final verdict";
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, child.Pid());
+    ASSERT_NE(nullptr, process);
+    const ProcessEvasionResult byHandle = detector.AnalyzeProcess(process, config);
+    CloseHandle(process);
+    ASSERT_TRUE(byHandle.analysisTruncated);
+    EXPECT_FALSE(byHandle.analysisComplete);
+
+    config.timeoutMs = 0;
+    const ProcessEvasionResult full = detector.AnalyzeProcess(child.Pid(), config);
+    EXPECT_FALSE(full.analysisTruncated);
+    EXPECT_TRUE(full.analysisComplete);
+    EXPECT_TRUE(detector.GetCachedResult(child.Pid()).has_value());
+    EXPECT_TRUE(detector.AnalyzeProcess(child.Pid(), config).fromCache);
+}
+
 } // namespace ShadowStrike::AntiEvasion::Tests
