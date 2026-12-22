@@ -584,4 +584,79 @@ TEST(OnAccessPathStateTest, QueryClassifiesAFileADirectoryAndAMissingName) {
     fs::remove_all(dir, ec);
 }
 
+// ---------------------------------------------------------------------------
+// BoundedLogField writes a detection's technical details into the [DED-CB] line
+// (task 423). The details can quote a command line or an image path, which the
+// analysed process controls, so the field is bounded and escaped.
+// ---------------------------------------------------------------------------
+namespace {
+
+bool ConvertsToUtf8(const std::wstring& text) {
+    return text.empty() ||
+           WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                               static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr) > 0;
+}
+
+}  // namespace
+
+TEST(BoundedLogFieldTests, PrintableTextIsWrittenUnchanged) {
+    const std::wstring text =
+        L"holder PID 4242 (C:\\Program Files\\Caf\u00E9\\x.exe) \U0001F600 holds access 0x1FFFFF";
+    EXPECT_EQ(text, Detail::BoundedLogField(text, 512));
+    EXPECT_EQ(L"", Detail::BoundedLogField(L"", 512));
+}
+
+TEST(BoundedLogFieldTests, LineBreaksControlsAndBidiControlsAreEscaped) {
+    EXPECT_EQ(L"a\\u000D\\u000A[DED-CB] PID=4 technique=forged\\u0009b",
+              Detail::BoundedLogField(L"a\r\n[DED-CB] PID=4 technique=forged\tb", 512));
+
+    std::wstring controls;
+    for (const wchar_t c : { L'\x0000', L'\x001B', L'\x007F', L'\x0085', L'\x009B', L'\x2028',
+                             L'\x2029', L'\x061C', L'\x200E', L'\x200F', L'\x202A', L'\x202E',
+                             L'\x2066', L'\x2069' }) {
+        controls += c;
+    }
+    EXPECT_EQ(L"\\u0000\\u001B\\u007F\\u0085\\u009B\\u2028\\u2029\\u061C\\u200E\\u200F"
+              L"\\u202A\\u202E\\u2066\\u2069",
+              Detail::BoundedLogField(controls, 512));
+}
+
+TEST(BoundedLogFieldTests, AnUnpairedSurrogateIsEscapedSoTheFieldConvertsToUtf8) {
+    std::wstring lone = L"path ";
+    lone += static_cast<wchar_t>(0xD83D);
+    lone += L" end ";
+    lone += static_cast<wchar_t>(0xDE00);
+    ASSERT_FALSE(ConvertsToUtf8(lone)) << "precondition: the raw text does not convert";
+
+    const auto rendered = Detail::BoundedLogField(lone, 512);
+
+    EXPECT_EQ(L"path \\uD83D end \\uDE00", rendered);
+    EXPECT_TRUE(ConvertsToUtf8(rendered));
+}
+
+TEST(BoundedLogFieldTests, LongTextIsCutAtTheLimitAndSaysHowMuchWasLeftOut) {
+    EXPECT_EQ(std::wstring(512, L'A') + L"...[+9488 chars]",
+              Detail::BoundedLogField(std::wstring(10000, L'A'), 512));
+}
+
+TEST(BoundedLogFieldTests, ACutNeverSplitsASurrogatePairOrAnEscape) {
+    // Seven characters and a surrogate pair: a limit of 8 leaves room for half the pair.
+    const auto pair = Detail::BoundedLogField(std::wstring(7, L'A') + L"\U0001F600" + L"B", 8);
+    EXPECT_EQ(std::wstring(7, L'A') + L"...[+3 chars]", pair);
+    EXPECT_TRUE(ConvertsToUtf8(pair));
+
+    // An escape is six characters: a limit of 8 leaves room for "AAA" but not for \u000A.
+    EXPECT_EQ(L"AAA...[+2 chars]", Detail::BoundedLogField(L"AAA\nB", 8));
+}
+
+TEST(BoundedLogFieldTests, EscapesCountTowardsTheLimit) {
+    // 85 escapes of six characters fill 510 of 512; the 86th does not fit.
+    std::wstring expected;
+    for (int i = 0; i < 85; ++i) {
+        expected += L"\\u000A";
+    }
+    expected += L"...[+915 chars]";
+    EXPECT_EQ(expected, Detail::BoundedLogField(std::wstring(1000, L'\n'), 512));
+}
+
 }  // namespace ShadowStrike::RealTime::Tests

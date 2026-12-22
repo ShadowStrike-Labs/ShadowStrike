@@ -1714,6 +1714,69 @@ inline ThreadInjectionVerdict EvaluateThreadInjection(std::uint32_t creatorPid,
     return v;
 }
 
+/// Most characters of one detection's technical details that a log line carries.
+inline constexpr std::size_t kDetectionDetailsLogLimit = 512;
+
+/// Render untrusted text as one log field: at most @p limit characters, then a marker.
+///
+/// A detection's technical details can quote text the analysed process controls - its
+/// command line, its image path, a handle holder's image path - so the field must not be
+/// able to end or forge a log line, or to disappear in the UTF-8 conversion:
+///   - control characters (U+0000-U+001F, U+007F-U+009F), the line and paragraph
+///     separators (U+2028, U+2029) and the bidirectional controls (U+061C, U+200E,
+///     U+200F, U+202A-U+202E, U+2066-U+2069) are written as \uXXXX;
+///   - so is an unpaired surrogate. Utils::StringUtils::ToNarrow converts with
+///     WC_ERR_INVALID_CHARS and returns an empty string for the whole input otherwise,
+///     which a cut through a surrogate pair would also cause;
+///   - a cut never splits a surrogate pair or an escape, and is followed by
+///     "...[+N chars]", N counting the input characters left out.
+///
+/// Pure: no locking, deterministic.
+[[nodiscard]] inline std::wstring BoundedLogField(std::wstring_view text, std::size_t limit) {
+    const auto escaped = [](wchar_t c) noexcept {
+        return c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x2028 || c == 0x2029 ||
+               c == 0x061C || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) ||
+               (c >= 0x2066 && c <= 0x2069);
+    };
+    const auto isHigh = [](wchar_t c) noexcept { return c >= 0xD800 && c <= 0xDBFF; };
+    const auto isLow = [](wchar_t c) noexcept { return c >= 0xDC00 && c <= 0xDFFF; };
+    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+
+    std::wstring out;
+    std::size_t next = 0;
+    while (next < text.size()) {
+        const wchar_t c = text[next];
+        wchar_t piece[6] = {};
+        std::size_t pieceLength = 1;
+        std::size_t consumed = 1;
+        if (isHigh(c) && next + 1 < text.size() && isLow(text[next + 1])) {
+            piece[0] = c;
+            piece[1] = text[next + 1];
+            pieceLength = 2;
+            consumed = 2;
+        } else if (isHigh(c) || isLow(c) || escaped(c)) {
+            piece[0] = L'\\';
+            piece[1] = L'u';
+            piece[2] = kHex[(c >> 12) & 0xF];
+            piece[3] = kHex[(c >> 8) & 0xF];
+            piece[4] = kHex[(c >> 4) & 0xF];
+            piece[5] = kHex[c & 0xF];
+            pieceLength = 6;
+        } else {
+            piece[0] = c;
+        }
+        if (out.size() + pieceLength > limit) {
+            break;
+        }
+        out.append(piece, pieceLength);
+        next += consumed;
+    }
+    if (next < text.size()) {
+        out += L"...[+" + std::to_wstring(text.size() - next) + L" chars]";
+    }
+    return out;
+}
+
 }  // namespace Detail
 
 class RealTimeProtection {

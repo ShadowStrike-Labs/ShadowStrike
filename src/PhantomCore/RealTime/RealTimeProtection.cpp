@@ -1680,11 +1680,16 @@ public:
                 m_debuggerDetector->SetDetectionCallback(
                     [](uint32_t pid, const ShadowStrike::AntiEvasion::DetectedTechnique& detection) {
                         if (detection.severity >= ShadowStrike::AntiEvasion::EvasionSeverity::High) {
+                            // The details are the evidence (which address, which flag,
+                            // which holder). They can quote text the process controls, so
+                            // they are bounded and escaped before they reach the line.
                             Utils::Logger::Warn(
-                                "[DED-CB] PID={} technique={} confidence={:.2f} severity={}",
+                                "[DED-CB] PID={} technique={} confidence={:.2f} severity={} details={}",
                                 pid, Utils::StringUtils::ToNarrow(detection.description),
                                 detection.confidence,
-                                static_cast<int>(detection.severity));
+                                static_cast<int>(detection.severity),
+                                Utils::StringUtils::ToNarrow(Detail::BoundedLogField(
+                                    detection.technicalDetails, Detail::kDetectionDetailsLogLimit)));
                         }
                     });
             }
