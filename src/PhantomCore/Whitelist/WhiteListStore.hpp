@@ -1808,7 +1808,8 @@ public:
     /// @brief Save changes to disk
     [[nodiscard]] StoreError Save() noexcept;
     
-    /// @brief Close database and release resources
+    /// @brief Close database and release resources, once the lookups still
+    ///        reading them have finished
     void Close() noexcept;
     
     /// @brief Check if store is initialized
@@ -2027,7 +2028,8 @@ public:
     /// @note Caller MUST hold m_globalLock, and call it after the change it publishes
     void ClearCacheUnsafe() noexcept;
     
-    /// @brief Close database - internal version that doesn't acquire m_globalLock
+    /// @brief Close database - internal version that doesn't acquire m_globalLock;
+    ///        waits for the lookups still reading what it releases (see m_lookups)
     /// @note Caller MUST hold m_globalLock before calling (WS-6 TOCTOU fix)
     void CloseInternal() noexcept;
     
@@ -2090,6 +2092,35 @@ private:
     
     /// @brief Initialize indices after loading
     [[nodiscard]] StoreError InitializeIndices() noexcept;
+    
+    /// @brief A lock-free lookup's claim on what it reads (see m_lookups): taken
+    ///        before the lookup reads anything, released when it is done or
+    ///        before it calls out to the match callback
+    class LookupPin {
+    public:
+        explicit LookupPin(const WhitelistStore& store) noexcept;
+        ~LookupPin() { Release(); }
+        LookupPin(const LookupPin&) = delete;
+        LookupPin& operator=(const LookupPin&) = delete;
+
+        /// @brief The store is open: the lookup may read the indices and the view
+        [[nodiscard]] bool StoreOpen() const noexcept { return m_storeOpen; }
+        /// @brief No cache resize was under way: the lookup may use the query cache
+        [[nodiscard]] bool CacheUsable() const noexcept { return m_cacheUsable; }
+        /// @brief End the claim; the lookup reads nothing of the store after it
+        void Release() noexcept;
+
+    private:
+        std::atomic<uint32_t>* m_counter{nullptr};
+        bool m_storeOpen{false};
+        bool m_cacheUsable{false};
+    };
+
+    /// @brief Wait until no lookup counted as cached in m_lookups, and if
+    ///        @p uncachedToo none counted as uncached, is still running
+    /// @note Caller MUST hold m_globalLock and have moved the gate those
+    ///       lookups check first (see m_lookups)
+    void WaitForLookupsUnsafe(bool uncachedToo) const noexcept;
     
     /// @brief Give the query cache the m_queryCacheSize slots that Close released
     /// @note Caller MUST hold m_globalLock
@@ -2163,6 +2194,29 @@ private:
     // served it. Advancing before the change would let a lookup read the old
     // indices under the new value. Starts at 1: an entry with no result has 0.
     std::atomic<uint64_t> m_cacheGeneration{1};
+
+    // Lifetime of what the lookups read without a lock. IsHashWhitelisted and
+    // IsPathWhitelisted take no lock, so Close (and Load and Create, which
+    // close first) must not release the indices, the string pool, the mapped
+    // view or the query cache while one is reading them, nor SetCacheSize
+    // reallocate the cache. A lookup counts itself in m_lookups and only then
+    // checks two gates (LookupPin): m_initialized, which Close lowers, and
+    // m_cacheResizing, which SetCacheSize raises. The writer moves its gate
+    // first and then waits for the counters to drain (WaitForLookupsUnsafe).
+    // All four use seq_cst, so either the writer sees the count or the lookup
+    // sees the gate. A lookup that finds the store closed reads nothing; one
+    // that starts during a resize answers from the index and counts itself in
+    // `uncached`, which SetCacheSize does not wait for, so a resize under load
+    // still drains. A lookup counts itself in its thread's stripe, a cache line
+    // of its own, so up to LOOKUP_STRIPES threads looking up at once do not
+    // contend there: a lookup pays two atomic increments and takes no lock.
+    static constexpr size_t LOOKUP_STRIPES = 16;
+    struct alignas(ShadowStrike::Whitelist::CACHE_LINE_SIZE) LookupCounters {
+        std::atomic<uint32_t> cached{0};    ///< lookups that may use the query cache
+        std::atomic<uint32_t> uncached{0};  ///< lookups that started during a cache resize
+    };
+    mutable std::array<LookupCounters, LOOKUP_STRIPES> m_lookups{};
+    std::atomic<bool> m_cacheResizing{false};
     
     // Entry allocation
     std::atomic<uint64_t> m_nextEntryId{1};
@@ -2191,16 +2245,19 @@ private:
     // Performance monitoring
     LARGE_INTEGER m_perfFrequency{};
 
-    // Test seam for the cache generation protocol: a test installs a probe to
-    // run a lookup at either point, or a mutation at BeforeCacheWrite (the
-    // mutation that reaches AfterGenerationAdvance holds m_globalLock). Only
-    // WhitelistStoreTestAccess, which only tests define, installs one. Unset,
-    // it costs one load per point, on a cache miss and on a mutation; a cache
-    // hit never reaches it.
+    // Test seam for the cache generation and lookup lifetime protocols: a test
+    // installs a probe to run a lookup at any point, or a mutation at
+    // BeforeCacheWrite (the threads that reach AfterGenerationAdvance and
+    // LookupsInFlight hold m_globalLock, and a Close or SetCacheSize run from
+    // BeforeCacheWrite on the lookup's own thread would wait for that lookup).
+    // Only WhitelistStoreTestAccess, which only tests define, installs one.
+    // Unset, it costs one load per point, on a cache miss, on a mutation and
+    // when a writer has to wait; a cache hit never reaches it.
     struct CacheProbe {
         enum class Point : uint8_t {
             BeforeCacheWrite,       ///< a lookup has read the indices and is about to cache its result
-            AfterGenerationAdvance  ///< a mutation has just invalidated every cached result
+            AfterGenerationAdvance, ///< a mutation has just invalidated every cached result
+            LookupsInFlight         ///< Close or SetCacheSize waits for lookups still reading what it replaces
         };
         virtual void Reached(Point point) noexcept = 0;
 

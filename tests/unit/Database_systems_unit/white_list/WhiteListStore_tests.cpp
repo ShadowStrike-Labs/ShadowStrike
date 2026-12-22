@@ -53,6 +53,8 @@
 #include <future>
 #include <functional>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <random>
 
 // Conditional compilation for main()
@@ -164,6 +166,67 @@ private:
     const CacheProbePoint m_point;
     std::function<void()> m_action;
     bool m_fired = false;
+};
+
+// Runs a lookup across a Close or a SetCacheSize, deterministically. The first
+// lookup to reach BeforeCacheWrite has read the indices and is still counted
+// (WhiteListStore.hpp, m_lookups); it stops there until the writer reaches
+// LookupsInFlight, where it waits for such lookups. The writer's thread then
+// runs whileWaiting and lets the lookup go. Every wait is bounded: a writer
+// that does not wait leaves the lookup to continue after kWait, and the test
+// fails on WriterWaited() instead of hanging.
+class LookupAcrossWriterProbe final : public WhitelistStoreTestAccess::CacheProbe {
+public:
+    static constexpr std::chrono::seconds kWait{10};
+
+    LookupAcrossWriterProbe(WhitelistStore& store, std::function<void()> whileWaiting)
+        : m_store(store), m_whileWaiting(std::move(whileWaiting)) {
+        WhitelistStoreTestAccess::SetCacheProbe(m_store, this);
+    }
+    ~LookupAcrossWriterProbe() { WhitelistStoreTestAccess::SetCacheProbe(m_store, nullptr); }
+    LookupAcrossWriterProbe(const LookupAcrossWriterProbe&) = delete;
+    LookupAcrossWriterProbe& operator=(const LookupAcrossWriterProbe&) = delete;
+
+    void Reached(Point point) noexcept override {
+        if (point == Point::BeforeCacheWrite) {
+            std::unique_lock lock(m_mutex);
+            if (m_lookupStopped) {
+                return;  // only the first lookup stops
+            }
+            m_lookupStopped = true;
+            m_changed.notify_all();
+            m_changed.wait_for(lock, kWait, [this] { return m_writerWaited; });
+        } else if (point == Point::LookupsInFlight) {
+            {
+                std::lock_guard lock(m_mutex);
+                if (m_writerWaited) {
+                    return;
+                }
+            }
+            m_whileWaiting();
+            std::lock_guard lock(m_mutex);
+            m_writerWaited = true;
+            m_changed.notify_all();
+        }
+    }
+
+    [[nodiscard]] bool WaitUntilTheLookupStops() {
+        std::unique_lock lock(m_mutex);
+        return m_changed.wait_for(lock, kWait, [this] { return m_lookupStopped; });
+    }
+
+    [[nodiscard]] bool WriterWaited() const {
+        std::lock_guard lock(m_mutex);
+        return m_writerWaited;
+    }
+
+private:
+    WhitelistStore& m_store;
+    std::function<void()> m_whileWaiting;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_changed;
+    bool m_lookupStopped = false;
+    bool m_writerWaited = false;
 };
 
 // ============================================================================
@@ -682,6 +745,84 @@ TEST_F(WhitelistStoreTest, SetCacheSize_IsKeptByAMovedStore) {
     ASSERT_TRUE(assigned.Load(dbPath, true).IsSuccess());
     EXPECT_EQ(assigned.GetStatistics().cacheMemoryBytes, 1024 * sizeof(CacheEntry))
         << "the move assignment dropped the cache size";
+}
+
+// ============================================================================
+// LOOKUP LIFETIME TESTS
+// ============================================================================
+// Lookups take no lock. Close, Load and SetCacheSize release or replace what
+// they read, so each waits for the lookups still reading it, and turns new
+// ones away or, for a resize, keeps them out of the cache.
+
+TEST_F(WhitelistStoreTest, Close_DuringALookup_WaitsForItAndTurnsNewLookupsAway) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("looked_up_across_close");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    LookupResult startedDuringClose;
+    startedDuringClose.found = true;  // a lookup that never ran fails below
+    LookupAcrossWriterProbe probe(*store, [&] { startedDuringClose = store->IsHashWhitelisted(hash); });
+
+    auto lookup = std::async(std::launch::async, [&] { return store->IsHashWhitelisted(hash); });
+    ASSERT_TRUE(probe.WaitUntilTheLookupStops());
+    auto close = std::async(std::launch::async, [&] { store->Close(); });
+    ASSERT_EQ(lookup.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    ASSERT_EQ(close.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    const LookupResult inFlight = lookup.get();
+
+    EXPECT_TRUE(probe.WriterWaited()) << "Close released the store while a lookup was reading it";
+    EXPECT_TRUE(inFlight.found);
+    EXPECT_FALSE(startedDuringClose.found) << "a lookup that started during Close read the store";
+    EXPECT_FALSE(store->IsInitialized());
+}
+
+TEST_F(WhitelistStoreTest, Load_DuringALookup_WaitsForItBeforeReplacingTheIndices) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue hash = CreateHash("looked_up_across_load");
+    ASSERT_TRUE(store->AddHash(hash, WhitelistReason::UserApproved).IsSuccess());
+    ASSERT_TRUE(store->Save().IsSuccess());
+    LookupResult startedDuringLoad;
+    startedDuringLoad.found = true;  // a lookup that never ran fails below
+    LookupAcrossWriterProbe probe(*store, [&] { startedDuringLoad = store->IsHashWhitelisted(hash); });
+
+    auto lookup = std::async(std::launch::async, [&] { return store->IsHashWhitelisted(hash); });
+    ASSERT_TRUE(probe.WaitUntilTheLookupStops());
+    auto load = std::async(std::launch::async, [&] { return store->Load(dbPath, true); });
+    ASSERT_EQ(lookup.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    ASSERT_EQ(load.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    const LookupResult inFlight = lookup.get();
+    ASSERT_TRUE(load.get().IsSuccess());
+
+    EXPECT_TRUE(probe.WriterWaited()) << "Load replaced the indices while a lookup was reading them";
+    EXPECT_TRUE(inFlight.found);
+    EXPECT_FALSE(startedDuringLoad.found) << "a lookup that started while Load closed the store read it";
+    EXPECT_TRUE(store->IsHashWhitelisted(hash).found);
+}
+
+TEST_F(WhitelistStoreTest, SetCacheSize_DuringALookup_WaitsForItAndServesNewLookupsFromTheIndex) {
+    ASSERT_TRUE(store->Create(dbPath).IsSuccess());
+    const HashValue cachedHash = CreateHash("cached_before_resize");
+    const HashValue pendingHash = CreateHash("looked_up_across_resize");
+    ASSERT_NE(cachedHash.FastHash() % QUERY_CACHE_SIZE, pendingHash.FastHash() % QUERY_CACHE_SIZE);
+    ASSERT_TRUE(store->AddHash(cachedHash, WhitelistReason::UserApproved).IsSuccess());
+    ASSERT_TRUE(store->AddHash(pendingHash, WhitelistReason::UserApproved).IsSuccess());
+    ASSERT_TRUE(store->IsHashWhitelisted(cachedHash).found);
+    ASSERT_TRUE(store->IsHashWhitelisted(cachedHash).cacheHit);
+    LookupResult startedDuringResize;  // not found: a lookup that never ran fails below
+    LookupAcrossWriterProbe probe(*store, [&] { startedDuringResize = store->IsHashWhitelisted(cachedHash); });
+
+    auto lookup = std::async(std::launch::async, [&] { return store->IsHashWhitelisted(pendingHash); });
+    ASSERT_TRUE(probe.WaitUntilTheLookupStops());
+    auto resize = std::async(std::launch::async, [&] { store->SetCacheSize(1024); });
+    ASSERT_EQ(lookup.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    ASSERT_EQ(resize.wait_for(2 * LookupAcrossWriterProbe::kWait), std::future_status::ready);
+    const LookupResult inFlight = lookup.get();
+
+    EXPECT_TRUE(probe.WriterWaited()) << "SetCacheSize replaced the cache while a lookup was using it";
+    EXPECT_TRUE(inFlight.found);
+    EXPECT_TRUE(startedDuringResize.found) << "a lookup during the resize was turned away";
+    EXPECT_FALSE(startedDuringResize.cacheHit) << "a lookup during the resize read the cache being replaced";
+    EXPECT_FALSE(store->IsHashWhitelisted(cachedHash).cacheHit);
+    EXPECT_TRUE(store->IsHashWhitelisted(cachedHash).cacheHit) << "the resized cache is not used";
 }
 
 // ============================================================================

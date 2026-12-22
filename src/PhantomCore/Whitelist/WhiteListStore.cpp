@@ -214,6 +214,19 @@ void RetireUnindexedEntry(WhitelistEntry* entry) noexcept {
                                 (consultsBloomFilter ? 0x04u : 0u));
 }
 
+/**
+ * @brief The stripe of WhitelistStore::m_lookups this thread counts its lookups
+ *        in, before reduction modulo the stripe count
+ *
+ * Threads are dealt numbers in turn, so threads that look up at the same time
+ * use different cache lines, up to the number of stripes.
+ */
+[[nodiscard]] size_t ThisThreadsLookupStripe() noexcept {
+    static std::atomic<size_t> nextStripe{0};
+    thread_local const size_t stripe = nextStripe.fetch_add(1, std::memory_order_relaxed);
+    return stripe;
+}
+
 } // anonymous namespace
 
 
@@ -523,13 +536,16 @@ StoreError WhitelistStore::Create(const std::wstring& databasePath, uint64_t ini
 
 void WhitelistStore::Close() noexcept {
     std::unique_lock lock(m_globalLock);
-    
-    // Check if already closed
+    CloseInternal();
+}
+
+// WS-6 fix: Lock-free close for use when m_globalLock is already held (e.g., from Load())
+void WhitelistStore::CloseInternal() noexcept {
     if (!m_initialized.load(std::memory_order_acquire)) {
         return;
     }
-    
-    // Save if not read-only (best effort)
+
+    // Flush if writable (best effort)
     if (!m_readOnly.load(std::memory_order_acquire)) {
         if (m_pathIndex) {
             const auto pathFlush = m_pathIndex->Flush();
@@ -546,28 +562,31 @@ void WhitelistStore::Close() noexcept {
                 error.message.c_str());
         }
     }
-    
+
+    // Turn new lookups away, then wait for those still reading what is
+    // released below (see m_lookups).
+    m_initialized.store(false, std::memory_order_seq_cst);
+    WaitForLookupsUnsafe(true);
+
     // Clear indices (order matters for dependencies)
     m_hashBloomFilter.reset();
     m_pathBloomFilter.reset();
     m_hashIndex.reset();
     m_pathIndex.reset();
     m_stringPool.reset();
-    
+
     // Clear cache (exception-safe)
     try {
         m_queryCache.clear();
     } catch (...) {
         // Ignore exceptions during cleanup
     }
-    
+
     // Close memory mapping
     MemoryMapping::CloseView(m_mappedView);
-    
-    // Reset state atomically
-    m_initialized.store(false, std::memory_order_release);
+
     m_databasePath.clear();
-    
+
     // Reset statistics
     m_totalLookups.store(0, std::memory_order_relaxed);
     m_totalHits.store(0, std::memory_order_relaxed);
@@ -576,65 +595,8 @@ void WhitelistStore::Close() noexcept {
     m_cacheMisses.store(0, std::memory_order_relaxed);
     m_bloomHits.store(0, std::memory_order_relaxed);
     m_bloomRejects.store(0, std::memory_order_relaxed);
-    
+
     SS_LOG_INFO(L"Whitelist", L"Closed whitelist database");
-}
-
-// WS-6 fix: Lock-free close for use when m_globalLock is already held (e.g., from Load())
-void WhitelistStore::CloseInternal() noexcept {
-    if (!m_initialized.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    // Flush if writable (best effort)
-    if (!m_readOnly.load(std::memory_order_acquire)) {
-        if (m_pathIndex) {
-            const auto pathFlush = m_pathIndex->Flush();
-            if (!pathFlush.IsSuccess() &&
-                pathFlush.code != WhitelistStoreError::ReadOnlyDatabase) {
-                SS_LOG_WARN(L"Whitelist", L"Failed to flush path index on internal close: %S",
-                    pathFlush.message.c_str());
-            }
-        }
-
-        StoreError error;
-        if (!MemoryMapping::FlushView(m_mappedView, error)) {
-            SS_LOG_WARN(L"Whitelist", L"Failed to flush database on close: %S",
-                error.message.c_str());
-        }
-    }
-
-    // Clear indices (order matters for dependencies)
-    m_hashBloomFilter.reset();
-    m_pathBloomFilter.reset();
-    m_hashIndex.reset();
-    m_pathIndex.reset();
-    m_stringPool.reset();
-
-    // Clear cache (exception-safe)
-    try {
-        m_queryCache.clear();
-    } catch (...) {
-        // Ignore exceptions during cleanup
-    }
-
-    // Close memory mapping
-    MemoryMapping::CloseView(m_mappedView);
-
-    // Reset state atomically
-    m_initialized.store(false, std::memory_order_release);
-    m_databasePath.clear();
-
-    // Reset statistics
-    m_totalLookups.store(0, std::memory_order_relaxed);
-    m_totalHits.store(0, std::memory_order_relaxed);
-    m_totalMisses.store(0, std::memory_order_relaxed);
-    m_cacheHits.store(0, std::memory_order_relaxed);
-    m_cacheMisses.store(0, std::memory_order_relaxed);
-    m_bloomHits.store(0, std::memory_order_relaxed);
-    m_bloomRejects.store(0, std::memory_order_relaxed);
-
-    SS_LOG_INFO(L"Whitelist", L"Closed whitelist database (internal)");
 }
 
 StoreError WhitelistStore::Save() noexcept {
@@ -1061,6 +1023,60 @@ const WhitelistDatabaseHeader* WhitelistStore::GetHeader() const noexcept {
 // QUERY OPERATIONS (Ultra-Fast Lookups)
 // ============================================================================
 
+WhitelistStore::LookupPin::LookupPin(const WhitelistStore& store) noexcept {
+    // A closed store is turned away without touching the counters.
+    if (!store.m_initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool resizing = store.m_cacheResizing.load(std::memory_order_acquire);
+    LookupCounters& stripe = store.m_lookups[ThisThreadsLookupStripe() % LOOKUP_STRIPES];
+    m_counter = resizing ? &stripe.uncached : &stripe.cached;
+    m_counter->fetch_add(1, std::memory_order_seq_cst);
+    // Only a gate checked after the count protects the lookup (see m_lookups).
+    m_storeOpen = store.m_initialized.load(std::memory_order_seq_cst);
+    m_cacheUsable = m_storeOpen && !resizing && !store.m_cacheResizing.load(std::memory_order_seq_cst);
+}
+
+void WhitelistStore::LookupPin::Release() noexcept {
+    m_storeOpen = false;
+    m_cacheUsable = false;
+    if (m_counter != nullptr) {
+        m_counter->fetch_sub(1, std::memory_order_release);
+        m_counter = nullptr;
+    }
+}
+
+void WhitelistStore::WaitForLookupsUnsafe(bool uncachedToo) const noexcept {
+    const auto inFlight = [this, uncachedToo] {
+        for (const LookupCounters& stripe : m_lookups) {
+            if (stripe.cached.load(std::memory_order_seq_cst) != 0 ||
+                (uncachedToo && stripe.uncached.load(std::memory_order_seq_cst) != 0)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!inFlight()) {
+        return;
+    }
+    if (CacheProbe* const probe = m_cacheProbe.load(std::memory_order_acquire)) {
+        probe->Reached(CacheProbe::Point::LookupsInFlight);
+    }
+    // A counted lookup never waits for anything this thread holds: it takes no
+    // m_globalLock, the indices' own locks are only taken exclusively by
+    // mutations, which need m_globalLock, and the match callback runs after
+    // the count is released. So every counted lookup finishes.
+    for (uint32_t round = 0; inFlight(); ++round) {
+        if (round < 64) {
+            YieldProcessor();
+        } else if (round < 256) {
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
 std::string WhitelistStore::ReadDescription(uint32_t offset, uint16_t length) const noexcept {
     if (offset == 0 || length == 0 || !m_stringPool) {
         return {};
@@ -1145,15 +1161,18 @@ LookupResult WhitelistStore::IsHashWhitelisted(
         return (elapsedU * NS_PER_SEC) / static_cast<uint64_t>(m_perfFrequency.QuadPart);
     };
     
-    // Validation - store not initialized
-    if (!m_initialized.load(std::memory_order_acquire)) {
-        return result;
-    }
-    
     // Validation - empty hash
     if (hash.IsEmpty()) {
         return result;
     }
+    
+    // Counted for as long as it reads the store: Close and SetCacheSize wait
+    // for it (see m_lookups).
+    LookupPin pin(*this);
+    if (!pin.StoreOpen()) {
+        return result;
+    }
+    const bool useCache = options.useCache && pin.CacheUsable();
     
     m_totalLookups.fetch_add(1, std::memory_order_relaxed);
     
@@ -1167,7 +1186,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     const uint8_t answerOptions = HashAnswerOptions(options, consultBloomFilter);
     
     // Step 1: Query cache check
-    if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
+    if (useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
         auto cached = GetFromCache(hash, answerOptions, cacheGeneration);
         if (cached.has_value()) {
             // IMPORTANT: Re-validate expiration even for cached results
@@ -1213,7 +1232,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
             RecordLookupTime(result.lookupTimeNs);
             
             // Cache negative result
-            if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
+            if (useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
                 AddToCache(hash, answerOptions, CachedLookup::Of(result), cacheGeneration);
             }
             
@@ -1236,7 +1255,7 @@ LookupResult WhitelistStore::IsHashWhitelisted(
         RecordLookupTime(result.lookupTimeNs);
         
         // Cache negative result
-        if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
+        if (useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
             AddToCache(hash, answerOptions, CachedLookup::Of(result), cacheGeneration);
         }
         
@@ -1314,11 +1333,15 @@ LookupResult WhitelistStore::IsHashWhitelisted(
     RecordLookupTime(result.lookupTimeNs);
     
     // Cache positive result
-    if (options.useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
+    if (useCache && m_cachingEnabled.load(std::memory_order_acquire)) {
         AddToCache(hash, answerOptions,
                    CachedLookup::Of(result, entry->descriptionOffset, entry->descriptionLength),
                    cacheGeneration);
     }
+    
+    // The callback is the caller's code, and may close the store: nothing of
+    // the store is read from here on.
+    pin.Release();
     
     // Invoke match callback if registered
     if (options.logLookup) {
@@ -1387,8 +1410,10 @@ LookupResult WhitelistStore::IsPathWhitelisted(
         return (elapsedU * NS_PER_SEC) / static_cast<uint64_t>(m_perfFrequency.QuadPart);
     };
     
-    // Validation - store not initialized
-    if (!m_initialized.load(std::memory_order_acquire)) {
+    // Counted for as long as it reads the store: Close waits for it (see
+    // m_lookups).
+    LookupPin pin(*this);
+    if (!pin.StoreOpen()) {
         return result;
     }
     
@@ -1544,6 +1569,10 @@ LookupResult WhitelistStore::IsPathWhitelisted(
     
     result.lookupTimeNs = calculateElapsedNs();
     RecordLookupTime(result.lookupTimeNs);
+    
+    // The callback is the caller's code, and may close the store: nothing of
+    // the store is read from here on.
+    pin.Release();
     
     if (options.logLookup && result.found) {
         NotifyMatch(result, path);
@@ -6370,6 +6399,11 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
     // Kept for Load and Create, which restore it after a Close
     m_queryCacheSize = entries;
     
+    // Lookups that start from here on leave the cache alone; wait for those
+    // that may be using it (see m_lookups).
+    m_cacheResizing.store(true, std::memory_order_seq_cst);
+    WaitForLookupsUnsafe(false);
+    
     try {
         // Resize cache vector
         m_queryCache.resize(entries);
@@ -6404,6 +6438,8 @@ void WhitelistStore::SetCacheSize(size_t entries) noexcept {
     } catch (const std::exception& e) {
         SS_LOG_ERROR(L"Whitelist", L"Failed to resize cache: %S", e.what());
     }
+    
+    m_cacheResizing.store(false, std::memory_order_seq_cst);
 }
 
 } // namespace Whitelist
