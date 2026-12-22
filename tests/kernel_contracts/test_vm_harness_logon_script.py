@@ -53,6 +53,16 @@ class VmHarnessLogonScriptTests(unittest.TestCase):
     def test_the_arming_itself_is_bounded_and_survives_a_failure(self):
         self.assertRegex(self.arm, r"Invoke-PhantomGuestScript -Script \$s -TimeoutSec \$TimeoutSec -AllowFailure")
 
+    def test_the_module_exports_it(self):
+        # The module lists its exports; a function left off the list is not visible to
+        # Invoke-VmTestRun, which then stops with "not recognized" after the install.
+        exports = re.search(r"Export-ModuleMember -Function ([^\n]+(?:\n\s+[^\n]+)*)", self.psm1)
+        self.assertIsNotNone(exports, "PhantomVm.psm1 no longer lists its exports")
+        names = re.findall(r"[A-Za-z]+-[A-Za-z]+", exports.group(1))
+        self.assertIn("Set-PhantomGuestLogonScript", names)
+        for called in re.findall(r"\b(Set-PhantomGuest[A-Za-z]+|Restart-PhantomGuest)\b", self.runner):
+            self.assertIn(called, names, called + " is called by Invoke-VmTestRun but not exported")
+
     def test_the_runner_arms_it_before_the_restart_and_only_for_interactive_runs(self):
         arm = self.runner.find("Set-PhantomGuestLogonScript -ScriptPath $LogonScript")
         restart = self.runner.find("Restart-PhantomGuest -TimeoutSec 900")

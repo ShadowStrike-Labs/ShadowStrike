@@ -582,4 +582,5 @@ Start-Process -FilePath shutdown.exe -ArgumentList '/s','/t','0','/f' -WindowSty
 Export-ModuleMember -Function Initialize-PhantomVm, Invoke-Vmrun, Test-PhantomVmRunning, Restore-PhantomVmSnapshot,
     Start-PhantomVm, Stop-PhantomVm, Wait-PhantomVmGuest, Invoke-PhantomGuestScript, Copy-ToPhantomGuest,
     Copy-FromPhantomGuest, Get-PhantomGuestBootTime, Restart-PhantomGuest, Set-PhantomGuestAutoLogon,
-    Set-PhantomGuestLogDeadDrop, Get-PhantomDeadDropCollector, Get-PhantomDeadDropDeadlineMinutes, Write-VmLog
+    Set-PhantomGuestLogDeadDrop, Set-PhantomGuestLogonScript, Get-PhantomDeadDropCollector,
+    Get-PhantomDeadDropDeadlineMinutes, Write-VmLog
