@@ -230,7 +230,11 @@ struct RateLimitConfig {
     uint32_t requestsPerHour = 1000;
     /// Max requests in any 24 hours; 0 = no limit. Enforced as requestsPerHour is.
     uint32_t requestsPerDay = 10000;
-    uint32_t minIntervalMs = 100;           ///< Minimum interval between requests (ms)
+    /// Least time between two requests of the feed (ms), waited out before the second. At
+    /// most kMaxMinIntervalMs (ThreatFeedConfig::Validate), so the wait holds a worker for a
+    /// minute at most and is never cut short (task 431c); a longer spacing is a quota above.
+    uint32_t minIntervalMs = 100;
+    static constexpr uint32_t kMaxMinIntervalMs = 60 * 1000;
     
     // Runtime state (not persisted). The minute, hour and day counts are the feed's
     // FeedRequestWindow and a provider's Retry-After is its FeedContext::retryAfterUntilMs,
@@ -1782,9 +1786,10 @@ private:
         SyncProgressCallback progressCallback = nullptr
     );
     
-    /// @brief Wait out minIntervalMs before the feed's request, bounded; false when the sync
-    ///        is cancelled meanwhile. The quotas and the provider's Retry-After are
-    ///        RequestQuotaFullUntil's, which refuses the request instead of waiting.
+    /// @brief Wait out what is left of minIntervalMs since the feed's last request, a minute
+    ///        at most; false when the sync is cancelled meanwhile. The quotas and the
+    ///        provider's Retry-After are RequestQuotaFullUntil's, which refuses the request
+    ///        instead of waiting.
     [[nodiscard]] bool WaitForRateLimit(FeedContext& context);
     
     /// @brief 0 when the feed may send a request at @p nowMs: its minute, hour and day quotas

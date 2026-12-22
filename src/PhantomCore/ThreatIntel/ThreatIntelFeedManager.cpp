@@ -595,6 +595,14 @@ bool ThreatFeedConfig::Validate(std::string* errorMsg) const {
         return false;
     }
     
+    // WaitForRateLimit waits the whole interval out on a worker, so it is held to a minute;
+    // a longer spacing is requestsPerMinute, requestsPerHour or requestsPerDay, which refuse
+    // and reschedule instead (task 431c).
+    if (rateLimit.minIntervalMs > RateLimitConfig::kMaxMinIntervalMs) {
+        if (errorMsg) *errorMsg = "Minimum request interval too high (max 60000ms)";
+        return false;
+    }
+    
     return true;
 }
 
@@ -4537,15 +4545,12 @@ bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context) {
     if (lastRequest > 0 && now >= lastRequest) {
         const uint64_t elapsed = now - lastRequest;
         if (elapsed < rl.minIntervalMs) {
-            const uint64_t waitMs = rl.minIntervalMs - elapsed;
-            
-            // Cap maximum wait to prevent excessive blocking
-            constexpr uint64_t MAX_WAIT_MS = 60000;  // 60 seconds max
-            const uint64_t actualWait = std::min(waitMs, MAX_WAIT_MS);
+            // All of it: ThreatFeedConfig::Validate holds the interval to a minute, so the
+            // request never goes out early and no worker is held for longer.
+            uint64_t remaining = rl.minIntervalMs - elapsed;
             
             // Wait in small intervals to allow cancellation
             constexpr uint64_t CHECK_INTERVAL_MS = 100;
-            uint64_t remaining = actualWait;
             while (remaining > 0) {
                 if (context.cancelRequested.load(std::memory_order_acquire)) {
                     return false;

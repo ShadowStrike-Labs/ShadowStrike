@@ -1283,3 +1283,38 @@ TEST(FeedRetryAfter, AHistoryRestoredLaterDoesNotShortenTheHold) {
     EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
     EXPECT_EQ(1, http->requests.load()) << "the restore released the provider's Retry-After";
 }
+
+// ============================================================================
+// The request interval (task 431c): WaitForRateLimit cut a minIntervalMs above a minute to a
+// minute and then sent the request.
+// ============================================================================
+
+TEST(FeedRequestQuota, AnIntervalTheWaitWouldCutShortIsRefusedAtConfiguration) {
+    auto cfg = Feodo();
+    cfg.rateLimit.minIntervalMs = RateLimitConfig::kMaxMinIntervalMs + 1;
+    std::string error;
+    EXPECT_FALSE(cfg.Validate(&error));
+    EXPECT_NE(std::string::npos, error.find("Minimum request interval")) << error;
+    auto mgr = StartedManager(std::make_shared<ScriptedHttpClient>(200, kFeodoBody));
+    ASSERT_TRUE(mgr);
+    EXPECT_FALSE(mgr->AddFeed(cfg)) << "a feed whose interval the wait would cut short was added";
+    ASSERT_TRUE(mgr->AddFeed(Feodo()));
+    EXPECT_FALSE(mgr->UpdateFeed("feodotracker", cfg)) << "a configuration the wait would cut short was installed";
+    cfg.rateLimit.minIntervalMs = RateLimitConfig::kMaxMinIntervalMs;
+    EXPECT_TRUE(cfg.Validate(&error)) << error;
+}
+
+TEST(FeedRequestQuota, TheIntervalIsWaitedOutBeforeTheNextRequest) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    auto cfg = Feodo();
+    cfg.rateLimit.minIntervalMs = 1500;
+    ASSERT_TRUE(mgr->AddFeed(cfg));
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const auto started = std::chrono::steady_clock::now();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(1300))
+        << "the second request did not wait out the interval";
+    EXPECT_EQ(2, http->requests.load());
+}

@@ -80,7 +80,9 @@ with the feed's sync history, so a restart does not reset a window.
 | Any other feed | 60 | 1,000 | 10,000 |
 
 A feed has no burst or token-bucket setting: the windows already hold every minute, hour and
-day to its limit, and a bucket would let its burst through on top of its rate.
+day to its limit, and a bucket would let its burst through on top of its rate. Two requests of
+one feed are also at least `minIntervalMs` apart (100 ms unless a feed sets it). A sync waits
+that out before it sends, so a feed may set at most a minute.
 
 A provider that refuses a request with `Retry-After` gets no request from that feed before the
 time it names. The feed's next sync is scheduled for that time, or later when the failed-sync
