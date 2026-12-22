@@ -1228,11 +1228,16 @@ struct HttpResponse {
     /// a provider that still wants the wait repeats it.
     static constexpr uint32_t kMaxRetryAfterSeconds = 24 * 60 * 60;
     
-    /// @brief The wait in seconds a Retry-After header in delay-seconds form asks for: the
-    ///        header found whatever the letter case of its name, blanks around the value
-    ///        ignored, a longer wait held to kMaxRetryAfterSeconds. nullopt when there is no
-    ///        such header or its value is not a whole number of seconds.
+    /// @brief The wait in seconds a Retry-After header asks for: its delay-seconds, or the
+    ///        time from now to its HTTP-date (0 for a date that has passed). The header is
+    ///        found whatever the letter case of its name, blanks around the value are ignored,
+    ///        and a longer wait is held to kMaxRetryAfterSeconds. nullopt when there is no such
+    ///        header or its value is neither form.
     [[nodiscard]] std::optional<uint32_t> GetRetryAfter() const;
+    
+    /// @brief Seconds since the Unix epoch of an HTTP-date in IMF-fixdate form, such as
+    ///        "Sun, 06 Nov 1994 08:49:37 GMT"; nullopt for anything else (task 431d).
+    [[nodiscard]] static std::optional<uint64_t> ParseHttpDate(std::string_view text) noexcept;
 };
 
 /**

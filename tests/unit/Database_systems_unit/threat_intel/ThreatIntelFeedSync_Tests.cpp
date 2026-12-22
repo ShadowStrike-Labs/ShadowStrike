@@ -1250,7 +1250,7 @@ TEST(FeedRetryAfter, ARetryAfterOnASuccessHoldsNothing) {
     EXPECT_EQ(2, http->requests.load());
 }
 
-TEST(FeedRetryAfter, TheHeaderIsFoundInAnyCaseAndReadOnlyAsSeconds) {
+TEST(FeedRetryAfter, TheHeaderIsFoundInAnyCaseAndItsSecondsAreRead) {
     const auto wait = [](const char* name, const char* value) {
         HttpResponse response;
         response.statusCode = 429;
@@ -1317,4 +1317,59 @@ TEST(FeedRequestQuota, TheIntervalIsWaitedOutBeforeTheNextRequest) {
     EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(1300))
         << "the second request did not wait out the interval";
     EXPECT_EQ(2, http->requests.load());
+}
+
+// ============================================================================
+// Retry-After as a date (task 431d): only delay-seconds was read, so a provider that named the
+// time as an HTTP-date held nothing and was asked again on the failed-sync backoff.
+// ============================================================================
+
+namespace {
+/// @p unixSeconds as an IMF-fixdate, the form an HTTP server writes.
+std::string ImfFixdate(uint64_t unixSeconds) {
+    const std::time_t time = static_cast<std::time_t>(unixSeconds);
+    std::tm utc{};
+    gmtime_s(&utc, &time);
+    char text[64] = {};
+    std::strftime(text, sizeof(text), "%a, %d %b %Y %H:%M:%S GMT", &utc);
+    return text;
+}
+}  // namespace
+
+TEST(FeedRetryAfter, AnImfFixdateIsReadAsTheTimeItNames) {
+    EXPECT_EQ(std::optional<uint64_t>(784111777), HttpResponse::ParseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT"));
+    EXPECT_EQ(std::optional<uint64_t>(1798761600), HttpResponse::ParseHttpDate("Fri, 01 Jan 2027 00:00:00 GMT"));
+    EXPECT_EQ(std::optional<uint64_t>(1798761600), HttpResponse::ParseHttpDate(ImfFixdate(1798761600)))
+        << ImfFixdate(1798761600);
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sunday, 06-Nov-94 08:49:37 GMT")) << "RFC 850 form";
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sun Nov  6 08:49:37 1994")) << "asctime form";
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sun, 31 Feb 2026 08:49:37 GMT")) << "no such day";
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sun, 06 Nov 1994 24:00:00 GMT"));
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("sun, 06 nov 1994 08:49:37 GMT")) << "day and month names are case-sensitive";
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sun, 06 Nov 1994 08:49:37 UTC"));
+    EXPECT_EQ(std::nullopt, HttpResponse::ParseHttpDate("Sun, 06 Nov 1994 08:49:3x GMT"));
+}
+
+TEST(FeedRetryAfter, ARetryAfterGivenAsADateDefersTheFeedToIt) {
+    const uint64_t until = Now() + 7200;
+    auto http = std::make_shared<RetryAfterHttpClient>(503, ImfFixdate(until));
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(Feodo(6 * 3600)));
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t next = mgr->GetFeedStats("feodotracker")->nextScheduledSync.load();
+    EXPECT_GE(next, until) << "the feed is due before the date its provider named";
+    EXPECT_LE(next, until + 2);
+    EXPECT_FALSE(mgr->SyncFeed("feodotracker").success);
+    EXPECT_EQ(1, http->requests.load()) << "a request went out before the date its provider named";
+}
+
+TEST(FeedRetryAfter, ADateThatHasPassedHoldsNothing) {
+    HttpResponse response;
+    response.statusCode = 503;
+    response.headers["Retry-After"] = "Sun, 06 Nov 1994 08:49:37 GMT";
+    EXPECT_EQ(std::optional<uint32_t>(0), response.GetRetryAfter());
+    response.headers["Retry-After"] = ImfFixdate(Now() + 30 * 86400);
+    EXPECT_EQ(std::optional<uint32_t>(HttpResponse::kMaxRetryAfterSeconds), response.GetRetryAfter())
+        << "a date a month ahead held the feed for longer than a day";
 }

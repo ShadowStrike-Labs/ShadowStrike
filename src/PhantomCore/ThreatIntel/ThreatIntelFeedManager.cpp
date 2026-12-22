@@ -1255,8 +1255,18 @@ std::optional<uint32_t> HttpResponse::GetRetryAfter() const {
         return std::nullopt;
     }
     value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
-    // delay-seconds = 1*DIGIT (RFC 9110, section 10.2.3). The count saturates at the most a
-    // wait is held to, so a value too long for any integer is held to it like any other.
+    // Retry-After = HTTP-date / delay-seconds (RFC 9110, section 10.2.3); a date starts with
+    // the name of its day.
+    if (value.front() < '0' || value.front() > '9') {
+        const auto date = ParseHttpDate(value);
+        if (!date) {
+            return std::nullopt;
+        }
+        const uint64_t now = ShadowStrike::ThreatIntel_Util::GetCurrentTimestampImpl();
+        return static_cast<uint32_t>(std::min<uint64_t>(*date > now ? *date - now : 0, kMaxRetryAfterSeconds));
+    }
+    // delay-seconds = 1*DIGIT. The count saturates at the most a wait is held to, so a value
+    // too long for any integer is held to it like any other.
     uint32_t seconds = 0;
     for (const char c : value) {
         if (c < '0' || c > '9') {
@@ -1265,6 +1275,55 @@ std::optional<uint32_t> HttpResponse::GetRetryAfter() const {
         seconds = std::min(seconds * 10 + static_cast<uint32_t>(c - '0'), kMaxRetryAfterSeconds);
     }
     return seconds;
+}
+
+std::optional<uint64_t> HttpResponse::ParseHttpDate(std::string_view text) noexcept {
+    // IMF-fixdate, the form every sender has had to use since RFC 2616 (RFC 9110, section
+    // 5.6.7). The obsolete RFC 850 and asctime forms are not read: such a Retry-After holds
+    // nothing, and the feed is retried on the failed-sync backoff.
+    if (text.size() != 29 || text.substr(3, 2) != ", " || text[7] != ' ' || text[11] != ' ' ||
+        text[16] != ' ' || text[19] != ':' || text[22] != ':' || text.substr(25) != " GMT") {
+        return std::nullopt;
+    }
+    static constexpr std::string_view kDays[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    static constexpr std::string_view kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (std::find(std::begin(kDays), std::end(kDays), text.substr(0, 3)) == std::end(kDays)) {
+        return std::nullopt;
+    }
+    const auto month = std::find(std::begin(kMonths), std::end(kMonths), text.substr(8, 3));
+    if (month == std::end(kMonths)) {
+        return std::nullopt;
+    }
+    const auto number = [text](size_t at, size_t digits) -> std::optional<unsigned> {
+        unsigned value = 0;
+        for (size_t i = at; i < at + digits; ++i) {
+            if (text[i] < '0' || text[i] > '9') {
+                return std::nullopt;
+            }
+            value = value * 10 + static_cast<unsigned>(text[i] - '0');
+        }
+        return value;
+    };
+    const auto day = number(5, 2);
+    const auto year = number(12, 4);
+    const auto hour = number(17, 2);
+    const auto minute = number(20, 2);
+    const auto second = number(23, 2);
+    // A second of 60 is a leap second.
+    if (!day || !year || !hour || !minute || !second || *year < 1970 || *hour > 23 || *minute > 59 ||
+        *second > 60) {
+        return std::nullopt;
+    }
+    const std::chrono::year_month_day date{
+        std::chrono::year{static_cast<int>(*year)},
+        std::chrono::month{static_cast<unsigned>(month - std::begin(kMonths)) + 1},
+        std::chrono::day{*day}};
+    if (!date.ok()) {
+        return std::nullopt;
+    }
+    const auto days = static_cast<uint64_t>(std::chrono::sys_days{date}.time_since_epoch().count());
+    return days * 86400 + uint64_t{*hour} * 3600 + uint64_t{*minute} * 60 + *second;
 }
 
 // ============================================================================
