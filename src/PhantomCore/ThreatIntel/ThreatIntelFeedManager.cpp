@@ -267,9 +267,9 @@ void FeedRequestWindow::KeepNewest(uint32_t keep) {
 }
 
 namespace {
-/// How many of a feed's newest request times its hour and day quotas can be decided by.
+/// How many of a feed's newest request times its minute, hour and day quotas can be decided by.
 uint32_t RequestTimesToKeep(const RateLimitConfig& limits) noexcept {
-    return std::max(limits.requestsPerHour, limits.requestsPerDay);
+    return std::max({limits.requestsPerMinute, limits.requestsPerHour, limits.requestsPerDay});
 }
 }  // namespace
 
@@ -2746,8 +2746,8 @@ std::string ThreatIntelFeedManager::CaptureState() const {
                 {"totalSyncs", context->stats.totalSuccessfulSyncs.load(std::memory_order_relaxed)},
                 {"totalIOCs", context->stats.totalIOCsFetched.load(std::memory_order_relaxed)},
             };
-            // The requests that still count against the feed's hour and day quotas, so a
-            // restart does not give it a fresh day (task 413b).
+            // The requests that still count against the feed's minute, hour and day quotas,
+            // so a restart does not give it a fresh day (tasks 413b, 431a).
             if (auto sent = context->requests.Snapshot(nowMs); !sent.empty()) {
                 root[feedId]["requestTimesMs"] = std::move(sent);
             }
@@ -3217,8 +3217,8 @@ SyncResult ThreatIntelFeedManager::ExecuteSync(
     
     EmitEvent(FeedEventType::SyncStarted, context.config.feedId);
     
-    // Set when the feed's hour or day quota has no room for its request: the time (ms) the
-    // window frees. Such a sync sends nothing and is not a failure (task 413b).
+    // Set when one of the feed's quotas has no room for its request: the time (ms) the
+    // window frees. Such a sync sends nothing and is not a failure (tasks 413b, 431a).
     uint64_t quotaFullUntilMs = 0;
     
     try {
@@ -4643,22 +4643,6 @@ bool ThreatIntelFeedManager::WaitForRateLimit(FeedContext& context) {
     
     rl.lastRequestTime.store(ShadowStrike::ThreatIntel_Util::GetCurrentTimestampMs(), std::memory_order_release);
     
-    // Reset the minute counter when its window expires (CAS to prevent double-reset)
-    constexpr uint64_t MINUTE_MS = 60000;
-    uint64_t lastMinuteReset = rl.lastMinuteResetTime.load(std::memory_order_acquire);
-    if (now - lastMinuteReset >= MINUTE_MS) {
-        if (rl.lastMinuteResetTime.compare_exchange_strong(lastMinuteReset, now,
-                std::memory_order_release, std::memory_order_acquire)) {
-            rl.currentMinuteCount.store(0, std::memory_order_relaxed);
-        }
-    }
-    
-    // Increment counter with overflow protection
-    const uint32_t currentCount = rl.currentMinuteCount.load(std::memory_order_relaxed);
-    if (currentCount < UINT32_MAX) {
-        rl.currentMinuteCount.fetch_add(1, std::memory_order_relaxed);
-    }
-    
     return !context.cancelRequested.load(std::memory_order_acquire);
 }
 
@@ -4667,16 +4651,21 @@ uint64_t ThreatIntelFeedManager::RequestQuotaFullUntil(FeedContext& context, uin
     const RateLimitConfig& limits = context.config.rateLimit;
     const uint64_t day = context.requests.FullUntil(nowMs, FeedRequestWindow::kDayMs, limits.requestsPerDay);
     const uint64_t hour = context.requests.FullUntil(nowMs, FeedRequestWindow::kHourMs, limits.requestsPerHour);
-    if (day == 0 && hour == 0) {
+    const uint64_t minute =
+        context.requests.FullUntil(nowMs, FeedRequestWindow::kMinuteMs, limits.requestsPerMinute);
+    // A request may go out once every window has room, so the one that frees last is named.
+    const uint64_t fullUntil = std::max({day, hour, minute});
+    if (fullUntil == 0) {
         return 0;
     }
-    // A request may go out once both windows have room, so the one that frees later is named.
-    if (day >= hour) {
+    if (fullUntil == day) {
         reason = "requestsPerDay " + std::to_string(limits.requestsPerDay) + " reached in the last 24 h";
-        return day;
+    } else if (fullUntil == hour) {
+        reason = "requestsPerHour " + std::to_string(limits.requestsPerHour) + " reached in the last hour";
+    } else {
+        reason = "requestsPerMinute " + std::to_string(limits.requestsPerMinute) + " reached in the last minute";
     }
-    reason = "requestsPerHour " + std::to_string(limits.requestsPerHour) + " reached in the last hour";
-    return hour;
+    return fullUntil;
 }
 
 uint64_t ThreatIntelFeedManager::CountRequestSent(FeedContext& context) {

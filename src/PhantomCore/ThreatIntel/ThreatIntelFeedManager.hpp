@@ -219,26 +219,24 @@ enum class SyncTrigger : uint8_t {
  * @brief Rate limiting configuration
  */
 struct RateLimitConfig {
-    uint32_t requestsPerMinute = 60;        ///< Max requests per minute
-    /// Max requests in any hour; 0 = no limit. Enforced with requestsPerDay by the feed's
-    /// FeedRequestWindow: each request is counted as it is handed to a transport (one that
-    /// never connected is taken back), and a sync whose request either limit has no room for
-    /// sends nothing, ends RateLimited and is scheduled for when the window frees. The window
-    /// is kept with the feed's sync history, so a restart does not reset it (task 413b).
+    /// Max requests in any minute; 0 = no limit. Enforced as requestsPerHour is (task 431a).
+    uint32_t requestsPerMinute = 60;
+    /// Max requests in any hour; 0 = no limit. Enforced with requestsPerMinute and
+    /// requestsPerDay by the feed's FeedRequestWindow: each request is counted as it is handed
+    /// to a transport (one that never connected is taken back), and a sync whose request any
+    /// of them has no room for sends nothing, ends RateLimited and is scheduled for when the
+    /// window frees. The window is kept with the feed's sync history, so a restart does not
+    /// reset it (task 413b).
     uint32_t requestsPerHour = 1000;
     /// Max requests in any 24 hours; 0 = no limit. Enforced as requestsPerHour is.
     uint32_t requestsPerDay = 10000;
-    uint32_t burstLimit = 10;               ///< Max burst requests
     uint32_t minIntervalMs = 100;           ///< Minimum interval between requests (ms)
-    bool useTokenBucket = true;             ///< Use token bucket algorithm
-    bool respectRetryAfter = true;          ///< Honor Retry-After header
     
-    // Runtime state (not persisted). The hour and day counts are the feed's
-    // FeedRequestWindow, which a new configuration does not reset.
-    mutable std::atomic<uint32_t> currentMinuteCount{0};
+    // Runtime state (not persisted). The minute, hour and day counts are the feed's
+    // FeedRequestWindow, which a new configuration does not reset. A provider's Retry-After
+    // is applied to every feed: no configuration may ignore it.
     mutable std::atomic<uint64_t> lastRequestTime{0};
     mutable std::atomic<uint64_t> retryAfterTime{0};
-    mutable std::atomic<uint64_t> lastMinuteResetTime{0};
     
     // Default constructor
     RateLimitConfig() = default;
@@ -248,14 +246,9 @@ struct RateLimitConfig {
         : requestsPerMinute(other.requestsPerMinute)
         , requestsPerHour(other.requestsPerHour)
         , requestsPerDay(other.requestsPerDay)
-        , burstLimit(other.burstLimit)
         , minIntervalMs(other.minIntervalMs)
-        , useTokenBucket(other.useTokenBucket)
-        , respectRetryAfter(other.respectRetryAfter)
-        , currentMinuteCount(0)
         , lastRequestTime(0)
-        , retryAfterTime(0)
-        , lastMinuteResetTime(0) {}
+        , retryAfterTime(0) {}
     
     // Copy assignment - copies config but resets runtime state
     RateLimitConfig& operator=(const RateLimitConfig& other) noexcept {
@@ -263,14 +256,9 @@ struct RateLimitConfig {
             requestsPerMinute = other.requestsPerMinute;
             requestsPerHour = other.requestsPerHour;
             requestsPerDay = other.requestsPerDay;
-            burstLimit = other.burstLimit;
             minIntervalMs = other.minIntervalMs;
-            useTokenBucket = other.useTokenBucket;
-            respectRetryAfter = other.respectRetryAfter;
-            currentMinuteCount.store(0, std::memory_order_relaxed);
             lastRequestTime.store(0, std::memory_order_relaxed);
             retryAfterTime.store(0, std::memory_order_relaxed);
-            lastMinuteResetTime.store(0, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -280,14 +268,9 @@ struct RateLimitConfig {
         : requestsPerMinute(other.requestsPerMinute)
         , requestsPerHour(other.requestsPerHour)
         , requestsPerDay(other.requestsPerDay)
-        , burstLimit(other.burstLimit)
         , minIntervalMs(other.minIntervalMs)
-        , useTokenBucket(other.useTokenBucket)
-        , respectRetryAfter(other.respectRetryAfter)
-        , currentMinuteCount(other.currentMinuteCount.load(std::memory_order_relaxed))
         , lastRequestTime(other.lastRequestTime.load(std::memory_order_relaxed))
-        , retryAfterTime(other.retryAfterTime.load(std::memory_order_relaxed))
-        , lastMinuteResetTime(other.lastMinuteResetTime.load(std::memory_order_relaxed)) {}
+        , retryAfterTime(other.retryAfterTime.load(std::memory_order_relaxed)) {}
     
     // Move assignment
     RateLimitConfig& operator=(RateLimitConfig&& other) noexcept {
@@ -295,14 +278,9 @@ struct RateLimitConfig {
             requestsPerMinute = other.requestsPerMinute;
             requestsPerHour = other.requestsPerHour;
             requestsPerDay = other.requestsPerDay;
-            burstLimit = other.burstLimit;
             minIntervalMs = other.minIntervalMs;
-            useTokenBucket = other.useTokenBucket;
-            respectRetryAfter = other.respectRetryAfter;
-            currentMinuteCount.store(other.currentMinuteCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
             lastRequestTime.store(other.lastRequestTime.load(std::memory_order_relaxed), std::memory_order_relaxed);
             retryAfterTime.store(other.retryAfterTime.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            lastMinuteResetTime.store(other.lastMinuteResetTime.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         return *this;
     }
@@ -310,18 +288,21 @@ struct RateLimitConfig {
 
 /**
  * @brief The requests one feed sent in the last 24 hours, held against its
- *        RateLimitConfig::requestsPerHour and requestsPerDay (task 413b).
+ *        RateLimitConfig::requestsPerMinute, requestsPerHour and requestsPerDay (tasks 413b,
+ *        431a).
  *
- * The window slides: a request is refused while the hour or the 24 hours before it already
- * hold the limit, so every hour and every 24 hours hold at most the limit, whatever hour a
+ * The window slides: a request is refused while the minute, the hour or the 24 hours before
+ * it already hold the limit, so every such span holds at most the limit, whatever hour a
  * provider starts its own day at. Counters reset at a fixed boundary would let twice the
- * limit through across it. Only the newest max(requestsPerHour, requestsPerDay) times can
- * decide, so no more are kept. Times are milliseconds since the Unix epoch and are passed
- * in: the window reads no clock. Thread-safe.
+ * limit through across it, and a token bucket its burst on top of its rate. Only the newest
+ * max(requestsPerMinute, requestsPerHour, requestsPerDay) times can decide, so no more are
+ * kept. Times are milliseconds since the Unix epoch and are passed in: the window reads no
+ * clock. Thread-safe.
  */
 class FeedRequestWindow {
 public:
-    static constexpr uint64_t kHourMs = 60ULL * 60 * 1000;
+    static constexpr uint64_t kMinuteMs = 60ULL * 1000;
+    static constexpr uint64_t kHourMs = 60 * kMinuteMs;
     static constexpr uint64_t kDayMs = 24 * kHourMs;
 
     /// @brief 0 when a request at @p nowMs leaves at most @p limit requests in the @p spanMs
@@ -1667,8 +1648,8 @@ public:
     
     /**
      * @brief Every feed's sync history - last success, success count, indicator count, and
-     *        the requests of the last day its hour and day quotas count (task 413b) - as a
-     *        JSON object keyed by feed id, for the store to keep with its database.
+     *        the requests of the last day its minute, hour and day quotas count (tasks 413b,
+     *        431a) - as a JSON object keyed by feed id, for the store to keep with its database.
      */
     [[nodiscard]] std::string CaptureState() const;
     
@@ -1705,7 +1686,7 @@ private:
         ThreatFeedConfig config;
         FeedStats stats;
         std::unique_ptr<RateLimitConfig> rateLimit;
-        /// Requests of the last day, held against config.rateLimit's hour and day quotas.
+        /// Requests of the last day, held against config.rateLimit's minute, hour and day quotas.
         /// Kept here, not in rateLimit, so the configuration UpdateFeed installs keeps the count.
         FeedRequestWindow requests;
         std::atomic<bool> cancelRequested{false};
@@ -1791,17 +1772,18 @@ private:
     );
     
     /// @brief Wait out minIntervalMs and a server's Retry-After before the feed's request, each
-    ///        bounded; false when the sync is cancelled meanwhile. The hour and day quotas are
-    ///        RequestQuotaFullUntil's.
+    ///        bounded; false when the sync is cancelled meanwhile. The minute, hour and day
+    ///        quotas are RequestQuotaFullUntil's.
     [[nodiscard]] bool WaitForRateLimit(FeedContext& context);
     
-    /// @brief 0 when the feed's hour and day quotas have room for a request at @p nowMs;
-    ///        otherwise the time (ms) the fuller window frees, @p reason naming its limit.
+    /// @brief 0 when the feed's minute, hour and day quotas have room for a request at
+    ///        @p nowMs; otherwise the time (ms) the last of the full windows frees, @p reason
+    ///        naming its limit.
     [[nodiscard]] static uint64_t RequestQuotaFullUntil(FeedContext& context, uint64_t nowMs,
                                                         std::string& reason);
     
-    /// @brief Count the request the feed hands to a transport now against its hour and day
-    ///        quotas. Returns the time it was counted at.
+    /// @brief Count the request the feed hands to a transport now against its minute, hour
+    ///        and day quotas. Returns the time it was counted at.
     static uint64_t CountRequestSent(FeedContext& context);
     
     /// @brief Handle authentication
@@ -1830,7 +1812,7 @@ private:
     ///        consecutive failure, capped at the feed's interval).
     void ScheduleRetryAfterFailure(FeedContext& context);
     
-    /// @brief Schedule the next attempt of a sync its hour or day quota refused for when the
+    /// @brief Schedule the next attempt of a sync one of its quotas refused for when the
     ///        window frees (@p freesAtMs), rounded up to the scheduler's whole seconds.
     static void ScheduleWhenQuotaFrees(FeedContext& context, uint64_t freesAtMs);
     

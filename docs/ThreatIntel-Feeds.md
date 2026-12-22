@@ -59,6 +59,29 @@ Suspicious: it is reported, and blocked only in the BLOCK_SUSPICIOUS protection 
 - **Feed data stays on the endpoint that pulled it.** It is used for that endpoint's own
   detection and is never proxied or passed on.
 
+## How often a feed asks
+
+Each feed has a limit for any minute, any hour and any 24 hours (`RateLimitConfig`; 0 means
+no limit). The feed manager holds each limit as a sliding window over the times the feed's
+requests were handed to the network. A request that never reached a connection is not
+counted. Scheduled syncs, manual syncs and the retries of failed syncs all count. A sync that
+a full window has no room for sends nothing: it ends `RateLimited`, does not count as a
+failed sync, and is scheduled for the moment the window frees. The request times are kept
+with the feed's sync history, so a restart does not reset a window.
+
+| Feed | Any minute | Any hour | Any 24 hours |
+|---|---|---|---|
+| Feodo Tracker | 30 | 1,000 | 10,000 |
+| ET Open compromised IPs | 10 | 1,000 | 10,000 |
+| Botvrij.eu OSINT | 5 | 1,000 | 10,000 |
+| URLhaus, MalwareBazaar, ThreatFox | 10 | 1,000 | 10,000 |
+| AlienVault OTX | 100 | 10,000 | 10,000 |
+| AbuseIPDB | 60 | 1,000 | 5 |
+| Any other feed | 60 | 1,000 | 10,000 |
+
+A feed has no burst or token-bucket setting: the windows already hold every minute, hour and
+day to its limit, and a bucket would let its burst through on top of its rate.
+
 ## What this means for shipped detection content
 
 Because of these terms, the malware-hash section of the shipped signature database holds only

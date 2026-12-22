@@ -987,3 +987,88 @@ TEST(FeedRequestQuota, ARequestThatNeverReachedTheProviderIsTakenBack) {
     window.Forget(kT0 + 99);  // never counted: nothing to take back
     EXPECT_EQ(std::vector<uint64_t>{kT0}, window.Snapshot(kT0 + 20));
 }
+
+// ============================================================================
+// The minute limit (task 431a): every factory sets requestsPerMinute, and nothing read it.
+// Manual syncs and failure retries come on top of a feed's schedule.
+// ============================================================================
+
+namespace {
+constexpr uint64_t kMinuteMs = FeedRequestWindow::kMinuteMs;
+
+ThreatFeedConfig FeodoWithLimits(uint32_t perMinute, uint32_t perHour, uint32_t perDay) {
+    auto cfg = FeodoWithQuota(perHour, perDay);
+    cfg.rateLimit.requestsPerMinute = perMinute;
+    return cfg;
+}
+}  // namespace
+
+TEST(FeedRequestQuota, TheRequestAfterThePerMinuteLimitIsNotSent) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithLimits(2, 1000, 10000)));
+    const uint64_t before = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const uint64_t after = NowMs();
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+
+    const auto refused = mgr->SyncFeed("feodotracker");
+    EXPECT_FALSE(refused.success);
+    EXPECT_EQ(2, http->requests.load()) << "a third request went out against a limit of two a minute";
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerMinute 2")) << refused.errorMessage;
+    const auto* stats = mgr->GetFeedStats("feodotracker");
+    ASSERT_NE(nullptr, stats);
+    EXPECT_EQ(FeedSyncStatus::RateLimited, stats->status.load());
+    EXPECT_EQ(0u, stats->consecutiveErrors.load()) << "a request held back is not a failed sync";
+    const uint64_t next = stats->nextScheduledSync.load();
+    EXPECT_GE(next, SecondOf(before + kMinuteMs)) << "the next attempt is due before the first request is a minute old";
+    EXPECT_LE(next, SecondOf(after + kMinuteMs)) << "a minute limit held the feed back for more than a minute";
+}
+
+TEST(FeedRequestQuota, AMinuteLimitHoldsWithoutAnHourOrDayLimit) {
+    // The window keeps only as many times as the largest limit can be decided by.
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithLimits(1, 0, 0)));
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const auto refused = mgr->SyncFeed("feodotracker");
+    EXPECT_FALSE(refused.success);
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerMinute 1")) << refused.errorMessage;
+    EXPECT_EQ(1, http->requests.load()) << "with no hour or day limit the window kept no request to count";
+}
+
+TEST(FeedRequestQuota, ARestartWithinTheMinuteKeepsItsCount) {
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    std::string history;
+    {
+        auto first = StartedManager(http);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(first->AddFeed(FeodoWithLimits(2, 1000, 10000)));
+        ASSERT_TRUE(first->SyncFeed("feodotracker").success);
+        ASSERT_TRUE(first->SyncFeed("feodotracker").success);
+        history = first->CaptureState();
+    }
+    auto next = StartedManager(http);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->RestoreState(history));
+    ASSERT_TRUE(next->AddFeed(FeodoWithLimits(2, 1000, 10000)));
+    const auto refused = next->SyncFeed("feodotracker");
+    EXPECT_FALSE(refused.success);
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerMinute 2")) << refused.errorMessage;
+    EXPECT_EQ(2, http->requests.load()) << "a restart gave the feed a fresh minute";
+}
+
+TEST(FeedRequestQuota, TheLimitThatFreesLastIsTheOneNamed) {
+    // Full for the minute and the day: the day frees later, so the day is what the log names.
+    auto http = std::make_shared<ScriptedHttpClient>(200, kFeodoBody);
+    auto mgr = StartedManager(http);
+    ASSERT_TRUE(mgr);
+    ASSERT_TRUE(mgr->AddFeed(FeodoWithLimits(1, 1000, 1)));
+    ASSERT_TRUE(mgr->SyncFeed("feodotracker").success);
+    const auto refused = mgr->SyncFeed("feodotracker");
+    EXPECT_NE(std::string::npos, refused.errorMessage.find("requestsPerDay 1")) << refused.errorMessage;
+    EXPECT_GT(mgr->GetFeedStats("feodotracker")->nextScheduledSync.load(), SecondOf(NowMs() + kHourMs))
+        << "the feed was scheduled for when the minute frees, and would be refused again";
+}
